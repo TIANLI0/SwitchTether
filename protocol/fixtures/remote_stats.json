@@ -85,5 +85,393 @@
     "cacheReadTokens": 5200000,
     "cacheCreationTokens": 210000,
     "lastMs": 1795600000000
-  }
+  },
+  "hours": [
+    {
+      "hour": 0,
+      "tasks": 0,
+      "messages": 0,
+      "approvalsAllowed": 0,
+      "approvalsDenied": 0,
+      "answers": 0,
+      "taskMs": 0,
+      "foregroundMs": 0
+    },
+    {
+      "hour": 1,
+      "tasks": 0,
+      "messages": 0,
+      "approvalsAllowed": 0,
+      "approvalsDenied": 0,
+      "answers": 0,
+      "taskMs": 0,
+      "foregroundMs": 0
+    },
+    {
+      "hour": 2,
+      "tasks": 0,
+      "messages": 0,
+      "approvalsAllowed": 0,
+      "approvalsDenied": 0,
+      "answers": 0,
+      "taskMs": 0,
+      "foregroundMs": 0
+    },
+    {
+      "hour": 3,
+      "tasks": 0,
+      "messages": 0,
+      "approvalsAllowed": 0,
+      "approvalsDenied": 0,
+      "answers": 0,
+      "taskMs": 0,
+      "foregroundMs": 0
+    },
+    {
+      "hour": 4,
+      "tasks": 0,
+      "messages": 0,
+      "approvalsAllowed": 0,
+      "approvalsDenied": 0,
+      "answers": 0,
+      "taskMs": 0,
+      "foregroundMs": 0
+    },
+    {
+      "hour": 5,
+      "tasks": 0,
+      "messages": 0,
+      "approvalsAllowed": 0,
+      "approvalsDenied": 0,
+      "answers": 0,
+      "taskMs": 0,
+      "foregroundMs": 0
+    },
+    {
+      "hour": 6,
+      "tasks": 0,
+      "messages": 0,
+      "approvalsAllowed": 0,
+      "approvalsDenied": 0,
+      "answers": 0,
+      "taskMs": 0,
+      "foregroundMs": 0
+    },
+    {
+      "hour": 7,
+      "tasks": 0,
+      "messages": 0,
+      "approvalsAllowed": 0,
+      "approvalsDenied": 0,
+      "answers": 0,
+      "taskMs": 0,
+      "foregroundMs": 0
+    },
+    {
+      "hour": 8,
+      "tasks": 0,
+      "messages": 0,
+      "approvalsAllowed": 0,
+      "approvalsDenied": 0,
+      "answers": 0,
+      "taskMs": 0,
+      "foregroundMs": 0
+    },
+    {
+      "hour": 9,
+      "tasks": 1,
+      "messages": 4,
+      "approvalsAllowed": 2,
+      "approvalsDenied": 0,
+      "answers": 0,
+      "taskMs": 600000,
+      "foregroundMs": 420000
+    },
+    {
+      "hour": 10,
+      "tasks": 0,
+      "messages": 0,
+      "approvalsAllowed": 0,
+      "approvalsDenied": 0,
+      "answers": 0,
+      "taskMs": 0,
+      "foregroundMs": 0
+    },
+    {
+      "hour": 11,
+      "tasks": 0,
+      "messages": 0,
+      "approvalsAllowed": 0,
+      "approvalsDenied": 0,
+      "answers": 0,
+      "taskMs": 0,
+      "foregroundMs": 0
+    },
+    {
+      "hour": 12,
+      "tasks": 0,
+      "messages": 0,
+      "approvalsAllowed": 0,
+      "approvalsDenied": 0,
+      "answers": 0,
+      "taskMs": 0,
+      "foregroundMs": 0
+    },
+    {
+      "hour": 13,
+      "tasks": 0,
+      "messages": 0,
+      "approvalsAllowed": 0,
+      "approvalsDenied": 0,
+      "answers": 0,
+      "taskMs": 0,
+      "foregroundMs": 0
+    },
+    {
+      "hour": 14,
+      "tasks": 1,
+      "messages": 5,
+      "approvalsAllowed": 3,
+      "approvalsDenied": 1,
+      "answers": 1,
+      "taskMs": 1200000,
+      "foregroundMs": 900000
+    },
+    {
+      "hour": 15,
+      "tasks": 0,
+      "messages": 0,
+      "approvalsAllowed": 0,
+      "approvalsDenied": 0,
+      "answers": 0,
+      "taskMs": 0,
+      "foregroundMs": 0
+    },
+    {
+      "hour": 16,
+      "tasks": 0,
+      "messages": 0,
+      "approvalsAllowed": 0,
+      "approvalsDenied": 0,
+      "answers": 0,
+      "taskMs": 0,
+      "foregroundMs": 0
+    },
+    {
+      "hour": 17,
+      "tasks": 0,
+      "messages": 0,
+      "approvalsAllowed": 0,
+      "approvalsDenied": 0,
+      "answers": 0,
+      "taskMs": 0,
+      "foregroundMs": 0
+    },
+    {
+      "hour": 18,
+      "tasks": 0,
+      "messages": 0,
+      "approvalsAllowed": 0,
+      "approvalsDenied": 0,
+      "answers": 0,
+      "taskMs": 0,
+      "foregroundMs": 0
+    },
+    {
+      "hour": 19,
+      "tasks": 0,
+      "messages": 0,
+      "approvalsAllowed": 0,
+      "approvalsDenied": 0,
+      "answers": 0,
+      "taskMs": 0,
+      "foregroundMs": 0
+    },
+    {
+      "hour": 20,
+      "tasks": 0,
+      "messages": 0,
+      "approvalsAllowed": 0,
+      "approvalsDenied": 0,
+      "answers": 0,
+      "taskMs": 0,
+      "foregroundMs": 0
+    },
+    {
+      "hour": 21,
+      "tasks": 2,
+      "messages": 9,
+      "approvalsAllowed": 6,
+      "approvalsDenied": 1,
+      "answers": 1,
+      "taskMs": 2400000,
+      "foregroundMs": 1500000
+    },
+    {
+      "hour": 22,
+      "tasks": 1,
+      "messages": 5,
+      "approvalsAllowed": 3,
+      "approvalsDenied": 0,
+      "answers": 1,
+      "taskMs": 1200000,
+      "foregroundMs": 900000
+    },
+    {
+      "hour": 23,
+      "tasks": 0,
+      "messages": 0,
+      "approvalsAllowed": 0,
+      "approvalsDenied": 0,
+      "answers": 0,
+      "taskMs": 0,
+      "foregroundMs": 0
+    }
+  ],
+  "agentHours": [
+    {
+      "hour": 0,
+      "requests": 0,
+      "totalTokens": 0,
+      "costUsd": 0.0
+    },
+    {
+      "hour": 1,
+      "requests": 0,
+      "totalTokens": 0,
+      "costUsd": 0.0
+    },
+    {
+      "hour": 2,
+      "requests": 0,
+      "totalTokens": 0,
+      "costUsd": 0.0
+    },
+    {
+      "hour": 3,
+      "requests": 0,
+      "totalTokens": 0,
+      "costUsd": 0.0
+    },
+    {
+      "hour": 4,
+      "requests": 0,
+      "totalTokens": 0,
+      "costUsd": 0.0
+    },
+    {
+      "hour": 5,
+      "requests": 0,
+      "totalTokens": 0,
+      "costUsd": 0.0
+    },
+    {
+      "hour": 6,
+      "requests": 0,
+      "totalTokens": 0,
+      "costUsd": 0.0
+    },
+    {
+      "hour": 7,
+      "requests": 0,
+      "totalTokens": 0,
+      "costUsd": 0.0
+    },
+    {
+      "hour": 8,
+      "requests": 0,
+      "totalTokens": 0,
+      "costUsd": 0.0
+    },
+    {
+      "hour": 9,
+      "requests": 40,
+      "totalTokens": 610000,
+      "costUsd": 0.75
+    },
+    {
+      "hour": 10,
+      "requests": 52,
+      "totalTokens": 820000,
+      "costUsd": 1.0
+    },
+    {
+      "hour": 11,
+      "requests": 0,
+      "totalTokens": 0,
+      "costUsd": 0.0
+    },
+    {
+      "hour": 12,
+      "requests": 0,
+      "totalTokens": 0,
+      "costUsd": 0.0
+    },
+    {
+      "hour": 13,
+      "requests": 0,
+      "totalTokens": 0,
+      "costUsd": 0.0
+    },
+    {
+      "hour": 14,
+      "requests": 60,
+      "totalTokens": 900000,
+      "costUsd": 1.125
+    },
+    {
+      "hour": 15,
+      "requests": 0,
+      "totalTokens": 0,
+      "costUsd": 0.0
+    },
+    {
+      "hour": 16,
+      "requests": 0,
+      "totalTokens": 0,
+      "costUsd": 0.0
+    },
+    {
+      "hour": 17,
+      "requests": 0,
+      "totalTokens": 0,
+      "costUsd": 0.0
+    },
+    {
+      "hour": 18,
+      "requests": 0,
+      "totalTokens": 0,
+      "costUsd": 0.0
+    },
+    {
+      "hour": 19,
+      "requests": 0,
+      "totalTokens": 0,
+      "costUsd": 0.0
+    },
+    {
+      "hour": 20,
+      "requests": 0,
+      "totalTokens": 0,
+      "costUsd": 0.0
+    },
+    {
+      "hour": 21,
+      "requests": 150,
+      "totalTokens": 2400000,
+      "costUsd": 3.0
+    },
+    {
+      "hour": 22,
+      "requests": 110,
+      "totalTokens": 1600000,
+      "costUsd": 1.9375
+    },
+    {
+      "hour": 23,
+      "requests": 0,
+      "totalTokens": 0,
+      "costUsd": 0.0
+    }
+  ]
 }

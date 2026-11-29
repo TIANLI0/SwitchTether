@@ -94,6 +94,12 @@ pub trait CcSwitchBackend: Send + Sync + 'static {
     async fn usage_sessions(&self, _q: UsageQuery) -> BackendResult<Value> {
         Ok(json!([]))
     }
+    /// Requests of the request log per desktop-local hour of the day:
+    /// `[{ hour, requests, totalTokens, costUsd }]` (hours without requests may be missing).
+    /// Backends without it answer an error (the statistics then show no agent hours).
+    async fn usage_hours(&self, _q: UsageQuery) -> BackendResult<Value> {
+        Err("usage hours unavailable".into())
+    }
 
     // ---- MCP / skills / prompts ----
     async fn mcp_servers(&self) -> BackendResult<Value>;

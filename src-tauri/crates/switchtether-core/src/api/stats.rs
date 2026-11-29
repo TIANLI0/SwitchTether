@@ -42,26 +42,37 @@ async fn remote(
             crate::stats::resolve_range(p.from, p.to, since.as_deref(), crate::util::now_ms());
         let fmt = |d: chrono::NaiveDate| d.format("%Y-%m-%d").to_string();
         let rows = reg.stats_daily(&fmt(from), &fmt(to))?;
+        let hourly = reg.stats_hourly(&fmt(from), &fmt(to))?;
         let devices = reg.list_devices()?;
         let range = crate::stats::range_ms(from, to);
         let ids: HashSet<String> = reg
             .stats_session_ids(range.0, range.1)?
             .into_iter()
             .collect();
-        let view = crate::stats::build_view(&rows, &devices, from, to, since);
+        let view = crate::stats::build_view(&rows, &hourly, &devices, from, to, since);
         anyhow::Ok((view, ids, range))
     })
     .await?
     .map_err(|e| ApiError::internal("stats", format!("{e:#}")))?;
     view.sessions = ids.len();
+    let q = UsageQuery {
+        from: Some(from_ms / 1000),
+        to: Some(to_ms / 1000),
+        app: None,
+        provider: None,
+        model: None,
+    };
+    if ctx.backend.available() {
+        match ctx.backend.usage_hours(q.clone()).await {
+            Ok(raw) => {
+                let rows: Vec<crate::stats::AgentHour> =
+                    serde_json::from_value(raw).unwrap_or_default();
+                view.agent_hours = Some(crate::stats::agent_hours(&rows));
+            }
+            Err(e) => log::debug!("[remote] stats: agent hours unavailable: {e}"),
+        }
+    }
     if !ids.is_empty() && ctx.backend.available() {
-        let q = UsageQuery {
-            from: Some(from_ms / 1000),
-            to: Some(to_ms / 1000),
-            app: None,
-            provider: None,
-            model: None,
-        };
         match ctx.backend.usage_sessions(q).await {
             Ok(raw) => {
                 let rows: Vec<crate::usage_projects::SessionUsageRow> =

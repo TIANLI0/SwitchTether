@@ -453,6 +453,14 @@ impl CcSwitchBackend for CcSwitchBridge {
         .await
     }
 
+    async fn usage_hours(&self, q: UsageQuery) -> BackendResult<Value> {
+        self.blocking(move |s| {
+            let conn = crate::database::lock_recovering(&s.db.conn).map_err(|e| e.to_string())?;
+            usage_hour_rows(&conn, &q).map(Value::Array)
+        })
+        .await
+    }
+
     async fn quota(&self, tool: &str) -> BackendResult<Value> {
         // Same routing as the desktop's `get_subscription_quota` command: Antigravity reads its
         // signed-in account's quota directly (falling back to the CLI path inside `agy_quota`);
@@ -623,6 +631,58 @@ impl CcSwitchBackend for CcSwitchBridge {
     }
 }
 
+/// Requests of the request log per desktop-local hour of the day (`GET /v1/stats/remote`
+/// `agentHours`): `[{ hour, requests, totalTokens, costUsd }]`, hours without requests left out.
+/// Detail logs only: the daily rollups of older logs carry no time of day. Same proxy /
+/// session-log de-duplication as every other usage query; SQLite's `localtime` is the desktop
+/// time zone, like the days of the statistics.
+fn usage_hour_rows(conn: &rusqlite::Connection, q: &UsageQuery) -> Result<Vec<Value>, String> {
+    let dedup =
+        crate::services::usage_stats::effective_usage_log_filter_for_range(conn, "l", q.from, q.to)
+            .map_err(|e| e.to_string())?;
+    let sql = format!(
+        "SELECT CAST(strftime('%H', l.created_at, 'unixepoch', 'localtime') AS INTEGER),
+            COUNT(*),
+            COALESCE(SUM(l.input_tokens + l.output_tokens + l.cache_read_tokens
+                + l.cache_creation_tokens), 0),
+            COALESCE(SUM(CAST(l.total_cost_usd AS REAL)), 0)
+         FROM proxy_request_logs l
+         WHERE ({dedup}) AND l.created_at >= ?1 AND l.created_at <= ?2
+            AND (?3 IS NULL OR l.app_type = ?3)
+         GROUP BY 1"
+    );
+    let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(
+            rusqlite::params![
+                q.from.unwrap_or(0),
+                q.to.unwrap_or(i64::MAX / 2),
+                q.app.as_deref()
+            ],
+            |r| {
+                Ok(json!({
+                    "hour": r.get::<_, Option<i64>>(0)?.unwrap_or(0),
+                    "requests": r.get::<_, i64>(1)?,
+                    "totalTokens": r.get::<_, i64>(2)?,
+                    "costUsd": r.get::<_, f64>(3)?,
+                }))
+            },
+        )
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    Ok(rows)
+}
+
+/// Fields of a request log entry that phones don't need.
+fn strip_log_internals(v: &mut Value) {
+    if let Some(o) = v.as_object_mut() {
+        for k in ["providerId", "costMultiplier", "pricingModel"] {
+            o.remove(k);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -653,13 +713,41 @@ mod tests {
         assert!(!view.to_string().contains("0123456789abcdef"));
         assert_eq!(view["isCurrent"], true);
     }
-}
 
-/// Fields of a request log entry that phones don't need.
-fn strip_log_internals(v: &mut Value) {
-    if let Some(o) = v.as_object_mut() {
-        for k in ["providerId", "costMultiplier", "pricingModel"] {
-            o.remove(k);
+    #[test]
+    fn usage_hours_group_requests_by_desktop_local_hour() {
+        use chrono::TimeZone;
+        let db = crate::database::Database::memory().unwrap();
+        let at = |h: u32, m: u32| {
+            chrono::Local
+                .with_ymd_and_hms(2026, 11, 20, h, m, 0)
+                .earliest()
+                .unwrap()
+                .timestamp()
+        };
+        {
+            let conn = crate::database::lock_recovering(&db.conn).unwrap();
+            for (i, ts) in [at(21, 10), at(21, 50), at(9, 5)].into_iter().enumerate() {
+                conn.execute(
+                    "INSERT INTO proxy_request_logs (request_id, provider_id, app_type, model,
+                        input_tokens, output_tokens, total_cost_usd, latency_ms, status_code, created_at)
+                     VALUES (?1, 'p', 'claude', 'm', 10, 5, '0.5', 1, 200, ?2)",
+                    rusqlite::params![format!("r{i}"), ts],
+                )
+                .unwrap();
+            }
         }
+        let conn = crate::database::lock_recovering(&db.conn).unwrap();
+        let q = UsageQuery {
+            from: Some(at(0, 0)),
+            to: Some(at(23, 59)),
+            ..Default::default()
+        };
+        let rows = usage_hour_rows(&conn, &q).unwrap();
+        let hour = |h: i64| rows.iter().find(|r| r["hour"] == h).cloned();
+        assert_eq!(hour(21).unwrap()["requests"], 2);
+        assert_eq!(hour(21).unwrap()["totalTokens"], 30);
+        assert_eq!(hour(9).unwrap()["requests"], 1);
+        assert!(hour(10).is_none());
     }
 }

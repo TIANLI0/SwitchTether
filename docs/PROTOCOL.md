@@ -569,19 +569,30 @@ What the paired phones did through SwitchTether, summed over all devices (revoke
 and per device. Counters are kept per **desktop-local day** in `remote.db` and never expire; no
 message text, path or secret is stored. The first start of a desktop with this feature counts the
 phone actions its audit log still holds (90 days); task and foreground time start at zero.
+Summed over devices, the same counters are also kept per desktop-local day **and hour**
+(`stats_hourly`); the first start of a desktop with hourly counters fills them the same way from
+the audit log, task and foreground time per hour start at zero.
 
 - `GET /v1/stats/remote?from&to` (epoch seconds, inclusive; the days they fall on in the desktop's
   time zone are the first and last day; no `from` = the first day with data, no `to` = today) →
   `RemoteStatsView` (fixture `protocol/fixtures/remote_stats.json`):
   `{ timeZone, utcOffsetMinutes, since (first day with data, or null), fromDate, toDate,
   totals: Counters, days: [Counters + { date, startMs }], devices: [Counters + { deviceId, name,
-  platform, revoked }], sessions, cost: Totals|null }`.
+  platform, revoked }], sessions, cost: Totals|null, hours: [Counters + { hour }],
+  agentHours: [{ hour, requests, totalTokens, costUsd }]|null }`.
   `days` lists every day of the range (zeros included) for ranges up to 92 days, otherwise only days
   with data. `devices` lists devices with activity in the range, most tasks first (`name` /
   `platform` null for a device no longer in the registry). `sessions` counts the sessions a phone
   drove in the range; `cost` is their usage in the range (`Totals` of §7.3 usage per project, summed
   from the request logs of those sessions, including turns of the same session typed on the
   computer), null when usage is unavailable.
+  `hours` — always 24 entries (`hour` 0–23, desktop-local): the phone counters of each hour of the
+  day summed over the days of the range (when phones are active). `agentHours` — 24 entries: every
+  request in the desktop's request log in that hour of the day over the range, phone and computer
+  turns alike (when the agents work); `totalTokens` sums input, output, cache-read and
+  cache-creation tokens. It counts detailed request logs only (the desktop rolls logs older than its
+  retention period up into days without a time of day), and is null when usage is unavailable.
+  Older desktops send neither field; clients treat a missing field as unavailable.
 - `Counters = { tasks, messages, approvalsAllowed, approvalsDenied, answers, taskMs, foregroundMs }`:
   `tasks` — sessions started or continued from a phone (`POST /v1/sessions`); `messages` — messages
   sent (`POST …/messages`, plus the first prompt of a new session); `approvalsAllowed` /

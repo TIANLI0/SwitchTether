@@ -194,6 +194,13 @@ impl Registry {
                 value INTEGER NOT NULL,
                 PRIMARY KEY(day, device_id, metric)
              );
+             CREATE TABLE IF NOT EXISTS stats_hourly(
+                day TEXT NOT NULL,
+                hour INTEGER NOT NULL,
+                metric TEXT NOT NULL,
+                value INTEGER NOT NULL,
+                PRIMARY KEY(day, hour, metric)
+             );
              CREATE TABLE IF NOT EXISTS stats_sessions(
                 session_id TEXT NOT NULL,
                 device_id TEXT NOT NULL,
@@ -236,6 +243,9 @@ impl Registry {
         reg.purge_expired()?;
         if let Err(e) = reg.stats_backfill() {
             log::warn!("[remote] stats backfill failed: {e}");
+        }
+        if let Err(e) = reg.stats_hourly_backfill() {
+            log::warn!("[remote] hourly stats backfill failed: {e}");
         }
         Ok(reg)
     }
@@ -543,18 +553,48 @@ impl Registry {
 
     // ---------------- phone activity statistics (crate::stats) ----------------
 
-    /// Adds `value` to one daily counter (`day` = desktop-local `YYYY-MM-DD`).
-    pub fn stats_add(&self, day: &str, device_id: &str, metric: &str, value: i64) {
+    /// Adds `value` to one daily counter of `device_id` and to the hourly counter of all devices
+    /// (`day` = desktop-local `YYYY-MM-DD`, `hour` = desktop-local 0-23).
+    pub fn stats_add(&self, day: &str, hour: u32, device_id: &str, metric: &str, value: i64) {
         if value == 0 {
             return;
         }
-        if let Err(e) = self.conn.lock().execute(
-            "INSERT INTO stats_daily(day,device_id,metric,value) VALUES(?1,?2,?3,?4)
-             ON CONFLICT(day,device_id,metric) DO UPDATE SET value=value+excluded.value",
-            params![day, device_id, metric, value],
-        ) {
+        let c = self.conn.lock();
+        let res = c
+            .execute(
+                "INSERT INTO stats_daily(day,device_id,metric,value) VALUES(?1,?2,?3,?4)
+                 ON CONFLICT(day,device_id,metric) DO UPDATE SET value=value+excluded.value",
+                params![day, device_id, metric, value],
+            )
+            .and_then(|_| {
+                c.execute(
+                    "INSERT INTO stats_hourly(day,hour,metric,value) VALUES(?1,?2,?3,?4)
+                     ON CONFLICT(day,hour,metric) DO UPDATE SET value=value+excluded.value",
+                    params![day, hour, metric, value],
+                )
+            });
+        if let Err(e) = res {
             log::warn!("[remote] stats write failed: {e}");
         }
+    }
+
+    /// Hourly counters of `from_day <= day <= to_day` summed per hour: `(hour, metric, value)`.
+    pub fn stats_hourly(
+        &self,
+        from_day: &str,
+        to_day: &str,
+    ) -> anyhow::Result<Vec<(u32, String, i64)>> {
+        let c = self.conn.lock();
+        let mut st = c.prepare(
+            "SELECT hour,metric,SUM(value) FROM stats_hourly WHERE day>=?1 AND day<=?2
+             GROUP BY hour,metric",
+        )?;
+        let rows = st
+            .query_map(params![from_day, to_day], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
     }
 
     /// Records that `device_id` drove `session_id` at `at_ms`.
@@ -671,6 +711,50 @@ impl Registry {
             )?;
             tx.commit()?;
         }
+        Ok(())
+    }
+
+    /// Once per database: counts the phone actions the audit log still holds (90 days) into the
+    /// hourly statistics, which started after the daily ones. Task time and foreground time
+    /// per hour start at zero.
+    pub(crate) fn stats_hourly_backfill(&self) -> anyhow::Result<()> {
+        if self.meta("stats_hourly_backfilled").is_some() {
+            return Ok(());
+        }
+        let rows: Vec<(i64, String, String)>;
+        {
+            let c = self.conn.lock();
+            let mut st = c.prepare(
+                "SELECT ts,action,outcome FROM audit_log
+                 WHERE device_id IS NOT NULL AND action IN
+                 ('session.create','session.message','session.approval','session.answer')",
+            )?;
+            rows = st
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+        }
+        let mut c = self.conn.lock();
+        let tx = c.transaction()?;
+        for (ts, action, outcome) in rows {
+            let (day, hour) = crate::stats::local_day_hour(ts);
+            let metric = match action.as_str() {
+                "session.create" => crate::stats::M_TASKS,
+                "session.message" => crate::stats::M_MESSAGES,
+                "session.approval" => crate::stats::approval_metric(&outcome),
+                _ => crate::stats::M_ANSWERS,
+            };
+            tx.execute(
+                "INSERT INTO stats_hourly(day,hour,metric,value) VALUES(?1,?2,?3,1)
+                 ON CONFLICT(day,hour,metric) DO UPDATE SET value=value+1",
+                params![day, hour, metric],
+            )?;
+        }
+        tx.execute(
+            "INSERT INTO meta(key,value) VALUES('stats_hourly_backfilled',?1)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            params![now_ms().to_string()],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 

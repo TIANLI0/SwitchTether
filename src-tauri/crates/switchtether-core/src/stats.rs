@@ -3,13 +3,14 @@
 //! worked on turns a phone started, and how long the app was in the foreground.
 //!
 //! Counters are kept per desktop-local day and device in `remote.db` (`stats_daily`, kept for
-//! good); `stats_sessions` remembers which sessions a phone drove so their cost can be summed from
+//! good) and, summed over devices, per desktop-local day and hour (`stats_hourly`, the hours of
+//! the day phones are active); `stats_sessions` remembers which sessions a phone drove so their cost can be summed from
 //! the usage logs. No message text, path or secret is stored here.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
-use chrono::{Duration as ChronoDuration, Local, NaiveDate, TimeZone};
+use chrono::{Duration as ChronoDuration, Local, NaiveDate, TimeZone, Timelike};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -83,6 +84,43 @@ fn day_start_ms(date: NaiveDate) -> i64 {
     }
 }
 
+/// Desktop-local day (`YYYY-MM-DD`) and hour of the day (0–23) of an epoch-ms instant, and the
+/// epoch ms of the next desktop-local hour boundary.
+fn local_hour(ms: i64) -> (String, u32, i64) {
+    match Local.timestamp_millis_opt(ms).earliest() {
+        Some(t) => {
+            let into_hour = i64::from(t.minute()) * 60_000
+                + i64::from(t.second()) * 1_000
+                + i64::from(t.timestamp_subsec_millis());
+            (
+                t.date_naive().format("%Y-%m-%d").to_string(),
+                t.hour(),
+                ms - into_hour + 3_600_000,
+            )
+        }
+        None => (local_day(ms), 0, ms - ms.rem_euclid(3_600_000) + 3_600_000),
+    }
+}
+
+/// Desktop-local day (`YYYY-MM-DD`) and hour of the day (0-23) of an epoch-ms instant.
+pub fn local_day_hour(ms: i64) -> (String, u32) {
+    let (day, hour, _) = local_hour(ms);
+    (day, hour)
+}
+
+/// Splits `[start_ms, end_ms)` at desktop-local hour boundaries: `(day, hour, ms in that hour)`.
+pub fn split_by_hour(start_ms: i64, end_ms: i64) -> Vec<(String, u32, i64)> {
+    let mut out = Vec::new();
+    let mut t = start_ms;
+    while t < end_ms {
+        let (day, hour, next) = local_hour(t);
+        let stop = next.max(t + 1).min(end_ms);
+        out.push((day, hour, stop - t));
+        t = stop;
+    }
+    out
+}
+
 /// Splits `[start_ms, end_ms)` at desktop-local midnights: `(day, ms in that day)`.
 pub fn split_by_day(start_ms: i64, end_ms: i64) -> Vec<(String, i64)> {
     let mut out = Vec::new();
@@ -136,13 +174,14 @@ impl StatsTracker {
     }
 
     fn add(&self, device_id: &str, metric: &str, value: i64, at_ms: i64) {
+        let (day, hour, _) = local_hour(at_ms);
         self.registry
-            .stats_add(&local_day(at_ms), device_id, metric, value);
+            .stats_add(&day, hour, device_id, metric, value);
     }
 
     fn add_time(&self, device_id: &str, metric: &str, start_ms: i64, end_ms: i64) {
-        for (day, ms) in split_by_day(start_ms, end_ms) {
-            self.registry.stats_add(&day, device_id, metric, ms);
+        for (day, hour, ms) in split_by_hour(start_ms, end_ms) {
+            self.registry.stats_add(&day, hour, device_id, metric, ms);
         }
     }
 
@@ -410,6 +449,46 @@ pub struct DayStats {
     pub counters: StatsCounters,
 }
 
+/// Phone activity in one desktop-local hour of the day, summed over the days of the range.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct HourStats {
+    /// 0–23.
+    pub hour: u32,
+    #[serde(flatten)]
+    pub counters: StatsCounters,
+}
+
+/// Every agent request in the desktop's request log in one desktop-local hour of the day, summed
+/// over the days of the range (phone and computer turns alike).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AgentHour {
+    /// 0–23.
+    pub hour: u32,
+    pub requests: i64,
+    pub total_tokens: i64,
+    pub cost_usd: f64,
+}
+
+/// 24 entries (hours 0–23) from `(hour, requests, tokens, cost)` rows of the request log.
+pub fn agent_hours(rows: &[AgentHour]) -> Vec<AgentHour> {
+    let mut out: Vec<AgentHour> = (0..24)
+        .map(|hour| AgentHour {
+            hour,
+            ..Default::default()
+        })
+        .collect();
+    for r in rows {
+        if let Some(h) = out.get_mut(r.hour as usize) {
+            h.requests += r.requests.max(0);
+            h.total_tokens += r.total_tokens.max(0);
+            h.cost_usd += r.cost_usd.max(0.0);
+        }
+    }
+    out
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct DeviceStats {
@@ -440,6 +519,11 @@ pub struct RemoteStatsView {
     pub sessions: usize,
     /// Usage (tokens, cost) of those sessions in the range; null when usage is unavailable.
     pub cost: Option<UsageTotals>,
+    /// Phone activity per desktop-local hour of the day (24 entries, hours 0–23).
+    pub hours: Vec<HourStats>,
+    /// All agent requests per desktop-local hour of the day (24 entries) from the desktop's
+    /// request log; null when usage is unavailable.
+    pub agent_hours: Option<Vec<AgentHour>>,
 }
 
 /// The day range of `from` / `to` (epoch seconds, inclusive; open ends: first day with data /
@@ -473,9 +557,11 @@ pub fn range_ms(from: NaiveDate, to: NaiveDate) -> (i64, i64) {
     (day_start_ms(from), end)
 }
 
-/// Builds the view from the counters of `[from, to]`.
+/// Builds the view from the counters of `[from, to]`: daily `(day, device, metric, value)` rows
+/// and hourly `(hour, metric, value)` sums.
 pub fn build_view(
     rows: &[(String, String, String, i64)],
+    hourly: &[(u32, String, i64)],
     devices: &[DeviceRecord],
     from: NaiveDate,
     to: NaiveDate,
@@ -537,6 +623,17 @@ pub fn build_view(
             .then(b.counters.messages.cmp(&a.counters.messages))
             .then(a.device_id.cmp(&b.device_id))
     });
+    let mut hours: Vec<HourStats> = (0..24)
+        .map(|hour| HourStats {
+            hour,
+            counters: StatsCounters::default(),
+        })
+        .collect();
+    for (hour, metric, v) in hourly {
+        if let Some(h) = hours.get_mut(*hour as usize) {
+            h.counters.add(metric, *v);
+        }
+    }
     let (time_zone, utc_offset_minutes) = crate::util::desktop_time_zone();
     RemoteStatsView {
         time_zone,
@@ -549,6 +646,8 @@ pub fn build_view(
         devices,
         sessions: 0,
         cost: None,
+        hours,
+        agent_hours: None,
     }
 }
 
@@ -594,6 +693,55 @@ mod tests {
         assert_eq!(parts[0], ("2026-03-09".to_string(), 1_000));
         assert_eq!(parts[1], ("2026-03-10".to_string(), 2_000));
         assert!(split_by_day(5, 5).is_empty());
+    }
+
+    #[test]
+    fn time_splits_at_local_hours_and_lands_in_the_hourly_counters() {
+        let d = NaiveDate::from_ymd_opt(2026, 3, 10).unwrap();
+        let start = day_start_ms(d) + 9 * 3_600_000;
+        let parts = split_by_hour(start - 1_000, start + 3_600_000 + 2_000);
+        assert_eq!(
+            parts.iter().map(|p| p.2).collect::<Vec<_>>(),
+            vec![1_000, 3_600_000, 2_000]
+        );
+        assert_eq!(
+            parts.iter().map(|p| p.1).collect::<Vec<_>>(),
+            vec![8, 9, 10]
+        );
+        assert!(split_by_hour(5, 5).is_empty());
+
+        let (r, s) = tracker();
+        s.add_time("d1", M_TASK_MS, start - 1_000, start + 2_000);
+        let hourly = r.stats_hourly("2026-03-10", "2026-03-10").unwrap();
+        let at = |h: u32| {
+            hourly
+                .iter()
+                .find(|(hh, m, _)| *hh == h && m == M_TASK_MS)
+                .map(|x| x.2)
+        };
+        assert_eq!(at(8), Some(1_000));
+        assert_eq!(at(9), Some(2_000));
+        assert_eq!(total(&r, M_TASK_MS), 3_000);
+    }
+
+    #[test]
+    fn agent_hours_fill_all_24_hours() {
+        let h = agent_hours(&[
+            AgentHour {
+                hour: 21,
+                requests: 4,
+                total_tokens: 100,
+                cost_usd: 0.5,
+            },
+            AgentHour {
+                hour: 30,
+                requests: 1,
+                ..Default::default()
+            },
+        ]);
+        assert_eq!(h.len(), 24);
+        assert_eq!(h[21].requests, 4);
+        assert_eq!(h.iter().map(|x| x.requests).sum::<i64>(), 4);
     }
 
     #[test]
@@ -739,13 +887,23 @@ mod tests {
             ("2026-11-24".into(), "d2".into(), M_TASKS.into(), 1),
             ("2026-11-25".into(), "d1".into(), M_TASK_MS.into(), 5_000),
         ];
-        let v = build_view(&rows, &[], from, to, Some("2026-11-24".into()));
+        let v = build_view(
+            &rows,
+            &[(9, M_TASKS.into(), 3)],
+            &[],
+            from,
+            to,
+            Some("2026-11-24".into()),
+        );
         assert_eq!(v.days.len(), 7);
         assert_eq!(v.days[1].counters.tasks, 3);
         assert_eq!(v.days[2].counters.task_ms, 5_000);
         assert_eq!(v.totals.tasks, 3);
         assert_eq!(v.devices[0].device_id, "d1");
         assert_eq!(v.devices[0].name, None);
+        assert_eq!(v.hours.len(), 24);
+        assert_eq!(v.hours[9].counters.tasks, 3);
+        assert_eq!(v.hours[10].counters.tasks, 0);
     }
 
     #[test]
@@ -760,17 +918,25 @@ mod tests {
         let fixture: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
         let day = NaiveDate::from_ymd_opt(2026, 11, 23).unwrap();
         let rows = vec![("2026-11-23".into(), "d1".into(), M_TASKS.into(), 1)];
-        let mut v = build_view(&rows, &[], day, day, None);
+        let mut v = build_view(&rows, &[], &[], day, day, None);
         v.cost = Some(UsageTotals {
             last_ms: Some(1),
             ..Default::default()
         });
+        v.agent_hours = Some(agent_hours(&[]));
         let ours = serde_json::to_value(&v).unwrap();
         assert_eq!(keys(&ours), keys(&fixture));
         assert_eq!(keys(&ours["totals"]), keys(&fixture["totals"]));
         assert_eq!(keys(&ours["days"][0]), keys(&fixture["days"][0]));
         assert_eq!(keys(&ours["devices"][0]), keys(&fixture["devices"][0]));
         assert_eq!(keys(&ours["cost"]), keys(&fixture["cost"]));
+        assert_eq!(keys(&ours["hours"][0]), keys(&fixture["hours"][0]));
+        assert_eq!(
+            keys(&ours["agentHours"][0]),
+            keys(&fixture["agentHours"][0])
+        );
+        assert_eq!(fixture["hours"].as_array().unwrap().len(), 24);
+        assert_eq!(fixture["agentHours"].as_array().unwrap().len(), 24);
         let totals: StatsCounters = serde_json::from_value(fixture["totals"].clone()).unwrap();
         assert_eq!(totals.task_ms, 5_400_000);
     }
@@ -819,10 +985,20 @@ mod tests {
             Some("claude:a"),
         );
         r.delete_meta("stats_backfilled");
+        r.delete_meta("stats_hourly_backfilled");
         r.stats_backfill().unwrap();
         r.stats_backfill().unwrap();
+        r.stats_hourly_backfill().unwrap();
+        r.stats_hourly_backfill().unwrap();
         assert_eq!(total(&r, M_MESSAGES), 1);
         assert_eq!(total(&r, M_APPROVALS_ALLOWED), 1);
         assert_eq!(total(&r, M_TASKS), 1);
+        let hourly: i64 = r
+            .stats_hourly("0000-00-00", "9999-99-99")
+            .unwrap()
+            .iter()
+            .map(|x| x.2)
+            .sum();
+        assert_eq!(hourly, 3);
     }
 }
