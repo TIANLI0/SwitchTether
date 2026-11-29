@@ -87,10 +87,11 @@ Revoking a device (desktop UI, or the phone unpairing itself):
 4. deletes its step-up key, grants and pending command records, kills terminals it opened;
 5. writes an audit record. The deny-list survives restarts (`e2e: server_restart_keeps_devices`).
 
-Data already stored on a lost phone cannot be wiped remotely. The app stores no transcripts or
-credentials persistently: the offline snapshot keeps conversations in memory only and persists
-just the session list metadata (titles, folders, state), sealed with a non-exportable Keystore key
-that is destroyed on unpair / revoke (docs/ANDROID_UI.md §33). Previewed and downloaded files are
+Data already stored on a lost phone cannot be wiped remotely. The app stores no credentials
+persistently: the offline snapshot persists bounded session list metadata, recent conversation
+events, and last-known quota/usage summaries per computer, all sealed with a non-exportable
+Keystore AES-GCM key that is destroyed (along with the encrypted cache files) on unpair, revoke,
+or "clear cache" (docs/ANDROID_UI.md §33). Previewed and downloaded files are
 the exception the user chose (ANDROID_UI.md §13.13). Two small app-private stores hold no content and
 no secrets: the transfer journal (`filesDir/transfers/journal.json`: kind, file name, size, start
 time and the ids needed to clean up a transfer cut by process death; empty when nothing runs,

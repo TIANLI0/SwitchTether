@@ -81,6 +81,14 @@ async fn recv_change(
 /// ended (a read can land in the middle of a rewrite).
 const MISSING_GRACE: Duration = Duration::from_secs(5);
 
+/// How long a SwitchTether-managed session may sit completely idle (no active turn, no pending
+/// approval/question, no running sub-agents or background tasks) before its background process is
+/// automatically ended to free desktop resources. Sending a message later resumes it seamlessly.
+pub const MANAGED_IDLE_REAP_AFTER: Duration = Duration::from_secs(15 * 60);
+
+/// How often the tailer checks for idle managed sessions to reap.
+const IDLE_REAP_INTERVAL: Duration = Duration::from_secs(30);
+
 pub(crate) trait LineParser: Send {
     fn feed(&mut self, v: &Value) -> Vec<EventDraft>;
 }
@@ -3441,10 +3449,11 @@ impl AgentHub {
             // a read can land mid-write, so one miss is not an exit (it showed up on phones as a
             // burst of "ended" sessions right after Claude Code started).
             let mut missing: HashMap<String, Instant> = HashMap::new();
-            // Last pushed title of each managed/attached Claude session. Claude Code writes the
-            // generated title to the transcript after the turn's last event, so no event-driven
-            // upsert ever carries it; it is picked up here.
-            let mut managed_titles: HashMap<String, Option<String>> = HashMap::new();
+            // Last pushed state of each managed/attached session: (title, status, liveness,
+            // active_tasks). Picks up transcript-only title updates and background-task changes
+            // (such as Antigravity subagents finishing) that do not always emit a status event.
+            type ManagedWatchState = (Option<String>, String, Liveness, Option<u32>);
+            let mut managed_states: HashMap<String, ManagedWatchState> = HashMap::new();
             let claude_dir = match hub.upgrade() {
                 Some(h) => h.claude.claude_dir.clone(),
                 None => return,
@@ -3603,21 +3612,27 @@ impl AgentHub {
                     continue;
                 }
 
-                let claude_managed: Vec<(String, Arc<dyn ManagedSession>)> = hub
+                let watched_managed: Vec<(String, Arc<dyn ManagedSession>)> = hub
                     .managed
                     .read()
                     .iter()
-                    .filter(|(_, m)| matches!(m.agent(), "claude_code" | "codex" | "agy"))
+                    .filter(|(_, m)| matches!(m.agent(), "claude_code" | "codex" | "agy" | "dsh"))
                     .map(|(k, m)| (k.clone(), m.clone()))
                     .collect();
-                managed_titles.retain(|id, _| claude_managed.iter().any(|(k, _)| k == id));
-                for (id, m) in claude_managed {
+                managed_states.retain(|id, _| watched_managed.iter().any(|(k, _)| k == id));
+                for (id, m) in watched_managed {
                     let summary = hub.managed_summary(&id, m.as_ref());
-                    match managed_titles.get(&id) {
-                        Some(t) if *t == summary.title => {}
+                    let cur = (
+                        summary.title.clone(),
+                        summary.status.clone(),
+                        summary.liveness,
+                        summary.active_tasks,
+                    );
+                    match managed_states.get(&id) {
+                        Some(prev_state) if *prev_state == cur => {}
                         seen => {
                             let first = seen.is_none();
-                            managed_titles.insert(id.clone(), summary.title.clone());
+                            managed_states.insert(id.clone(), cur);
                             // The first sighting only records the baseline; lists already have it.
                             if !first {
                                 hub.bus.publish("session.upserted", json!(summary));
@@ -3636,6 +3651,57 @@ impl AgentHub {
             .values()
             .filter(|m| m.origin() == "managed" && m.liveness() == Liveness::Live)
             .count()
+    }
+
+    /// Ends SwitchTether-managed background processes that have been idle longer than `max_idle`
+    /// with no pending approvals/questions and no active sub-agents or background shells.
+    /// Attached sessions (owned by the user's IDE or terminal) are never touched.
+    /// Remembered options (model, effort, permission mode) are saved first so sending a message
+    /// later resumes the same conversation seamlessly.
+    pub fn reap_idle_managed(&self, max_idle: Duration) -> Vec<String> {
+        let cutoff_ms = crate::util::now_ms() - max_idle.as_millis() as i64;
+        let candidates: Vec<(String, Arc<dyn ManagedSession>)> = {
+            let m = self.managed.read();
+            m.iter()
+                .filter(|(_, s)| {
+                    s.origin() == "managed"
+                        && s.liveness() == Liveness::Live
+                        && s.status() == "idle"
+                        && !s.has_pending_requests()
+                        && s.last_active_at_ms() <= cutoff_ms
+                        && active_task_count(&s.log().lock()) == 0
+                })
+                .map(|(id, s)| (id.clone(), s.clone()))
+                .collect()
+        };
+        let mut reaped = Vec::with_capacity(candidates.len());
+        for (id, session) in candidates {
+            self.remember_options(&id);
+            session.kill();
+            self.publish_session(&id);
+            log::info!(
+                "[agents] auto-reaped idle managed session {id} (idle >= {}s)",
+                max_idle.as_secs()
+            );
+            reaped.push(id);
+        }
+        // Keep ended managed entries bounded in memory (transcripts remain in history).
+        if !reaped.is_empty() {
+            let mut m = self.managed.write();
+            let mut ended: Vec<(String, i64)> = m
+                .iter()
+                .filter(|(_, s)| s.origin() == "managed" && s.liveness() != Liveness::Live)
+                .map(|(k, s)| (k.clone(), s.last_active_at_ms()))
+                .collect();
+            if ended.len() > 16 {
+                ended.sort_by_key(|(_, ts)| *ts);
+                let drop_n = ended.len() - 16;
+                for (old_id, _) in ended.into_iter().take(drop_n) {
+                    m.remove(&old_id);
+                }
+            }
+        }
+        reaped
     }
 
     /// Kill every managed process (called when SwitchTether really quits) and
@@ -3698,14 +3764,16 @@ impl AgentHub {
                 let Some(hub) = hub.upgrade() else { break };
                 let m = hub.managed.read().get(id).cloned();
                 if m.is_none()
-                    && (id.starts_with("dsh:") || id.starts_with("agy:"))
+                    && (id.starts_with("dsh:")
+                        || id.starts_with("agy:")
+                        || id.starts_with("claude:"))
                     && (matches!(
                         frame.data.get("kind").and_then(|k| k.as_str()),
                         Some("status" | "subagent")
                     ) || background_call)
                 {
-                    // An observed DeepSeek Harness session open on the phone: its tailed log just
-                    // started or ended a turn; refresh its summary (busy / idle) at once.
+                    // An observed session open on the phone: its tailed log just started or ended
+                    // a turn, subagent, or background shell; refresh its summary at once.
                     if let Some(summary) = hub.summary(id).await {
                         let key = (
                             summary.status.clone(),
@@ -3737,20 +3805,27 @@ impl AgentHub {
         });
     }
 
-    /// Tail live transcripts in the background.
+    /// Tail live transcripts in the background and periodically reap idle managed processes.
     pub fn start_tailer(self: &Arc<Self>, cancel: CancellationToken) {
         self.start_status_relay(cancel.clone());
         let hub = Arc::downgrade(self);
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(TAIL_INTERVAL);
+            let mut reap = tokio::time::interval(IDLE_REAP_INTERVAL);
+            reap.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tokio::select! {
                     _ = cancel.cancelled() => break,
-                    _ = tick.tick() => {}
+                    _ = tick.tick() => {
+                        let Some(hub) = hub.upgrade() else { break };
+                        let h = hub.clone();
+                        let _ = tokio::task::spawn_blocking(move || h.tail_once()).await;
+                    }
+                    _ = reap.tick() => {
+                        let Some(hub) = hub.upgrade() else { break };
+                        hub.reap_idle_managed(MANAGED_IDLE_REAP_AFTER);
+                    }
                 }
-                let Some(hub) = hub.upgrade() else { break };
-                let h = hub.clone();
-                let _ = tokio::task::spawn_blocking(move || h.tail_once()).await;
             }
         });
     }
@@ -4278,8 +4353,7 @@ fn agy_managed_caps() -> Capabilities {
         live_events: Some(CapStatus::Verified),
         send_message: Some(CapStatus::Verified),
         approve: Some(CapStatus::Verified),
-        // ACP has no question request; agy asks in its answer text.
-        answer_question: Some(CapStatus::Blocked),
+        answer_question: Some(CapStatus::Partial),
         interrupt: Some(CapStatus::Verified),
         continue_session: None,
         change_model: None,

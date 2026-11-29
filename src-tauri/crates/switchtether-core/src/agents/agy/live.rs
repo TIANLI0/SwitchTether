@@ -22,6 +22,10 @@ use crate::redact::redact_text;
 /// observe-only sessions (matching DeepSeek Harness's 2-minute idle window).
 const IDLE_LIVE_WINDOW_MS: i64 = 120_000;
 
+/// Maximum time a `not_fully_idle` flag on an otherwise idle conversation keeps it live when
+/// there is no recent write activity (guards against stale flags after background tasks end).
+const NOT_FULLY_IDLE_MAX_STALE_MS: i64 = 5 * 60_000;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct AgySummaryRow {
     pub conversation_id: String,
@@ -74,7 +78,13 @@ impl AgySummaryRow {
             return Some(("busy", self.not_fully_idle));
         }
         if self.not_fully_idle {
-            return Some(("idle", true));
+            let stale = self
+                .last_modified_ms
+                .is_some_and(|m| now_ms.saturating_sub(m) > NOT_FULLY_IDLE_MAX_STALE_MS);
+            if !stale {
+                return Some(("idle", true));
+            }
+            return None;
         }
         if self.status == "CASCADE_RUN_STATUS_IDLE" {
             if let Some(m) = self.last_modified_ms {

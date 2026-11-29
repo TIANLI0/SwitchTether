@@ -1224,7 +1224,7 @@ fn append_diff_hunk(
     }
 }
 
-fn build_question_event(
+pub(crate) fn build_question_event(
     call_id: &str,
     args: &Value,
     resolved: bool,

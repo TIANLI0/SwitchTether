@@ -344,6 +344,8 @@ pub struct AcpMapper {
     tools: HashMap<String, Value>,
     /// Subagent `conversationId` -> spawning `toolCallId`.
     subagent_calls: HashMap<String, String>,
+    /// Background shell task id (full or short) -> spawning `toolCallId`.
+    bg_tasks: HashMap<String, String>,
     model: Option<String>,
 }
 
@@ -572,10 +574,12 @@ impl AcpMapper {
 
         let out_text = tool_output(&merged);
         if let Some(raw_out) = &out_text {
-            if let Some((_, short_id)) = transcript::parse_background_task_id(raw_out) {
+            if let Some((full_id, short_id)) = transcript::parse_background_task_id(raw_out) {
                 data["background"] = json!(true);
                 data["taskId"] = json!(short_id);
                 data["status"] = json!("running");
+                self.bg_tasks.insert(full_id, call_id.clone());
+                self.bg_tasks.insert(short_id, call_id.clone());
                 if let Some(o) = self.tools.get_mut(&call_id).and_then(Value::as_object_mut) {
                     o.insert("background".into(), json!(true));
                 }
@@ -602,6 +606,20 @@ impl AcpMapper {
                 plan.id = format!("agy-{}-plan{}", self.run, self.turn);
                 plan.turn_id = Some(self.turn_id());
                 log.upsert(plan, publish);
+            }
+        }
+        if name == Some("ask_question") {
+            let resolved = matches!(status, "completed" | "failed");
+            let answer_text = resolved.then_some(out_text.as_deref()).flatten();
+            if let Some(mut q) = transcript::build_question_event(
+                &call_id,
+                &input,
+                resolved,
+                answer_text,
+                &crate::util::now_rfc3339(),
+            ) {
+                q.turn_id = Some(self.turn_id());
+                log.upsert(q, publish);
             }
         }
 
@@ -733,6 +751,40 @@ impl AcpMapper {
                             e.data["finishedAt"] = json!(now);
                         }
                     });
+                }
+            } else if name == Some("manage_task") && status == "completed" {
+                let action = input.get("Action").and_then(Value::as_str).unwrap_or("");
+                if let Some(tid) = input.get("TaskId").and_then(Value::as_str) {
+                    let target = self.bg_tasks.get(tid).cloned();
+                    if let Some(target_call) = target {
+                        let low = out.to_ascii_lowercase();
+                        let new_status = if action == "kill" {
+                            Some("interrupted")
+                        } else if action == "status"
+                            && (low.contains("exited with code 0")
+                                || low.contains("status: done")
+                                || low.contains("completed"))
+                        {
+                            Some("completed")
+                        } else if action == "status"
+                            && (low.contains("exited with code ")
+                                || low.contains("status: failed")
+                                || low.contains("status: error"))
+                        {
+                            Some("failed")
+                        } else {
+                            None
+                        };
+                        if let Some(st) = new_status {
+                            let now = crate::util::now_rfc3339();
+                            log.update(&format!("tc:{target_call}"), publish, |e| {
+                                if e.data.get("status").and_then(Value::as_str) == Some("running") {
+                                    e.data["status"] = json!(st);
+                                    e.data["finishedAt"] = json!(now);
+                                }
+                            });
+                        }
+                    }
                 }
             } else if name == Some("send_message") && status == "completed" {
                 if let Some(recipient) = input.get("Recipient").and_then(Value::as_str) {

@@ -65,6 +65,9 @@ pub struct ClaudeParser {
     /// Background tasks (agents, shells) still running, from stream-json
     /// `background_tasks_changed`; always 0 for transcripts, which do not record it.
     pub background_tasks: usize,
+    /// Authoritative set of active background task ids reported by the latest
+    /// `background_tasks_changed` record (`None` if never received).
+    pub background_task_ids: Option<std::collections::HashSet<String>>,
 }
 
 struct SubagentRow {
@@ -1536,10 +1539,20 @@ impl ClaudeParser {
             }
             // The live list of background tasks (stream-json only).
             "background_tasks_changed" => {
-                self.background_tasks = rec
-                    .get("tasks")
-                    .and_then(Value::as_array)
-                    .map_or(0, Vec::len);
+                let tasks = rec.get("tasks").and_then(Value::as_array);
+                self.background_tasks = tasks.map_or(0, Vec::len);
+                let ids: std::collections::HashSet<String> = tasks
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|t| {
+                        t.get("task_id")
+                            .or_else(|| t.get("taskId"))
+                            .or_else(|| t.get("id"))
+                            .and_then(Value::as_str)
+                            .map(String::from)
+                    })
+                    .collect();
+                self.background_task_ids = Some(ids);
                 return vec![];
             }
             _ => {}

@@ -1250,10 +1250,56 @@ impl ManagedClaude {
                     }
                     "system"
                         if v.get("subtype").and_then(|s| s.as_str())
-                            == Some("background_tasks_changed")
-                            && self.status() == "idle" =>
+                            == Some("background_tasks_changed") =>
                     {
-                        self.publish_status("idle", None);
+                        // Reconcile stale "running" background rows in the log against Claude
+                        // Code's authoritative active list so finished tasks never stay pinned.
+                        let active_ids = self.parser.lock().background_task_ids.clone();
+                        if let Some(active) = active_ids {
+                            let stale: Vec<String> = {
+                                let lg = self.log.lock();
+                                lg.iter()
+                                    .filter(|e| {
+                                        e.data.get("status").and_then(Value::as_str)
+                                            == Some("running")
+                                            && ((e.kind == "tool_call"
+                                                && e.data
+                                                    .get("background")
+                                                    .and_then(Value::as_bool)
+                                                    == Some(true))
+                                                || (e.kind == "subagent"
+                                                    && e.data
+                                                        .get("background")
+                                                        .and_then(Value::as_bool)
+                                                        == Some(true)))
+                                    })
+                                    .filter(|e| {
+                                        let tid = e
+                                            .data
+                                            .get("taskId")
+                                            .or_else(|| e.data.get("agentId"))
+                                            .or_else(|| e.data.get("callId"))
+                                            .and_then(Value::as_str);
+                                        match tid {
+                                            Some(id) => !active.contains(id),
+                                            None => active.is_empty(),
+                                        }
+                                    })
+                                    .map(|e| e.id.clone())
+                                    .collect()
+                            };
+                            if !stale.is_empty() {
+                                let now = crate::util::now_rfc3339();
+                                let mut lg = self.log.lock();
+                                for id in stale {
+                                    lg.update(&id, true, |e| {
+                                        e.data["status"] = json!("completed");
+                                        e.data["finishedAt"] = json!(now);
+                                    });
+                                }
+                            }
+                        }
+                        self.publish_status(self.status(), None);
                     }
                     _ => {}
                 }
