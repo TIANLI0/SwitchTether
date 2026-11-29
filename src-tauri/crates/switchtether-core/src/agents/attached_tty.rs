@@ -26,6 +26,7 @@ struct State {
     status: String,
     waiting_for: Option<String>,
     native_id: Option<String>,
+    verified_native_id: bool,
     title: Option<String>,
     last_active_at_ms: i64,
 }
@@ -79,6 +80,7 @@ impl AttachedTty {
                 status: "running".into(),
                 waiting_for: None,
                 native_id: None,
+                verified_native_id: false,
                 title: None,
                 last_active_at_ms: now,
             }),
@@ -87,16 +89,31 @@ impl AttachedTty {
     }
 
     pub fn needs_native_id(&self) -> bool {
-        self.state.lock().native_id.is_none() && self.liveness() == Liveness::Live
+        let st = self.state.lock();
+        st.native_id.is_none() && st.liveness == Liveness::Live
     }
 
-    pub(super) fn set_native(&self, native: String, title: Option<String>, tail: Option<Tail>) {
+    pub(super) fn set_native(
+        &self,
+        native: String,
+        title: Option<String>,
+        tail: Option<Tail>,
+        verified: bool,
+    ) {
         let mut st = self.state.lock();
         st.native_id = Some(native);
+        st.verified_native_id = verified;
         if st.title.is_none() {
             st.title = title;
         }
         *self.tail.lock() = tail;
+    }
+
+    pub(super) fn verify_native(&self, native: &str) {
+        let mut st = self.state.lock();
+        if st.native_id.as_deref() == Some(native) {
+            st.verified_native_id = true;
+        }
     }
 
     pub fn update_live(&self, status: Option<String>, waiting_for: Option<String>) {
@@ -148,6 +165,11 @@ impl ManagedSession for AttachedTty {
     }
     fn native_session_id(&self) -> Option<String> {
         self.state.lock().native_id.clone()
+    }
+    fn resume_id(&self) -> Option<String> {
+        let st = self.state.lock();
+        // A cwd/time match is useful for observation, but it may refer to another conversation.
+        st.native_id.clone().filter(|_| st.verified_native_id)
     }
     fn status(&self) -> &'static str {
         match self.state.lock().status.as_str() {

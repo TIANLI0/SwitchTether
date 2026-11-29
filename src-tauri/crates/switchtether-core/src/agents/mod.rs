@@ -26,7 +26,7 @@ pub mod store;
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use parking_lot::{Mutex, RwLock};
@@ -176,6 +176,7 @@ struct Loaded {
     log: Arc<Mutex<SessionLog>>,
     tail: Option<Tail>,
     last_access: Instant,
+    dsh_liveness: Option<Liveness>,
 }
 
 struct OwnedClaude {
@@ -298,6 +299,8 @@ pub struct AgentHub {
     pub claude: ClaudeObserver,
     pub agy: agy::live::AgyObserver,
     managed: RwLock<HashMap<String, Arc<dyn ManagedSession>>>,
+    /// Coordinates starting, sending to and reaping the same conversation.
+    conversation_locks: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
     codex_bin: Option<PathBuf>,
     dsh_bin: Option<PathBuf>,
     agy_bin: Option<PathBuf>,
@@ -365,6 +368,7 @@ impl AgentHub {
             }),
             claude,
             managed: RwLock::new(HashMap::new()),
+            conversation_locks: Mutex::new(HashMap::new()),
             codex_bin: codex::managed::find_codex_bin(),
             dsh_bin: dsh::managed::find_dsh_bin(),
             // Unit and sandboxed integration tests never depend on (or start) an agy on the machine.
@@ -533,9 +537,11 @@ impl AgentHub {
                 .filter(|(k, _)| **k != tty.id)
                 .filter_map(|(_, m)| m.native_session_id())
                 .collect();
+            let matches_pid =
+                |l: &claude::live::LiveClaudeSession| l.pid.is_some() && l.pid == tty.pid;
             let mine = live
                 .iter()
-                .find(|l| l.pid.is_some() && l.pid == tty.pid)
+                .find(|l| matches_pid(l))
                 .or_else(|| {
                     tty.native_session_id()
                         .and_then(|n| live.iter().find(|l| l.session_id == n))
@@ -555,7 +561,9 @@ impl AgentHub {
                     let tail = self
                         .history_tail("claude_code", &l.session_id, Some(&cwd), &tty.log())
                         .await;
-                    tty.set_native(l.session_id.clone(), l.name.clone(), tail);
+                    tty.set_native(l.session_id.clone(), l.name.clone(), tail, matches_pid(l));
+                } else if matches_pid(l) {
+                    tty.verify_native(&l.session_id);
                 }
                 tty.update_live(l.status.clone(), l.waiting_for.clone());
             }
@@ -587,7 +595,7 @@ impl AgentHub {
                     let tail = self
                         .history_tail("agy", &r.conversation_id, Some(&cwd), &tty.log())
                         .await;
-                    tty.set_native(r.conversation_id.clone(), r.title.clone(), tail);
+                    tty.set_native(r.conversation_id.clone(), r.title.clone(), tail, false);
                 }
                 let st = r
                     .observed_live(crate::util::now_ms())
@@ -609,7 +617,7 @@ impl AgentHub {
                 let tail = self
                     .history_tail("codex", &native, Some(&cwd), &tty.log())
                     .await;
-                tty.set_native(native, title, tail);
+                tty.set_native(native, title, tail, false);
             }
         }
         tty.tail_now();
@@ -955,6 +963,7 @@ impl AgentHub {
             .collect();
         let managed_native: Vec<String> = managed
             .iter()
+            .filter(|(_, m)| m.liveness() == Liveness::Live || m.resume_id().is_some())
             .filter_map(|(_, m)| m.native_session_id())
             .collect();
         for (id, m) in &managed {
@@ -1454,7 +1463,7 @@ impl AgentHub {
             c.change_model = switchable.then_some(CapStatus::Partial);
             return c;
         }
-        if !live && self.can_resume(s) {
+        if self.can_resume(s) {
             // History (or a run that ended, e.g. with a desktop restart): the next message resumes
             // the same conversation the official way and keeps its id.
             return resumable_caps(&s.agent);
@@ -1471,6 +1480,8 @@ impl AgentHub {
         let mut c = observed_caps(&s.agent);
         if !live {
             c.live_events = None;
+            c.continue_session = None;
+            c.reason = Some("This conversation cannot be resumed on this computer.".into());
         }
         c
     }
@@ -1583,6 +1594,7 @@ impl AgentHub {
                 log: log.clone(),
                 tail,
                 last_access: Instant::now(),
+                dsh_liveness: (s.agent == "dsh").then_some(s.liveness),
             },
         );
         Ok(log)
@@ -1594,7 +1606,7 @@ impl AgentHub {
             .await
             .ok_or_else(|| ApiError::not_found("unknown session"))?;
         let log = self.ensure_loaded(&s).await?;
-        let pending: Vec<Value> = {
+        let pending: Vec<Value> = if s.liveness == Liveness::Live {
             let lg = log.lock();
             lg.iter()
                 .filter(|e| {
@@ -1603,6 +1615,8 @@ impl AgentHub {
                 })
                 .map(|e| json!(e))
                 .collect()
+        } else {
+            Vec::new()
         };
         let mut v = json!(s);
         v["capabilities"] = json!(self.capabilities_for(&s));
@@ -1640,14 +1654,23 @@ impl AgentHub {
         if v.get("claudeTools").is_none() {
             // Not running anywhere: a message resumes it under SwitchTether, with the model,
             // effort and permission mode chosen here beforehand (`next_start`).
-            let resumable = self.resumable(id).await.is_some();
+            let resumable = self.can_resume(&s);
             v["resumable"] = json!(resumable);
             if resumable {
                 let modes = permission::modes(&s.agent);
                 if modes.as_array().is_some_and(|a| !a.is_empty()) {
                     v["permissionModes"] = modes;
                 }
-                if let Some(n) = self.next_start.lock().get(id) {
+                let pending = self.next_start.lock().get(&s.id).cloned();
+                let n = self.options_for_resume(&s.id);
+                if n.model_set || n.model.is_some() {
+                    v["model"] = json!(n.model);
+                }
+                if n.effort_set || n.effort.is_some() {
+                    v["effort"] = json!(n.effort);
+                }
+                v["permissionMode"] = json!(n.permission_mode);
+                if let Some(n) = pending {
                     v["nextStart"] = json!({
                         "model": n.model, "effort": n.effort, "permissionMode": n.permission_mode,
                     });
@@ -1739,6 +1762,7 @@ impl AgentHub {
                             log: log.clone(),
                             tail: Some(tail),
                             last_access: Instant::now(),
+                            dsh_liveness: None,
                         },
                     );
                     log
@@ -2419,6 +2443,7 @@ impl AgentHub {
                             log: lg.clone(),
                             tail: Some(tail),
                             last_access: Instant::now(),
+                            dsh_liveness: None,
                         },
                     );
                     lg
@@ -2514,6 +2539,7 @@ impl AgentHub {
                             log: log.clone(),
                             tail: Some(tail),
                             last_access: Instant::now(),
+                            dsh_liveness: None,
                         },
                     );
                     log
@@ -2639,6 +2665,39 @@ impl AgentHub {
     }
 
     pub async fn create_managed(&self, req: CreateSession) -> ApiResult<SessionSummary> {
+        let _guard = match &req.resume_from {
+            Some(id) => Some(self.lock_conversation(id).await),
+            None => None,
+        };
+        self.start_managed(req, false).await
+    }
+
+    fn conversation_lock(&self, key: String) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.conversation_locks.lock();
+        locks.retain(|_, lock| lock.strong_count() != 0);
+        if let Some(lock) = locks.get(&key).and_then(Weak::upgrade) {
+            return lock;
+        }
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        locks.insert(key, Arc::downgrade(&lock));
+        lock
+    }
+
+    fn conversation_key(id: &str, m: &dyn ManagedSession) -> String {
+        m.native_session_id()
+            .map(|native| public_id(m.agent(), &native))
+            .unwrap_or_else(|| id.to_string())
+    }
+
+    async fn lock_conversation(&self, id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let key = self
+            .find_managed(id)
+            .map(|(key, m)| Self::conversation_key(&key, m.as_ref()))
+            .unwrap_or_else(|| id.to_string());
+        self.conversation_lock(key).lock_owned().await
+    }
+
+    async fn start_managed(&self, req: CreateSession, on_send: bool) -> ApiResult<SessionSummary> {
         let mut req = req;
         req.model = req
             .model
@@ -2667,6 +2726,9 @@ impl AgentHub {
             };
             if let Some((id, m)) = self.find_managed(&target) {
                 if m.liveness() == Liveness::Live {
+                    if on_send {
+                        return Ok(self.managed_summary(&id, m.as_ref()));
+                    }
                     if m.origin() != "managed" {
                         return Err(ApiError::validation(
                             "this session is already controlled by SwitchTether",
@@ -2685,6 +2747,24 @@ impl AgentHub {
                 .ok_or_else(|| ApiError::not_found("unknown session to continue"))?;
             if s.agent != req.agent {
                 return Err(ApiError::validation("agent does not match the session"));
+            }
+            if !fork && s.liveness != Liveness::Live && !self.can_resume(&s) {
+                return Err(ApiError::unavailable_capability(
+                    "BLOCKED",
+                    "This conversation cannot be resumed on this computer.",
+                ));
+            }
+            if on_send
+                && (s.liveness == Liveness::Live
+                    || (s.agent == "claude_code"
+                        && self.claude.live_sessions_now().await.iter().any(|live| {
+                            live.session_id == s.native_id
+                                && !live.pid.is_some_and(owned_pids::is_owned)
+                        })))
+            {
+                return Err(ApiError::conflict(
+                    "This conversation is open in another agent window on the computer.",
+                ));
             }
             if !fork
                 && s.liveness == Liveness::Live
@@ -2722,20 +2802,11 @@ impl AgentHub {
         // Continuing (not forking) the conversation of a window that was closed (a VS Code panel
         // or Codex Desktop attached through the opt-in hook, keyed `attached:…`): the new process
         // takes over that key, so the page the phone has open keeps following the conversation.
-        let reuse_key = match &continue_from {
-            Some((s, false)) => self
-                .find_managed(&s.id)
-                .filter(|(k, m)| {
-                    k == &s.id && m.origin() != "managed" && self.resumes_on_send(m.as_ref())
-                })
-                .map(|(k, _)| k),
-            _ => None,
-        };
-        let id = match (&reuse_key, &known_native) {
-            (Some(k), _) => k.clone(),
-            (None, Some(n)) => public_id(&req.agent, n),
+        let id = match (&continue_from, &known_native) {
+            (Some((s, false)), _) => s.id.clone(),
+            (_, Some(n)) => public_id(&req.agent, n),
             // Codex / dsh name a new conversation when it starts; the session is re-keyed then.
-            (None, None) => format!("starting:{}", crate::util::new_id()),
+            (_, None) => format!("starting:{}", crate::util::new_id()),
         };
         let log = Arc::new(Mutex::new(SessionLog::new(
             id.clone(),
@@ -2994,6 +3065,7 @@ impl AgentHub {
             m.remove(&id);
             m.insert(id.clone(), session.clone());
         }
+        self.ttys.write().remove(&id);
         // A history view of this conversation must not tail the transcript a second time.
         self.loaded.lock().remove(&id);
         self.remember_options(&id);
@@ -3010,7 +3082,7 @@ impl AgentHub {
     /// (`claude --resume <id>`, `thread/resume`, `session/resume`) and keeps its id.
     async fn session_for_send(&self, id: &str) -> ApiResult<Arc<dyn ManagedSession>> {
         if let Some((_, m)) = self.find_managed(id) {
-            if m.liveness() == Liveness::Live || !self.resumes_on_send(m.as_ref()) {
+            if m.liveness() == Liveness::Live {
                 return Ok(m);
             }
         }
@@ -3020,53 +3092,54 @@ impl AgentHub {
             // options. `claude --resume`, `thread/resume` and `session/resume` restore the history
             // but start on the agent's defaults, so a model, effort or mode switched mid-session
             // was otherwise lost on the next message.
-            let previous = self
-                .find_managed(id)
-                .map(|(_, m)| NextStart::of(m.as_ref()))
-                .or_else(|| self.remembered.lock().get(id).cloned())
-                .unwrap_or_default();
-            let next = self
-                .next_start
-                .lock()
-                .remove(id)
-                .unwrap_or_default()
-                .or_previous(previous);
+            let next = self.options_for_resume(&s.id);
             let summary = self
-                .create_managed(CreateSession {
-                    agent: s.agent.clone(),
-                    cwd: s.cwd.clone().unwrap_or_default(),
-                    prompt: None,
-                    model: next.model,
-                    permission_mode: next.permission_mode,
-                    resume_from: Some(s.id.clone()),
-                    mode: Some("continue".into()),
-                    effort: next.effort,
-                })
+                .start_managed(
+                    CreateSession {
+                        agent: s.agent.clone(),
+                        cwd: s.cwd.clone().unwrap_or_default(),
+                        prompt: None,
+                        model: next.model,
+                        permission_mode: next.permission_mode,
+                        resume_from: Some(s.id.clone()),
+                        mode: Some("continue".into()),
+                        effort: next.effort,
+                    },
+                    true,
+                )
                 .await?;
+            self.next_start.lock().remove(&s.id);
             if let Some((_, m)) = self.find_managed(&summary.id) {
                 return Ok(m);
             }
         }
-        self.managed_or_blocked(id)
+        Err(Self::send_blocked())
     }
 
-    /// An ended session whose conversation a message resumes in a process SwitchTether starts:
-    /// its own managed runs, and sessions of a window that was closed (a VS Code panel or Codex
-    /// Desktop attached through the opt-in hook) once the conversation has an id. A mirrored
-    /// terminal is not resumed here: its conversation id may never have been matched.
-    fn resumes_on_send(&self, m: &dyn ManagedSession) -> bool {
-        m.liveness() != Liveness::Live
-            && m.terminal_id().is_none()
-            && m.native_session_id().is_some_and(|n| !n.is_empty())
+    fn options_for_resume(&self, id: &str) -> NextStart {
+        let previous = self
+            .find_managed(id)
+            .map(|(_, m)| NextStart::of(m.as_ref()))
+            .or_else(|| self.remembered.lock().get(id).cloned())
+            .unwrap_or_default();
+        self.next_start
+            .lock()
+            .get(id)
+            .cloned()
+            .unwrap_or_default()
+            .or_previous(previous)
     }
 
     /// History of an agent SwitchTether can resume: not running anywhere, agent installed.
     async fn resumable(&self, id: &str) -> Option<SessionSummary> {
         let s = self.summary(id).await?;
-        (s.liveness != Liveness::Live && self.can_resume(&s)).then_some(s)
+        self.can_resume(&s).then_some(s)
     }
 
     fn can_resume(&self, s: &SessionSummary) -> bool {
+        if s.liveness == Liveness::Live || s.native_id.is_empty() {
+            return false;
+        }
         let installed = match s.agent.as_str() {
             "claude_code" => self.claude.claude_bin.is_some(),
             "codex" => self.codex_bin.is_some(),
@@ -3074,7 +3147,11 @@ impl AgentHub {
             "agy" => self.agy_bin.is_some(),
             _ => false,
         };
-        installed && !s.native_id.is_empty()
+        installed
+            && self.find_managed(&s.id).is_none_or(|(_, m)| {
+                m.liveness() != Liveness::Live
+                    && m.resume_id().as_deref() == Some(s.native_id.as_str())
+            })
     }
 
     /// Change model and / or effort of a running session (`""` or `default`: back to the default).
@@ -3139,7 +3216,7 @@ impl AgentHub {
                 ),
             };
             let mut pending = self.next_start.lock();
-            let entry = pending.entry(id.to_string()).or_default();
+            let entry = pending.entry(s.id.clone()).or_default();
             if let Some(m) = model {
                 entry.model = m;
                 entry.model_set = true;
@@ -3152,8 +3229,14 @@ impl AgentHub {
                 entry.permission_mode = Some(m.to_string()).filter(|m| m != "default");
                 entry.permission_mode_set = true;
             }
-            s.model = entry.model.clone().or(s.model);
-            s.effort = entry.effort.clone();
+            drop(pending);
+            let current = self.options_for_resume(&s.id);
+            if current.model_set || current.model.is_some() {
+                s.model = current.model;
+            }
+            if current.effort_set || current.effort.is_some() {
+                s.effort = current.effort;
+            }
             return Ok(s);
         };
         if let Some(mode) = permission_mode.as_deref() {
@@ -3268,14 +3351,18 @@ impl AgentHub {
     /// SwitchTether's control, or it is a conversation SwitchTether resumes on the first message.
     pub async fn ensure_can_send(&self, id: &str) -> ApiResult<()> {
         if let Some((_, m)) = self.find_managed(id) {
-            if m.liveness() == Liveness::Live || !self.resumes_on_send(m.as_ref()) {
+            if m.liveness() == Liveness::Live {
                 return Ok(());
             }
         }
         if self.resumable(id).await.is_some() {
             return Ok(());
         }
-        self.managed_or_blocked(id).map(|_| ())
+        Err(Self::send_blocked())
+    }
+
+    fn send_blocked() -> ApiError {
+        ApiError::unavailable_capability("BLOCKED", "This conversation is read-only on the phone.")
     }
 
     fn managed_or_blocked(&self, id: &str) -> ApiResult<Arc<dyn ManagedSession>> {
@@ -3335,6 +3422,7 @@ impl AgentHub {
         } else {
             self.attachments()?.resolve(device_id, id, attachment_ids)?
         };
+        let _guard = self.lock_conversation(id).await;
         let m = self.session_for_send(id).await?;
         if (text.trim().is_empty() && images.is_empty() && atts.is_empty()) || text.len() > 200_000
         {
@@ -3424,8 +3512,18 @@ impl AgentHub {
 
     /// Stop a managed session's process (history stays readable).
     pub async fn stop(&self, id: &str) -> ApiResult<Value> {
-        let m = self.managed_or_blocked(id)?;
+        let _guard = self.lock_conversation(id).await;
+        let (key, m) = self
+            .find_managed(id)
+            .filter(|(_, m)| m.origin() == "managed")
+            .ok_or_else(|| {
+                ApiError::unavailable_capability(
+                    "BLOCKED",
+                    "Only sessions started by SwitchTether can be ended from the phone.",
+                )
+            })?;
         m.kill();
+        self.publish_session(&key);
         Ok(json!({ "stopped": true }))
     }
 
@@ -3499,6 +3597,9 @@ impl AgentHub {
                     continue;
                 }
                 let Some(hub) = hub.upgrade() else { break };
+                if full_tick {
+                    hub.refresh_observed_dsh().await;
+                }
                 let agy_changed = full_tick || agy_notified || hub.agy.changed();
                 if agy_changed {
                     let managed_native: Vec<String> = hub
@@ -3653,6 +3754,31 @@ impl AgentHub {
             .count()
     }
 
+    /// DSH's observed liveness can expire without a new event in its transcript. Notify an open
+    /// detail page so its composer switches from read-only to resume-on-send without a reload.
+    async fn refresh_observed_dsh(&self) {
+        let watched: Vec<_> = self
+            .loaded
+            .lock()
+            .iter()
+            .filter_map(|(id, l)| {
+                Some((id.clone(), l.tail.as_ref()?.path.clone(), l.dsh_liveness?))
+            })
+            .collect();
+        for (id, path, before) in watched {
+            let live = self.dsh_live_status(&path).is_some();
+            if live == (before == Liveness::Live) {
+                continue;
+            }
+            if let Some(summary) = self.summary(&id).await {
+                if let Some(l) = self.loaded.lock().get_mut(&id) {
+                    l.dsh_liveness = Some(summary.liveness);
+                }
+                self.bus.publish("session.upserted", json!(summary));
+            }
+        }
+    }
+
     /// Ends SwitchTether-managed background processes that have been idle longer than `max_idle`
     /// with no pending approvals/questions and no active sub-agents or background shells.
     /// Attached sessions (owned by the user's IDE or terminal) are never touched.
@@ -3660,22 +3786,30 @@ impl AgentHub {
     /// later resumes the same conversation seamlessly.
     pub fn reap_idle_managed(&self, max_idle: Duration) -> Vec<String> {
         let cutoff_ms = crate::util::now_ms() - max_idle.as_millis() as i64;
+        let idle = |s: &dyn ManagedSession| {
+            s.origin() == "managed"
+                && s.liveness() == Liveness::Live
+                && s.status() == "idle"
+                && !s.has_pending_requests()
+                && s.last_active_at_ms() <= cutoff_ms
+                && active_task_count(&s.log().lock()) == 0
+        };
         let candidates: Vec<(String, Arc<dyn ManagedSession>)> = {
             let m = self.managed.read();
             m.iter()
-                .filter(|(_, s)| {
-                    s.origin() == "managed"
-                        && s.liveness() == Liveness::Live
-                        && s.status() == "idle"
-                        && !s.has_pending_requests()
-                        && s.last_active_at_ms() <= cutoff_ms
-                        && active_task_count(&s.log().lock()) == 0
-                })
+                .filter(|(_, s)| idle(s.as_ref()))
                 .map(|(id, s)| (id.clone(), s.clone()))
                 .collect()
         };
         let mut reaped = Vec::with_capacity(candidates.len());
         for (id, session) in candidates {
+            let lock = self.conversation_lock(Self::conversation_key(&id, session.as_ref()));
+            let Ok(_guard) = lock.try_lock() else {
+                continue;
+            };
+            if !idle(session.as_ref()) {
+                continue;
+            }
             self.remember_options(&id);
             session.kill();
             self.publish_session(&id);
@@ -5769,6 +5903,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ended_terminal_can_resume_only_when_matched_to_its_own_conversation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bus = EventBus::new(16);
+        let hub = AgentHub::new(
+            bus.clone(),
+            Arc::new(UnavailableBackend),
+            ClaudeObserver::new(
+                tmp.path().to_path_buf(),
+                Some(tmp.path().join("missing-claude")),
+            ),
+        );
+        let terminals = crate::terminal::TerminalManager::new(bus, None);
+        let (input, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let term = terminals.create_external(
+            "Claude".into(),
+            tmp.path().display().to_string(),
+            80,
+            24,
+            input,
+        );
+        let id = "attached:terminal";
+        let tty = attached_tty::AttachedTty::new(
+            id.into(),
+            "claude_code",
+            tmp.path().to_path_buf(),
+            None,
+            Arc::new(Mutex::new(SessionLog::new(id, None))),
+            term,
+        );
+        hub.register_tty(id.into(), tty.clone());
+        assert!(tty.needs_native_id());
+        tty.set_native("native".into(), None, None, false);
+        tty.mark_ended();
+        let detail = hub.detail(id).await.unwrap();
+        assert_eq!(detail["capabilities"]["sendMessage"], "BLOCKED");
+        assert!(detail["capabilities"]["continueSession"].is_null());
+        assert!(hub.ensure_can_send(id).await.is_err());
+
+        tty.verify_native("native");
+        let detail = hub.detail(id).await.unwrap();
+        assert_eq!(detail["capabilities"]["sendMessage"], "PARTIAL");
+        assert_eq!(detail["resumable"], true);
+        hub.ensure_can_send(id).await.unwrap();
+        let err = hub.send_message(id, "next turn", None).await.unwrap_err();
+        // The executable is deliberately missing. Send attempted a new process, not TUI input.
+        assert_eq!(err.code, crate::error::ErrorCode::Internal);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
     async fn invalid_model_and_effort_are_refused_before_starting() {
         let hub = AgentHub::new(
             EventBus::new(16),
@@ -5837,6 +6021,9 @@ mod tests {
         assert_eq!(r["pending"], true);
         let d = hub.detail("claude:old-2").await.unwrap();
         assert_eq!(d["resumable"], true);
+        assert_eq!(d["model"], "fable");
+        assert_eq!(d["effort"], "high");
+        assert_eq!(d["permissionMode"], "plan");
         assert_eq!(d["nextStart"]["model"], "fable");
         assert_eq!(d["nextStart"]["permissionMode"], "plan");
         // Effort back to the default; the model stays.
@@ -6176,7 +6363,7 @@ mod tests {
         assert_eq!(caps.read_history, Some(CapStatus::Verified));
         assert_eq!(caps.live_events, None);
         assert_eq!(caps.send_message, Some(CapStatus::Blocked));
-        assert_eq!(caps.continue_session, Some(CapStatus::Partial));
+        assert_eq!(caps.continue_session, None);
         let matrix = hub.capability_matrix();
         let agy = matrix
             .as_array()
@@ -6307,6 +6494,7 @@ mod tests {
             claude: ClaudeObserver::new(tmp.path().join("claude"), None),
             agy: agy::live::AgyObserver::new(vec![root]),
             managed: RwLock::new(HashMap::new()),
+            conversation_locks: Mutex::new(HashMap::new()),
             codex_bin: None,
             dsh_bin: None,
             agy_bin: None,

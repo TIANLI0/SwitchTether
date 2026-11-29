@@ -287,7 +287,10 @@ secret is ≥ 16 chars). The redaction reuses CC Switch's sensitive-key classifi
   level or mode with a conversation: a run that ended in this desktop process passes its own on, otherwise agy's default
   applies. Such sessions advertise
   `sendMessage: "PARTIAL"` with `approve`/`interrupt` `BLOCKED` until they run. A session live in a window on the computer is
-  never resumed implicitly (observe-only; `continueSession` explains the explicit way).
+  never resumed implicitly (observe-only; `continueSession` explains the explicit way). A closed mirrored terminal can
+  resume on send when its conversation id was confirmed from the agent process. A cwd/time match alone is used for
+  viewing history. A message already recorded by the server continues to settle after a client disconnect, so clients
+  can check its command record without resending it.
 - `POST /v1/sessions/{id}/options` `{commandId, model?, effort?, permissionMode?}` (feature `session_options`, fixture
   `session_options.json`) — changes model, effort and / or permission mode of a **running** session the phone controls
   (started by SwitchTether, or attached through a takeover hook: VS Code panel, Codex Desktop); absent =

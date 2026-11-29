@@ -295,42 +295,52 @@ async fn send_message(
     Path(id): Path<String>,
     Json(body): Json<MessageBody>,
 ) -> Response {
-    let c = ctx.clone();
-    let client_id = body.command_id.clone();
-    idempotent(
-        &ctx,
-        dev.id().to_string(),
-        body.command_id,
-        "session.message",
-        || async move {
-            let r = c
-                .agents
-                .send_message_full(
-                    &id,
-                    &body.text,
-                    &body.images,
-                    &body.attachments,
-                    dev.id(),
-                    client_id.as_deref(),
-                )
-                .await?;
-            c.registry.audit(
-                Some(dev.id()),
-                "session.message",
-                Some(&id),
-                "ok",
-                Some(&format!(
-                    "{} chars, {} images, {} attachments",
-                    body.text.chars().count(),
-                    body.images.len(),
-                    body.attachments.len()
-                )),
-            );
-            c.stats.message_sent(dev.id(), &id);
-            Ok(r)
-        },
-    )
+    // A client disconnect must not leave the command pending mid-resume.
+    tokio::spawn(async move {
+        let c = ctx.clone();
+        let client_id = body.command_id.clone();
+        idempotent(
+            &ctx,
+            dev.id().to_string(),
+            body.command_id,
+            "session.message",
+            || async move {
+                let r = c
+                    .agents
+                    .send_message_full(
+                        &id,
+                        &body.text,
+                        &body.images,
+                        &body.attachments,
+                        dev.id(),
+                        client_id.as_deref(),
+                    )
+                    .await?;
+                c.registry.audit(
+                    Some(dev.id()),
+                    "session.message",
+                    Some(&id),
+                    "ok",
+                    Some(&format!(
+                        "{} chars, {} images, {} attachments",
+                        body.text.chars().count(),
+                        body.images.len(),
+                        body.attachments.len()
+                    )),
+                );
+                c.stats.message_sent(dev.id(), &id);
+                Ok(r)
+            },
+        )
+        .await
+    })
     .await
+    .unwrap_or_else(|e| {
+        axum::response::IntoResponse::into_response(crate::error::ApiError::internal(
+            "send session message",
+            e,
+        ))
+    })
 }
 
 #[derive(Deserialize)]

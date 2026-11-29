@@ -27,6 +27,10 @@ pub trait ManagedSession: Send + Sync {
     fn log(&self) -> Arc<Mutex<SessionLog>>;
     fn cwd(&self) -> PathBuf;
     fn native_session_id(&self) -> Option<String>;
+    /// Agent conversation id safe to use for a new process after this one exits.
+    fn resume_id(&self) -> Option<String> {
+        self.native_session_id()
+    }
     /// Pid of a process SwitchTether spawned for this session (not of attached user processes).
     fn pid(&self) -> Option<u32> {
         None
