@@ -7,7 +7,7 @@
 //! own persisted log with the same parser as observed sessions, so a managed session looks
 //! exactly like an observed one (PTC steps, sub-agents) and survives a phone reconnect.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -49,21 +49,25 @@ struct State {
     last_active_at_ms: i64,
 }
 
+type ReplyMap = HashMap<u64, oneshot::Sender<Result<Value, Value>>>;
+
 pub struct ManagedDsh {
     #[allow(dead_code)]
     id: String,
     options: ManagedDshOptions,
     log: Arc<Mutex<SessionLog>>,
-    stdin: tokio::sync::Mutex<Option<ChildStdin>>,
+    stdin: Arc<tokio::sync::Mutex<Option<ChildStdin>>>,
     child: Mutex<Option<Child>>,
     pid: Option<u32>,
-    next_id: AtomicU64,
-    replies: Mutex<HashMap<u64, oneshot::Sender<Result<Value, Value>>>>,
+    next_id: Arc<AtomicU64>,
+    replies: Arc<Mutex<ReplyMap>>,
     pending: Mutex<HashMap<String, PendingPermission>>,
     resolved: Mutex<HashMap<String, String>>,
     state: Arc<Mutex<State>>,
     /// A `session/prompt` is in flight (ACP allows one per session).
     prompting: Arc<AtomicBool>,
+    /// Messages sent while a prompt is in flight; drained FIFO once each turn settles.
+    queued: Arc<Mutex<VecDeque<String>>>,
 }
 
 /// Tails a dsh session's persisted log into `log` (published live) while `alive()` holds,
@@ -192,10 +196,10 @@ impl ManagedDsh {
             pid: child.id(),
             options,
             log,
-            stdin: tokio::sync::Mutex::new(stdin),
+            stdin: Arc::new(tokio::sync::Mutex::new(stdin)),
             child: Mutex::new(Some(child)),
-            next_id: AtomicU64::new(1),
-            replies: Mutex::new(HashMap::new()),
+            next_id: Arc::new(AtomicU64::new(1)),
+            replies: Arc::new(Mutex::new(HashMap::new())),
             pending: Mutex::new(HashMap::new()),
             resolved: Mutex::new(HashMap::new()),
             state: Arc::new(Mutex::new(State {
@@ -207,6 +211,7 @@ impl ManagedDsh {
                 last_active_at_ms: now,
             })),
             prompting: Arc::new(AtomicBool::new(false)),
+            queued: Arc::new(Mutex::new(VecDeque::new())),
         });
         let reader = me.clone();
         tokio::spawn(async move {
@@ -417,6 +422,8 @@ impl ManagedDsh {
             st.liveness = Liveness::Ended;
             st.status = "completed";
         }
+        self.prompting.store(false, Ordering::SeqCst);
+        self.queued.lock().clear();
         for (_, tx) in self.replies.lock().drain() {
             let _ = tx.send(Err(json!({ "message": "process exited" })));
         }
@@ -430,6 +437,53 @@ impl ManagedDsh {
             });
         }
     }
+}
+
+async fn write_dsh_prompt(
+    stdin: &tokio::sync::Mutex<Option<ChildStdin>>,
+    next_id: &AtomicU64,
+    replies: &Mutex<ReplyMap>,
+    state: &Mutex<State>,
+    sid: &str,
+    text: &str,
+) -> ApiResult<oneshot::Receiver<Result<Value, Value>>> {
+    {
+        let mut st = state.lock();
+        // Title from the user's own words, never from the attachment path block.
+        let own = crate::agents::attachments::split(text).map_or(text.to_string(), |(t, _)| t);
+        if st.title.is_none() && !own.trim().is_empty() {
+            st.title = Some(own.chars().take(80).collect());
+        }
+        st.status = "busy";
+        st.last_active_at_ms = crate::util::now_ms();
+    }
+    let id = next_id.fetch_add(1, Ordering::SeqCst);
+    let (tx, rx) = oneshot::channel();
+    replies.lock().insert(id, tx);
+    let payload = json!({
+        "jsonrpc": "2.0", "id": id, "method": "session/prompt",
+        "params": { "sessionId": sid, "prompt": [{ "type": "text", "text": text }] },
+    });
+    let write_res = async {
+        let mut g = stdin.lock().await;
+        let w = g
+            .as_mut()
+            .ok_or_else(|| ApiError::conflict("the dsh process has exited"))?;
+        let mut line = serde_json::to_vec(&payload).map_err(|e| ApiError::internal("encode", e))?;
+        line.push(b'\n');
+        w.write_all(&line)
+            .await
+            .map_err(|e| ApiError::internal("write to dsh", e))?;
+        w.flush()
+            .await
+            .map_err(|e| ApiError::internal("write to dsh", e))
+    }
+    .await;
+    if let Err(e) = write_res {
+        replies.lock().remove(&id);
+        return Err(e);
+    }
+    Ok(rx)
 }
 
 #[async_trait]
@@ -491,11 +545,19 @@ impl ManagedSession for ManagedDsh {
         if self.state.lock().liveness != Liveness::Live {
             return Err(ApiError::conflict("the dsh process has exited"));
         }
-        // ACP allows one prompt per session at a time.
-        if self.prompting.swap(true, Ordering::SeqCst) {
-            return Err(ApiError::conflict(
-                "DeepSeek Harness is still working on the previous message; wait or interrupt it",
-            ));
+        // ACP allows one `session/prompt` in flight at a time. Queue mid-turn messages FIFO
+        // so sending while DeepSeek Harness is busy succeeds and runs as soon as the turn settles.
+        {
+            let mut q = self.queued.lock();
+            if self.prompting.swap(true, Ordering::SeqCst) {
+                if q.len() >= 16 {
+                    return Err(ApiError::conflict(
+                        "Too many messages queued for DeepSeek Harness; wait for the current turn to finish",
+                    ));
+                }
+                q.push_back(text.to_string());
+                return Ok(());
+            }
         }
         let sid = match self.state.lock().session_id.clone() {
             Some(s) => s,
@@ -504,78 +566,102 @@ impl ManagedSession for ManagedDsh {
                 return Err(ApiError::conflict("the dsh session is not open yet"));
             }
         };
-        {
-            let mut st = self.state.lock();
-            // Title from the user's own words, never from the attachment path block.
-            let own = crate::agents::attachments::split(text).map_or(text.to_string(), |(t, _)| t);
-            if st.title.is_none() && !own.trim().is_empty() {
-                st.title = Some(own.chars().take(80).collect());
-            }
-            st.status = "busy";
-            st.last_active_at_ms = crate::util::now_ms();
-        }
-        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
-        let (tx, rx) = oneshot::channel();
-        self.replies.lock().insert(id, tx);
-        self.write_line(&json!({
-            "jsonrpc": "2.0", "id": id, "method": "session/prompt",
-            "params": { "sessionId": sid, "prompt": [{ "type": "text", "text": text }] },
-        }))
+        let mut rx = match write_dsh_prompt(
+            &self.stdin,
+            &self.next_id,
+            &self.replies,
+            &self.state,
+            &sid,
+            text,
+        )
         .await
-        .inspect_err(|_| {
-            self.replies.lock().remove(&id);
-            self.prompting.store(false, Ordering::SeqCst);
-        })?;
+        {
+            Ok(rx) => rx,
+            Err(e) => {
+                self.prompting.store(false, Ordering::SeqCst);
+                return Err(e);
+            }
+        };
         // The prompt settles when the whole turn (and its sub-agents) is done; the phone's request
         // returns as soon as it is accepted.
         let state = self.state.clone();
         let prompting = self.prompting.clone();
         let log = self.log.clone();
+        let stdin = self.stdin.clone();
+        let next_id = self.next_id.clone();
+        let replies = self.replies.clone();
+        let queued = self.queued.clone();
         tokio::spawn(async move {
-            let r = rx.await;
-            prompting.store(false, Ordering::SeqCst);
-            {
-                let mut st = state.lock();
-                if st.liveness == Liveness::Live && st.status != "waiting" {
-                    st.status = "idle";
+            loop {
+                let r = rx.await;
+                if let Ok(Err(e)) = r {
+                    let msg = e
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("the prompt failed")
+                        .to_string();
+                    log.lock().upsert(
+                        EventDraft::new(
+                            format!("dsh-error:{}", crate::util::now_ms()),
+                            "error",
+                            crate::util::now_rfc3339(),
+                            json!({ "message": msg }),
+                        ),
+                        true,
+                    );
                 }
-                st.last_active_at_ms = crate::util::now_ms();
-            }
-            // The prompt settled (finished, cancelled or failed). Unless the log still shows the
-            // turn open (its `turn/end` arrives with the next tail and publishes itself), say so
-            // now: the status relay refreshes the phone's summary on this event.
-            if !super::log_turn_running(&log) {
-                log.lock().upsert(
-                    EventDraft::new(
-                        super::ROLLING_STATUS_ID,
-                        "status",
-                        crate::util::now_rfc3339(),
-                        json!({ "state": "idle" }),
-                    ),
-                    true,
-                );
-            }
-            if let Ok(Err(e)) = r {
-                let msg = e
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("the prompt failed")
-                    .to_string();
-                log.lock().upsert(
-                    EventDraft::new(
-                        format!("dsh-error:{}", crate::util::now_ms()),
-                        "error",
-                        crate::util::now_rfc3339(),
-                        json!({ "message": msg }),
-                    ),
-                    true,
-                );
+                let next = {
+                    let mut q = queued.lock();
+                    if state.lock().liveness == Liveness::Live {
+                        q.pop_front()
+                    } else {
+                        q.clear();
+                        None
+                    }
+                };
+                if let Some(next_text) = next {
+                    match write_dsh_prompt(&stdin, &next_id, &replies, &state, &sid, &next_text)
+                        .await
+                    {
+                        Ok(next_rx) => {
+                            rx = next_rx;
+                            continue;
+                        }
+                        Err(e) => {
+                            log::warn!("[dsh] failed to dispatch queued prompt: {}", e.message);
+                        }
+                    }
+                }
+                prompting.store(false, Ordering::SeqCst);
+                {
+                    let mut st = state.lock();
+                    if st.liveness == Liveness::Live && st.status != "waiting" {
+                        st.status = "idle";
+                    }
+                    st.last_active_at_ms = crate::util::now_ms();
+                }
+                // The prompt settled (finished, cancelled or failed). Unless the log still shows the
+                // turn open (its `turn/end` arrives with the next tail and publishes itself), say so
+                // now: the status relay refreshes the phone's summary on this event.
+                if !super::log_turn_running(&log) {
+                    log.lock().upsert(
+                        EventDraft::new(
+                            super::ROLLING_STATUS_ID,
+                            "status",
+                            crate::util::now_rfc3339(),
+                            json!({ "state": "idle" }),
+                        ),
+                        true,
+                    );
+                }
+                break;
             }
         });
         Ok(())
     }
 
     async fn interrupt(&self) -> ApiResult<()> {
+        self.queued.lock().clear();
         let sid = self
             .state
             .lock()
