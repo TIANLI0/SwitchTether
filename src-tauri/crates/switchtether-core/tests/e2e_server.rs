@@ -288,6 +288,26 @@ async fn revocation_closes_event_stream_immediately() {
             r#"{"type":"ping"}"#.into(),
         ))
         .await;
+    // A keepalive request is clamped and acknowledged with the applied interval.
+    let _ = ws
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            r#"{"type":"keepalive","intervalSec":100000}"#.into(),
+        ))
+        .await;
+    let applied = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(m)) = ws.next().await {
+            if let tokio_tungstenite::tungstenite::Message::Text(t) = m {
+                let v: serde_json::Value = serde_json::from_str(&t).unwrap();
+                if v["type"] == "keepalive" {
+                    return v["intervalSec"].as_u64();
+                }
+            }
+        }
+        None
+    })
+    .await
+    .unwrap();
+    assert_eq!(applied, Some(300));
     f.handle.ctx.revoke_device(&device_id, "test").unwrap();
     let closed = tokio::time::timeout(Duration::from_secs(5), async {
         while let Some(m) = ws.next().await {

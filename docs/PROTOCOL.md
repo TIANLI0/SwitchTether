@@ -149,6 +149,7 @@ the JSON body or as header `Idempotency-Key`.
 { "type": "event", "seq": 1042, "epoch": "…", "ts": "…", "topic": "session.event", "data": { … } }
 { "type": "resync", "epoch": "…", "headSeq": 1042, "reason": "gap|epoch_changed" }
 { "type": "pong", "ts": "…" }
+{ "type": "keepalive", "intervalSec": 240 }
 ```
 
 Client → server: `{ "type": "ping" }` (every 20 s; the server answers `pong`). All topics are
@@ -165,6 +166,16 @@ delivered to every device; `command.completed` only to the device that issued th
 - The server also sends a WebSocket Ping frame every 20 s. The client's Pong (sent by any
   WebSocket stack without application code) counts as traffic, so a socket stays up while the
   phone's CPU sleeps and its own `ping` timer cannot run.
+- Keepalive interval (optional): the client may send
+  `{ "type": "keepalive", "intervalSec": n }` at any time. The server clamps `n` to 20…300,
+  sends its Ping frames at that interval from then on, allows `max(60, n + 40)` s of silence
+  before `4408`, and answers `{ "type": "keepalive", "intervalSec": <applied> }`. A server
+  without this answers nothing and keeps 20 s; the client then keeps its own 20 s `ping`. After
+  the answer the client sends its `ping` at the applied interval too. The Android client asks
+  for a long interval (75 s through a WebSocket relay, whose proxies drop sockets idle for
+  about 100 s; 240 s otherwise) while the app is in the background and no task is running, and
+  for 20 s again when the app is opened: fewer radio wake-ups, same socket. A new socket starts
+  at 20 s.
 - Clients should not take silence measured across their own sleep as a dead socket: the
   Android client measures silence on a clock that pauses during sleep, and confirms a suspected
   dead socket with one `ping` (10 s to answer) before reconnecting. After a network change it

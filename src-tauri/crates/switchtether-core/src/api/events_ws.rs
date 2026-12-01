@@ -18,8 +18,24 @@ use crate::events::Replay;
 pub const PING_TIMEOUT: Duration = Duration::from_secs(60);
 /// How often the server pings the phone (well inside [PING_TIMEOUT] and the relay's idle limit).
 pub const SERVER_PING_INTERVAL: Duration = Duration::from_secs(20);
+/// Longest keepalive interval a client may ask for (`{"type":"keepalive"}`): below the relay's
+/// 10 min idle limit and common NAT timeouts.
+pub const MAX_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(300);
+/// How long after an unanswered server Ping the socket is closed when the interval was raised.
+const KEEPALIVE_GRACE: Duration = Duration::from_secs(40);
 pub const CLOSE_REVOKED: u16 = 4403;
 pub const CLOSE_IDLE: u16 = 4408;
+
+/// The interval the server uses for a client's `{"type":"keepalive","intervalSec":n}`.
+pub fn keepalive_interval(requested_secs: u64) -> Duration {
+    Duration::from_secs(requested_secs).clamp(SERVER_PING_INTERVAL, MAX_KEEPALIVE_INTERVAL)
+}
+
+/// Silence allowed on a socket whose keepalive interval is `interval`: one Ping may go
+/// unanswered for [KEEPALIVE_GRACE], and never less than [PING_TIMEOUT].
+pub fn idle_timeout(interval: Duration) -> Duration {
+    (interval + KEEPALIVE_GRACE).max(PING_TIMEOUT)
+}
 
 pub fn routes() -> Router<Arc<ApiContext>> {
     Router::new().route("/v1/events", get(events))
@@ -91,7 +107,8 @@ async fn run(ctx: Arc<ApiContext>, dev: AuthDevice, q: EventsQuery, mut socket: 
         }
     }
 
-    let mut deadline = tokio::time::Instant::now() + PING_TIMEOUT;
+    let mut idle = PING_TIMEOUT;
+    let mut deadline = tokio::time::Instant::now() + idle;
     // Our own keepalive: a phone whose CPU sleeps cannot run its ping timer, but an incoming
     // packet wakes it long enough for its WebSocket stack to answer a Ping frame with a Pong
     // (any client does so without application code). That Pong counts as traffic below, so a
@@ -145,22 +162,38 @@ async fn run(ctx: Arc<ApiContext>, dev: AuthDevice, q: EventsQuery, mut socket: 
             },
             msg = socket.recv() => match msg {
                 Some(Ok(Message::Text(t))) => {
-                    deadline = tokio::time::Instant::now() + PING_TIMEOUT;
                     if let Ok(v) = serde_json::from_str::<serde_json::Value>(&t) {
                         if v["type"] == "ping"
                             && !send_json(&mut socket, &json!({ "type": "pong", "ts": crate::util::now_rfc3339() })).await
                         {
                             return;
                         }
+                        // The phone picks a longer interval while nobody looks at it (fewer
+                        // radio wake-ups) and the default again when the app is in use.
+                        if v["type"] == "keepalive" {
+                            if let Some(secs) = v["intervalSec"].as_u64() {
+                                let interval = keepalive_interval(secs);
+                                idle = idle_timeout(interval);
+                                keepalive = tokio::time::interval_at(
+                                    tokio::time::Instant::now() + interval,
+                                    interval,
+                                );
+                                keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                                if !send_json(&mut socket, &json!({ "type": "keepalive", "intervalSec": interval.as_secs() })).await {
+                                    return;
+                                }
+                            }
+                        }
                     }
+                    deadline = tokio::time::Instant::now() + idle;
                 }
                 Some(Ok(Message::Ping(p))) => {
-                    deadline = tokio::time::Instant::now() + PING_TIMEOUT;
+                    deadline = tokio::time::Instant::now() + idle;
                     let _ = socket.send(Message::Pong(p)).await;
                 }
                 Some(Ok(Message::Close(_))) | None | Some(Err(_)) => return,
                 Some(Ok(_)) => {
-                    deadline = tokio::time::Instant::now() + PING_TIMEOUT;
+                    deadline = tokio::time::Instant::now() + idle;
                 }
             }
         }
@@ -173,6 +206,27 @@ async fn run(ctx: Arc<ApiContext>, dev: AuthDevice, q: EventsQuery, mut socket: 
         {
             close(&mut socket, CLOSE_REVOKED, "device revoked").await;
             return;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keepalive_interval_is_clamped() {
+        assert_eq!(keepalive_interval(0), SERVER_PING_INTERVAL);
+        assert_eq!(keepalive_interval(75), Duration::from_secs(75));
+        assert_eq!(keepalive_interval(86_400), MAX_KEEPALIVE_INTERVAL);
+    }
+
+    #[test]
+    fn idle_timeout_outlasts_one_interval() {
+        assert_eq!(idle_timeout(SERVER_PING_INTERVAL), PING_TIMEOUT);
+        for secs in [20, 75, 240, 300] {
+            let interval = Duration::from_secs(secs);
+            assert!(idle_timeout(interval) > interval);
         }
     }
 }
