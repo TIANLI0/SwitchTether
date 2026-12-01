@@ -397,7 +397,7 @@ fn spawn_child(
 }
 
 /// The child and everything it starts (dsh.exe → node on Windows).
-struct ProcessTree {
+pub(crate) struct ProcessTree {
     #[cfg(windows)]
     job: Option<job::Job>,
     #[cfg(unix)]
@@ -405,7 +405,7 @@ struct ProcessTree {
 }
 
 impl ProcessTree {
-    fn attach(child: &tokio::process::Child) -> Self {
+    pub(crate) fn attach(child: &tokio::process::Child) -> Self {
         #[cfg(windows)]
         {
             Self {
@@ -425,7 +425,7 @@ impl ProcessTree {
         }
     }
 
-    async fn kill(self, child: &mut tokio::process::Child) {
+    pub(crate) async fn kill(self, child: &mut tokio::process::Child) {
         #[cfg(windows)]
         {
             if let Some(j) = &self.job {

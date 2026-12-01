@@ -5658,9 +5658,9 @@
         "enabledToast": "Aktiviert. Beende Codex Desktop und starte es neu."
       },
       "cli": {
-        "label": "Terminal · st-claude / st-codex / st-agy",
-        "description": "Fügt die Befehle st-claude, st-codex und st-agy hinzu ({{dir}}). Nutze sie statt claude / codex / agy für Sitzungen, die du vom Handy erreichen willst; claude, codex und agy selbst bleiben unverändert.",
-        "enabledToast": "Aktiviert. Öffne ein neues Terminal und starte st-claude, st-codex oder st-agy."
+        "label": "Terminal · st-claude / st-codex / st-agy / st-opencode",
+        "description": "Fügt die Befehle st-claude, st-codex, st-agy und st-opencode hinzu ({{dir}}). Nutze sie statt claude / codex / agy / opencode für Sitzungen, die du vom Handy erreichen willst; claude, codex, agy und opencode selbst bleiben unverändert. Mit st-opencode sendet, genehmigt und antwortet das Handy über OpenCodes eigenen Server (127.0.0.1, zufälliges Passwort).",
+        "enabledToast": "Aktiviert. Öffne ein neues Terminal und starte st-claude, st-codex, st-agy oder st-opencode."
       },
       "dsh": {
         "label": "DeepSeek Harness · Web",

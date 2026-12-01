@@ -15,7 +15,7 @@
 //!   Code panels start through the shim; open panels are not affected.
 //! - `codex_desktop` (Windows): user environment variable `CODEX_CLI_PATH`.
 //!   Codex Desktop picks it up after it is restarted.
-//! - `cli`: `st-claude` / `st-codex` launchers in `~/.switchtether/bin`
+//! - `cli`: `st-claude` / `st-codex` / `st-agy` / `st-opencode` launchers in `~/.switchtether/bin`
 //!   (Windows: that folder is added to the user PATH). Plain `claude` /
 //!   `codex` are never redirected.
 //! - `dsh`: the SwitchTether bridge plugin in DeepSeek Harness's `web` profile, installed with
@@ -416,7 +416,7 @@ fn codex_set(enable: bool, st: &mut TakeoverState) -> Result<Vec<Value>, String>
 fn launcher_paths() -> Vec<(PathBuf, String)> {
     let shim = installed_shim();
     let s = shim.to_string_lossy();
-    ["claude", "codex", "agy"]
+    ["claude", "codex", "agy", "opencode"]
         .iter()
         .map(|agent| {
             if cfg!(windows) {

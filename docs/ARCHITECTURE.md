@@ -67,7 +67,8 @@ from the CC Switch database so upstream schema migrations never interact with it
   index; per-session `SessionLog` (seq, in-place updates, bounded payload store); transcript
   tailers; `ManagedSession` trait with `ManagedClaude` (stream-json control protocol) and
   `ManagedCodex` (own `codex app-server`), `ManagedDsh` / `ManagedAgy` (ACP servers `dsh --profile acp`,
-  `agy acp`; docs/AGY_REMOTE.md).
+  `agy acp`; docs/AGY_REMOTE.md), `ManagedOpenCode` (own `opencode serve` over HTTP + SSE, OpenCode's database
+  read-only for history; docs/OPENCODE_REMOTE.md).
 
 ### 2.3 Lifecycle
 - Remote access is **on by default** for new installs (no `remote/config.json` yet); turning it

@@ -181,6 +181,7 @@ async fn serve(
     let agent = match hello.get("agent").and_then(|a| a.as_str()) {
         Some("codex") => "codex",
         Some("agy") => "agy",
+        Some("opencode") => "opencode",
         _ => "claude_code",
     };
     let new_log = |id: &str| Arc::new(Mutex::new(SessionLog::new(id, Some(hub.bus()))));
@@ -273,6 +274,7 @@ async fn serve(
             let title = match agent {
                 "codex" => "Codex (terminal)",
                 "agy" => "Antigravity (terminal)",
+                "opencode" => "OpenCode (terminal)",
                 _ => "Claude Code (terminal)",
             };
             let term = terms.create_external(
@@ -285,6 +287,28 @@ async fn serve(
             let id = format!("attached:{}", crate::util::new_id());
             let pid = hello.get("pid").and_then(|p| p.as_u64()).map(|p| p as u32);
             let tty = AttachedTty::new(id.clone(), agent, cwd, pid, new_log(&id), term.clone());
+            // `st-opencode`: the TUI's own server on 127.0.0.1 (port and password from the shim).
+            if agent == "opencode" {
+                let srv = hello.get("server");
+                let port = srv
+                    .and_then(|s| s.get("port"))
+                    .and_then(|p| p.as_u64())
+                    .and_then(|p| u16::try_from(p).ok())
+                    .filter(|p| *p > 0);
+                let user = srv
+                    .and_then(|s| s.get("username"))
+                    .and_then(|u| u.as_str())
+                    .unwrap_or("opencode");
+                let password = srv.and_then(|s| s.get("password")).and_then(|p| p.as_str());
+                if let (Some(port), Some(password)) = (port, password) {
+                    tty.set_oc_server(crate::agents::opencode::http::OcClient::new(
+                        port,
+                        user,
+                        password,
+                        Some(tty.cwd().to_string_lossy().into_owned()),
+                    ));
+                }
+            }
             hub.register_tty(id.clone(), tty.clone());
             let mut refresh = tokio::time::interval(Duration::from_secs(2));
             let mut exit_code = None;

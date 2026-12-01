@@ -118,11 +118,38 @@ const AGY: &[Mode] = &[
     },
 ];
 
+/// OpenCode: its `build` / `plan` agents, plus approvals SwitchTether gives on the user's behalf
+/// for a session it runs (OpenCode itself asks only where the user's configuration says `ask`).
+const OPENCODE: &[Mode] = &[
+    Mode {
+        id: "default",
+        label: "Default",
+        description: "The build agent; asks where your OpenCode permission settings say \"ask\".",
+    },
+    Mode {
+        id: "acceptEdits",
+        label: "Accept edits",
+        description: "Approves file edits without asking; asks for the rest per your settings.",
+    },
+    Mode {
+        id: "plan",
+        label: "Plan",
+        description: "OpenCode's plan agent: reads and plans, no edits.",
+    },
+    Mode {
+        id: FULL_ACCESS,
+        label: "Bypass permissions",
+        description:
+            "Approves every request without asking (like opencode --auto). Like a remote terminal.",
+    },
+];
+
 fn table(agent: &str) -> &'static [Mode] {
     match agent {
         "claude_code" => CLAUDE,
         "codex" => CODEX,
         "agy" => AGY,
+        "opencode" => OPENCODE,
         _ => &[],
     }
 }
@@ -156,6 +183,8 @@ pub fn normalize(agent: &str, mode: &str) -> Option<&'static str> {
         ("claude_code", "manual") => "default",
         ("agy", "accept-edits") => "acceptEdits",
         ("agy", "dangerously-skip-permissions" | "yolo") => FULL_ACCESS,
+        ("opencode", "build") => "default",
+        ("opencode", "yolo") => FULL_ACCESS,
         (_, m) => m,
     };
     table(agent).iter().find(|m| m.id == mode).map(|m| m.id)
@@ -164,7 +193,7 @@ pub fn normalize(agent: &str, mode: &str) -> Option<&'static str> {
 /// Whether choosing `mode` (any agent's spelling) needs the biometric step-up (see
 /// [`FULL_ACCESS`]).
 pub fn needs_step_up(mode: &str) -> bool {
-    ["claude_code", "codex", "agy"]
+    ["claude_code", "codex", "agy", "opencode"]
         .iter()
         .any(|a| normalize(a, mode) == Some(FULL_ACCESS))
 }
@@ -267,6 +296,14 @@ mod tests {
         assert!(needs_step_up("danger-full-access"));
         assert!(needs_step_up("dangerously-skip-permissions"));
         assert!(!needs_step_up("auto"));
+        assert_eq!(normalize("opencode", "build"), Some("default"));
+        assert_eq!(normalize("opencode", "plan"), Some("plan"));
+        assert_eq!(normalize("opencode", "acceptEdits"), Some("acceptEdits"));
+        assert_eq!(normalize("opencode", "auto"), None);
+        assert_eq!(
+            normalize("opencode", "bypassPermissions"),
+            Some(FULL_ACCESS)
+        );
     }
 
     #[test]

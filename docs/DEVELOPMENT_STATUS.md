@@ -1035,3 +1035,16 @@ above refer to the tree before the split. This repository keeps the wire protoco
 `protocol/fixtures/relay/`) and remains the release hub: `release.yml` builds and signs the APK
 from SwitchTether-Android at the release tag and attaches it here, so the in-app updater keeps
 reading this repository's releases.
+
+## OpenCode (2026-12-01)
+
+| Item | Status | Evidence |
+|---|---|---|
+| History / search / live observation from OpenCode's database (read-only) | DONE (observation PARTIAL: no `waiting`) | `agents::opencode::hub_tests`, mapper tests on recorded real streams |
+| Managed sessions on own `opencode serve`: send, stream, tools, diffs, approvals (409), questions, interrupt, resume on send, fork, `/compact`, model / variant / modes, session tools | DONE | live `examples/opencode_smoke.rs` (opencode 1.19.6), `managed_tests` (fake server) |
+| `st-opencode`: TUI mirrored, controlled through its own server | DONE (live headless) / UNTESTED in a user's terminal | live `examples/opencode_tty_smoke.rs` |
+| Android: launcher (`managed_opencode`), badge / notification icons, slash commands, `provider/model` names | DONE (unit) / UNTESTED on a device | `OpenCodeAppsTest`, `ProtocolFixturesTest` |
+
+The local opencode was upgraded from 1.2.24 to 1.19.6 (`bun add -g opencode-ai@latest`): 1.2.24's GitHub Copilot
+provider no longer worked. In 1.19.6 the existing Copilot login is not loaded (needs `opencode auth login` again);
+the live runs used OpenCode Zen's free `deepseek-v4.1-flash-free`.

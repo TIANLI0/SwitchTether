@@ -682,5 +682,29 @@ claude-sonnet-5-5-medium	Claude Sonnet 5.5 (Medium)
             crate::agents::model_catalog("agy", &crate::agents::agy::group_models(&pairs));
         built["permissionModes"] = crate::agents::permission::modes("agy");
         assert_eq!(built, fixture);
+        // OpenCode: `GET /config/providers` of its server, `provider/model` ids, the model's
+        // variants as effort levels (least to most).
+        let fixture: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(root.join("model_options_opencode.json")).unwrap(),
+        )
+        .unwrap();
+        let providers = serde_json::json!({
+            "providers": [
+                {"id": "github-copilot", "name": "GitHub Copilot", "models": {
+                    "claude-sonnet-4.6": {"name": "Claude Sonnet 4.6", "limit": {"context": 200000}, "variants": {"thinking": {}}},
+                    "gpt-6-luna": {"name": "GPT-6 Luna", "limit": {"context": 1050000}, "variants": {"high": {}, "low": {}, "medium": {}}}
+                }},
+                {"id": "opencode", "name": "OpenCode Zen", "models": {
+                    "big-pickle": {"name": "Big Pickle", "limit": {"context": 200000}}
+                }}
+            ],
+            "default": {"opencode": "big-pickle"}
+        });
+        let mut built = crate::agents::model_catalog(
+            "opencode",
+            &crate::agents::opencode::models_from_providers(&providers),
+        );
+        built["permissionModes"] = crate::agents::permission::modes("opencode");
+        assert_eq!(built, fixture);
     }
 }

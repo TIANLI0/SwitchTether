@@ -5656,9 +5656,9 @@
         "enabledToast": "Включено. Закройте и снова запустите Codex Desktop."
       },
       "cli": {
-        "label": "Терминал · st-claude / st-codex / st-agy",
-        "description": "Добавляет команды st-claude, st-codex и st-agy ({{dir}}). Используйте их вместо claude / codex / agy для сессий, к которым нужен доступ с телефона; сами claude, codex и agy не меняются.",
-        "enabledToast": "Включено. Откройте новый терминал и запустите st-claude, st-codex или st-agy."
+        "label": "Терминал · st-claude / st-codex / st-agy / st-opencode",
+        "description": "Добавляет команды st-claude, st-codex, st-agy и st-opencode ({{dir}}). Используйте их вместо claude / codex / agy / opencode для сессий, к которым нужен доступ с телефона; сами claude, codex, agy и opencode не меняются. С st-opencode телефон отправляет, одобряет и отвечает через собственный сервер OpenCode (127.0.0.1, случайный пароль).",
+        "enabledToast": "Включено. Откройте новый терминал и запустите st-claude, st-codex, st-agy или st-opencode."
       },
       "dsh": {
         "label": "DeepSeek Harness · Web",

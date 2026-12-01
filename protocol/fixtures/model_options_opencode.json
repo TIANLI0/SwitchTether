@@ -1,0 +1,16 @@
+{
+  "agent": "opencode",
+  "models": [
+    { "id": "github-copilot/claude-sonnet-4.6", "label": "Claude Sonnet 4.6 · GitHub Copilot", "description": "200k context", "efforts": ["thinking"] },
+    { "id": "github-copilot/gpt-6-luna", "label": "GPT-6 Luna · GitHub Copilot", "description": "1050k context", "efforts": ["low", "medium", "high"] },
+    { "id": "opencode/big-pickle", "label": "Big Pickle · OpenCode Zen", "description": "200k context · provider default", "efforts": [] }
+  ],
+  "efforts": [],
+  "source": "agent",
+  "permissionModes": [
+    {"id": "default", "label": "Default", "description": "The build agent; asks where your OpenCode permission settings say \"ask\".", "dangerous": false},
+    {"id": "acceptEdits", "label": "Accept edits", "description": "Approves file edits without asking; asks for the rest per your settings.", "dangerous": false},
+    {"id": "plan", "label": "Plan", "description": "OpenCode's plan agent: reads and plans, no edits.", "dangerous": false},
+    {"id": "bypassPermissions", "label": "Bypass permissions", "description": "Approves every request without asking (like opencode --auto). Like a remote terminal.", "dangerous": true}
+  ]
+}

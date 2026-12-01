@@ -257,7 +257,9 @@ secret is ≥ 16 chars). The redaction reuses CC Switch's sensitive-key classifi
   `claude:<uuid>` (Claude Code gets `--session-id <uuid>`; its transcript is Claude Code's own
   `~/.claude/projects/<dir>/<uuid>.jsonl`, listed by `claude --resume` and the IDE's history), `codex:<thread id>`,
   `dsh:<session id>`, `agy:<session id>` (Google Antigravity through its ACP server `agy acp`, feature `managed_agy`;
-  see [AGY_REMOTE.md](AGY_REMOTE.md); the conversation is agy's own and stays in its history). The same id names the
+  see [AGY_REMOTE.md](AGY_REMOTE.md); the conversation is agy's own and stays in its history), `opencode:<ses_…>`
+  (OpenCode on SwitchTether's own `opencode serve`, feature `managed_opencode`; see [OPENCODE_REMOTE.md](OPENCODE_REMOTE.md);
+  `model` is `provider/model`, `effort` one of that model's variants, `mode: "fork"` supported). The same id names the
   conversation as history after the process ends or the desktop restarts.
   `effort`: Claude Code `low|medium|high|xhigh|max` (`--effort`), Codex `none|minimal|low|medium|high|xhigh`
   (`turn/start` `effort`), Antigravity `low|medium|high|xhigh` (its `thought_level` session option; a level the chosen
@@ -761,6 +763,18 @@ this change used `managed:<random>` ids that disappeared with the process.
     `export` formats the conversation as text. Observed/history Antigravity sessions also offer the read-only subset
     (`task_output`, `plan`, `mcp_status`, `export`) and full sub-agent trees (`GET …/subagents`, `GET …/subagents/{agentId}/events`).
     Approvals are agy's `session/request_permission` (options `allow` / `deny`; first answer wins); ACP has no question request.
+  - **OpenCode session tools** (a session on SwitchTether's own `opencode serve`, or one started with `st-opencode`
+    while its TUI's server is reachable; detail `sessionTools: ["commands", "permission_mode", "context_usage",
+    "task_output", "plan", "mcp_status", "mcp_reconnect", "rename", "export"]`): `commands` lists the built-ins
+    SwitchTether runs through the API (`compact` → summarize, `undo` / `redo` → revert / unrevert of the last user
+    message, `share` / `unshare`) and the server's commands, MCP prompts and skills (`GET /command`; sent with `POST
+    …/command`, the typed `/name args` is the user's bubble, the expanded prompt is not shown); `context_usage` from
+    the newest step's tokens and the model's context limit; `plan` from the session's todos; `mcp_status` from `GET
+    /mcp` (names, status, error; never configuration); `stop` in the Agent map aborts a sub-agent's session.
+    Observed / history OpenCode sessions offer `task_output`, `plan` and `export` read-only. Efforts come per model
+    (`models[].efforts`, agent-level `efforts` is empty); `permissionModes` `default | acceptEdits | plan |
+    bypassPermissions` (`acceptEdits`: SwitchTether approves edit requests; `bypassPermissions`: every request, step-up
+    `terminal`). Fixture `model_options_opencode.json`.
   - **Codex session tools** (a Codex thread SwitchTether runs or one attached from Codex Desktop; detail `sessionTools:
     ["commands", "permission_mode", "context_usage", "mcp_status", "rename"]`): the same `POST …/claude/{action}` paths
     and reply shapes as Claude Code's. `commands` lists Codex's own commands (`compact`, `review`, `goal`, `plan`,

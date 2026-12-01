@@ -18,6 +18,7 @@ pub mod dsh;
 pub mod managed;
 pub mod model;
 pub mod model_probe;
+pub mod opencode;
 pub mod owned_pids;
 pub mod permission;
 pub mod search;
@@ -177,6 +178,8 @@ struct Loaded {
     tail: Option<Tail>,
     last_access: Instant,
     dsh_liveness: Option<Liveness>,
+    /// OpenCode sessions are rows in its database, not a file: followed by their own tail.
+    oc: Option<opencode::db::OcTail>,
 }
 
 struct OwnedClaude {
@@ -246,6 +249,7 @@ fn valid_effort(agent: &str, e: &str) -> bool {
         "claude_code" => matches!(e, "low" | "medium" | "high" | "xhigh" | "max"),
         "codex" => matches!(e, "none" | "minimal" | "low" | "medium" | "high" | "xhigh"),
         "agy" => agy::LEVELS.contains(&e),
+        "opencode" => opencode::valid_variant(e),
         _ => false,
     }
 }
@@ -304,6 +308,11 @@ pub struct AgentHub {
     codex_bin: Option<PathBuf>,
     dsh_bin: Option<PathBuf>,
     agy_bin: Option<PathBuf>,
+    opencode_bin: RwLock<Option<PathBuf>>,
+    /// OpenCode's database (read-only), `None` in sandboxed runs.
+    opencode_db: RwLock<Option<Arc<opencode::db::OcDb>>>,
+    /// Ids of OpenCode sub-agent sessions (they are listed under their parent only), cached.
+    oc_children: Mutex<Option<(Instant, Arc<std::collections::HashSet<String>>)>>,
     loaded: Mutex<HashMap<String, Loaded>>,
     /// DeepSeek Harness log path -> (len, is a sub-agent session) from its header.
     dsh_children: Mutex<HashMap<String, (u64, bool)>>,
@@ -373,6 +382,17 @@ impl AgentHub {
             dsh_bin: dsh::managed::find_dsh_bin(),
             // Unit and sandboxed integration tests never depend on (or start) an agy on the machine.
             agy_bin: if sandboxed { None } else { agy::find_agy_bin() },
+            opencode_bin: RwLock::new(if sandboxed {
+                None
+            } else {
+                opencode::find_opencode_bin()
+            }),
+            opencode_db: RwLock::new(if sandboxed {
+                None
+            } else {
+                opencode::db::OcDb::default_location().map(Arc::new)
+            }),
+            oc_children: Mutex::new(None),
             loaded: Mutex::new(HashMap::new()),
             subagent_logs: Mutex::new(HashMap::new()),
             next_start: Mutex::new(HashMap::new()),
@@ -602,6 +622,8 @@ impl AgentHub {
                     .map(|(s, _)| s.to_string());
                 tty.update_live(st, None);
             }
+        } else if tty.agent() == "opencode" {
+            self.refresh_opencode_tty(tty, &cwd).await;
         } else if tty.needs_native_id() {
             *self.index_cache.lock() = None;
             let found = self
@@ -623,6 +645,84 @@ impl AgentHub {
         tty.tail_now();
     }
 
+    /// `st-opencode`: the conversation of the TUI is the newest session of its folder written
+    /// since it started. Its history is read from OpenCode's database; with the TUI's server
+    /// (reported by the shim) the conversation is then controlled through OpenCode's API,
+    /// otherwise its rows are followed and messages are typed into the TUI.
+    async fn refresh_opencode_tty(&self, tty: &attached_tty::AttachedTty, cwd: &str) {
+        if tty.needs_native_id() {
+            let claimed: Vec<String> = self
+                .managed
+                .read()
+                .iter()
+                .filter(|(k, _)| **k != tty.id)
+                .filter_map(|(_, m)| m.native_session_id())
+                .collect();
+            let found = self.oc_db().and_then(|db| {
+                db.recent(tty.created_at_ms() - 10_000, 50)
+                    .into_iter()
+                    .filter(|r| r.parent_id.is_none() && !claimed.contains(&r.id))
+                    .filter(|r| r.directory.as_deref().map(norm_path) == Some(norm_path(cwd)))
+                    .max_by_key(|r| r.updated_ms)
+            });
+            if let Some(r) = found {
+                let mut t = opencode::db::OcTail::new(&r.id, Some(cwd.to_string()));
+                if let Some(db) = self.oc_db() {
+                    let log = tty.log();
+                    let mut lg = log.lock();
+                    let _ = t.poll(&db, &mut lg, true);
+                }
+                tty.set_native(r.id.clone(), r.real_title(), None, false);
+                let control = match tty.oc_server() {
+                    Some(client) => {
+                        let options = opencode::managed::ManagedOpenCodeOptions {
+                            bin: PathBuf::from("opencode"),
+                            cwd: PathBuf::from(cwd),
+                            resume_session: Some(r.id.clone()),
+                            fork: false,
+                            model: None,
+                            effort: None,
+                            permission_mode: None,
+                            attachments_dir: self
+                                .attachments
+                                .read()
+                                .as_ref()
+                                .map(|a| a.root().to_path_buf()),
+                        };
+                        match opencode::managed::ManagedOpenCode::attach(
+                            client,
+                            &options,
+                            tty.log(),
+                            "cli",
+                        )
+                        .await
+                        {
+                            Ok(m) => Some(m),
+                            Err(e) => {
+                                log::warn!("[opencode] could not reach the TUI's server: {e:#}");
+                                None
+                            }
+                        }
+                    }
+                    None => None,
+                };
+                match control {
+                    Some(m) => tty.set_oc_control(m),
+                    None => *tty.oc_tail.lock() = Some(t),
+                }
+                self.publish_session(&tty.id);
+            }
+        }
+        if tty.oc_control().is_none() {
+            if let (Some(db), Some(n)) = (self.oc_db(), tty.native_session_id()) {
+                if let Some(st) = db.turn_state(&n) {
+                    let status = if st.open { "busy" } else { "idle" };
+                    tty.update_live(Some(status.into()), None);
+                }
+            }
+        }
+    }
+
     /// Managed or attached session by id; `claude:<id>` / `codex:<id>` also
     /// resolve to the attached session controlling that conversation.
     fn find_managed(&self, id: &str) -> Option<(String, Arc<dyn ManagedSession>)> {
@@ -636,6 +736,7 @@ impl AgentHub {
             "codex" => "codex",
             "dsh" => "dsh",
             "agy" => "agy",
+            "opencode" => "opencode",
             _ => return None,
         };
         m.iter()
@@ -689,6 +790,9 @@ impl AgentHub {
             { "agent": "agy", "origin": "cli", "capabilities": observed_caps("agy"), "notes": "Google Antigravity (agy CLI / IDE) conversations discovered via conversation_summaries.db and tailed live from transcript_full.jsonl (read-only). \"Continue on phone\" resumes the conversation on SwitchTether's own `agy acp` process." },
             { "agent": "agy", "origin": "cli", "takeover": "st-agy", "capabilities": attached(true), "notes": "Started with `st-agy` (opt-in launcher): the TUI is mirrored as a terminal; messages are typed into it; prompts are answered in the terminal view." },
             { "agent": "agy", "origin": "managed", "capabilities": agy_managed_caps(), "notes": "New or resumed conversations on SwitchTether's own `agy acp` process (Agent Client Protocol v1 over stdio) with the user's normal agy login and settings: prompt, cancel, permission requests, model / thinking level, session tools and agy's modes (default, accept edits, auto, plan, bypass permissions)." },
+            { "agent": "opencode", "origin": "cli", "capabilities": observed_caps("opencode"), "notes": "OpenCode sessions (TUI, `opencode run`, web, IDE) read from OpenCode's database (read-only) and followed live. \"Continue on phone\" (once idle) continues the same session on SwitchTether's own `opencode serve`." },
+            { "agent": "opencode", "origin": "cli", "takeover": "st-opencode", "capabilities": attached(false), "notes": "Started with `st-opencode` (opt-in launcher): the TUI runs with its built-in server on 127.0.0.1 and a random password; messages, approvals, questions, interrupt, model and mode from the phone, shown in the TUI too." },
+            { "agent": "opencode", "origin": "managed", "capabilities": opencode_managed_caps(), "notes": "New, continued or forked sessions on SwitchTether's own `opencode serve` (OpenCode's HTTP server on 127.0.0.1 with a random password) with the user's normal OpenCode configuration and login: prompts, streaming, tool calls and diffs, permission requests, questions, interrupt, slash commands and skills, model / variant, build / plan agents and session tools." },
             { "agent": "dsh", "origin": "managed", "capabilities": managed_caps(), "notes": "New or resumed sessions on SwitchTether's own `dsh --profile acp` process (ACP v1 over stdio): prompt, cancel and permission requests; the timeline is read from the persisted session log." },
         ])
     }
@@ -703,6 +807,8 @@ impl AgentHub {
             "dshBin": self.dsh_bin.as_ref().map(|p| p.to_string_lossy().into_owned()),
             "dshHome": dsh::dsh_home().exists(),
             "agyBin": self.agy_bin.as_ref().map(|p| p.to_string_lossy().into_owned()),
+            "opencodeBin": self.opencode_bin.read().as_ref().map(|p| p.to_string_lossy().into_owned()),
+            "opencodeDb": self.opencode_db.read().as_ref().is_some_and(|d| d.exists()),
             "loadedSessions": self.loaded.lock().len(),
         })
     }
@@ -952,6 +1058,116 @@ impl AgentHub {
         })
     }
 
+    /// OpenCode's database, when there is one (not in sandboxed runs unless set).
+    fn oc_db(&self) -> Option<Arc<opencode::db::OcDb>> {
+        self.opencode_db.read().clone().filter(|d| d.exists())
+    }
+
+    /// Use this OpenCode database (tests, or a custom `OPENCODE_DB`).
+    pub fn set_opencode_db(&self, path: PathBuf) {
+        *self.opencode_db.write() = Some(Arc::new(opencode::db::OcDb::new(path)));
+        *self.oc_children.lock() = None;
+    }
+
+    /// Use this `opencode` binary (tests).
+    pub fn set_opencode_bin(&self, bin: Option<PathBuf>) {
+        *self.opencode_bin.write() = bin;
+    }
+
+    /// Sub-agent sessions of OpenCode (cached for 10 s).
+    fn oc_children(&self) -> Arc<std::collections::HashSet<String>> {
+        if let Some((at, v)) = self.oc_children.lock().as_ref() {
+            if at.elapsed() < Duration::from_secs(10) {
+                return v.clone();
+            }
+        }
+        let v = Arc::new(self.oc_db().map(|d| d.child_ids()).unwrap_or_default());
+        *self.oc_children.lock() = Some((Instant::now(), v.clone()));
+        v
+    }
+
+    /// `sqlite:<db>:<session>`: the source reference CC Switch's OpenCode parser reads.
+    fn oc_source(db: &opencode::db::OcDb, id: &str) -> String {
+        format!("sqlite:{}:{id}", db.path().display())
+    }
+
+    /// Summary of an OpenCode session row: live (observed) while it is being written, else history.
+    fn oc_summary(&self, db: &opencode::db::OcDb, r: &opencode::db::SessionRow) -> SessionSummary {
+        let now = crate::util::now_ms();
+        let st = db.turn_state(&r.id).unwrap_or_default();
+        let status = opencode::db::observed_status(&st, now);
+        let id = format!("opencode:{}", r.id);
+        let active_tasks = status.and_then(|_| {
+            self.loaded
+                .lock()
+                .get(&id)
+                .filter(|x| x.oc.is_some())
+                .map(|x| active_task_count(&x.log.lock()))
+        });
+        let cwd = r
+            .directory
+            .clone()
+            .map(|d| d.replace('/', std::path::MAIN_SEPARATOR_STR));
+        SessionSummary {
+            id,
+            agent: "opencode".into(),
+            origin: if status.is_some() {
+                Origin::Cli
+            } else {
+                Origin::Unknown
+            },
+            native_id: r.id.clone(),
+            title: r
+                .real_title()
+                .map(|t| crate::redact::redact_text(&t))
+                .and_then(|t| claude::transcript::clean_title(Some(t))),
+            project: cwd.as_deref().and_then(SessionSummary::project_from_cwd),
+            cwd,
+            liveness: if status.is_some() {
+                Liveness::Live
+            } else {
+                Liveness::Ended
+            },
+            status: status.unwrap_or("ended").into(),
+            waiting_for: None,
+            control: if status.is_some() {
+                Control::Observe
+            } else {
+                Control::History
+            },
+            created_at_ms: Some(r.created_ms),
+            last_active_at_ms: Some(st.last_write_ms.max(r.updated_ms)),
+            model: st.model.clone(),
+            effort: None,
+            git_branch: None,
+            pid: None,
+            managed: false,
+            terminal_id: None,
+            active_tasks,
+            source_path: Some(Self::oc_source(db, &r.id)),
+        }
+    }
+
+    /// OpenCode sessions on the computer (top-level only), newest first.
+    fn oc_sessions(&self) -> Vec<SessionSummary> {
+        let Some(db) = self.oc_db() else {
+            return Vec::new();
+        };
+        db.recent(0, 5000)
+            .iter()
+            .filter(|r| r.parent_id.is_none() && !r.archived)
+            .map(|r| self.oc_summary(&db, r))
+            .collect()
+    }
+
+    /// One OpenCode session by id (also a sub-agent session), from the database.
+    fn oc_summary_from_db(&self, id: &str) -> Option<SessionSummary> {
+        let native = id.strip_prefix("opencode:")?;
+        let db = self.oc_db()?;
+        let r = db.session(native)?;
+        Some(self.oc_summary(&db, &r))
+    }
+
     pub async fn list(&self, q: &SessionQuery) -> (Vec<SessionSummary>, Option<String>) {
         let indexed = self.index().await;
         let mut out: Vec<SessionSummary> = Vec::new();
@@ -992,8 +1208,23 @@ impl AgentHub {
                 out.push(summary);
             }
         }
+        let oc_rows = self.oc_sessions();
+        let oc_children = self.oc_children();
+        let oc_ids: std::collections::HashSet<String> =
+            oc_rows.iter().map(|s| s.native_id.clone()).collect();
+        for s in oc_rows {
+            if managed_native.contains(&s.native_id) {
+                continue;
+            }
+            out.push(s);
+        }
         for s in indexed.iter() {
             let agent = agent_of_provider(&s.provider_id);
+            if agent == "opencode"
+                && (oc_ids.contains(&s.session_id) || oc_children.contains(&s.session_id))
+            {
+                continue;
+            }
             if (agent == "claude_code" && live_ids.contains(&s.session_id))
                 || (agent == "agy" && agy_live_ids.contains(&s.session_id))
                 || managed_native.contains(&s.session_id)
@@ -1427,6 +1658,7 @@ impl AgentHub {
                         .claude_summary_from_transcript(id)
                         .or_else(|| self.agy_summary_from_transcript(id))
                         .or_else(|| dsh_summary_from_log(id))
+                        .or_else(|| self.oc_summary_from_db(id))
                 }
             }
         }
@@ -1434,6 +1666,20 @@ impl AgentHub {
 
     fn capabilities_for(&self, s: &SessionSummary) -> Capabilities {
         if !s.managed && s.control == Control::Full {
+            // `st-opencode` with the TUI's server: prompts are answered from the phone through
+            // OpenCode's API, not only in the terminal view.
+            let oc_controlled = s.agent == "opencode"
+                && s.liveness == Liveness::Live
+                && self
+                    .find_managed(&s.id)
+                    .is_some_and(|(_, m)| m.can_change_model());
+            if oc_controlled {
+                let mut plain = s.clone();
+                plain.terminal_id = None;
+                let mut c = attached_caps(&plain);
+                c.change_model = Some(CapStatus::Partial);
+                return c;
+            }
             let mut c = attached_caps(s);
             // Model / effort of a session attached through an opt-in hook belong to the window
             // that owns it: say so instead of offering a control that `set_options` refuses.
@@ -1454,6 +1700,8 @@ impl AgentHub {
         if s.managed && live {
             let mut c = if s.agent == "agy" {
                 agy_managed_caps()
+            } else if s.agent == "opencode" {
+                opencode_managed_caps()
             } else {
                 managed_caps()
             };
@@ -1491,7 +1739,10 @@ impl AgentHub {
     /// it again with a tail.
     fn follow_loaded(&self, s: &SessionSummary) {
         let mut loaded = self.loaded.lock();
-        if loaded.get(&s.id).is_some_and(|l| l.tail.is_none()) {
+        if loaded
+            .get(&s.id)
+            .is_some_and(|l| l.tail.is_none() && l.oc.is_none())
+        {
             loaded.remove(&s.id);
         }
     }
@@ -1561,7 +1812,18 @@ impl AgentHub {
             }
             _ => None,
         };
-        if tail.is_none() {
+        let mut oc_tail = None;
+        if s.agent == "opencode" {
+            if let Some(db) = self.oc_db() {
+                let mut t = opencode::db::OcTail::new(&s.native_id, s.cwd.clone());
+                let mut lg = log.lock();
+                match t.poll(&db, &mut lg, false) {
+                    Ok(_) => oc_tail = Some(t),
+                    Err(e) => log::warn!("[opencode] could not read {}: {e}", s.native_id),
+                }
+            }
+        }
+        if tail.is_none() && oc_tail.is_none() {
             // Plain transcript through CC Switch's own session parser.
             if let Some(src) = &s.source_path {
                 let provider = s.id.split(':').next().unwrap_or("");
@@ -1595,6 +1857,7 @@ impl AgentHub {
                 tail,
                 last_access: Instant::now(),
                 dsh_liveness: (s.agent == "dsh").then_some(s.liveness),
+                oc: oc_tail,
             },
         );
         Ok(log)
@@ -1642,13 +1905,16 @@ impl AgentHub {
         }
         if v.get("claudeTools").is_none()
             && v.get("sessionTools").is_none()
-            && matches!(s.agent.as_str(), "claude_code" | "agy")
+            && matches!(s.agent.as_str(), "claude_code" | "agy" | "opencode")
         {
             // Observed / history session: read-only tools (task output, plan, export, plus MCP
             // status for Antigravity) only.
             v["claudeReadTools"] = json!(true);
             if s.agent == "agy" {
                 v["sessionTools"] = json!(["task_output", "plan", "mcp_status", "export"]);
+            }
+            if s.agent == "opencode" {
+                v["sessionTools"] = json!(["task_output", "plan", "export"]);
             }
         }
         if v.get("claudeTools").is_none() {
@@ -1724,6 +1990,9 @@ impl AgentHub {
                 .agy_subagent_events(&s, agent_id, before, after, limit)
                 .await;
         }
+        if s.agent == "opencode" {
+            return self.oc_subagent_events(&s, agent_id, before, after, limit);
+        }
         if s.agent != "claude_code" {
             return self.log_subagent_events(&s, agent_id, limit).await;
         }
@@ -1763,6 +2032,7 @@ impl AgentHub {
                             tail: Some(tail),
                             last_access: Instant::now(),
                             dsh_liveness: None,
+                            oc: None,
                         },
                     );
                     log
@@ -1824,9 +2094,10 @@ impl AgentHub {
                 }
             }
         }
-        let stoppable = self
-            .find_managed(id)
-            .is_some_and(|(_, m)| m.agent() == "claude_code" && m.supports_claude_tools());
+        let stoppable = self.find_managed(id).is_some_and(|(_, m)| {
+            (m.agent() == "claude_code" && m.supports_claude_tools())
+                || (m.agent() == "opencode" && m.liveness() == Liveness::Live)
+        });
         tree["backgroundTasks"] = json!(tasks);
         tree["stoppable"] = json!(stoppable);
         Ok(tree)
@@ -2087,7 +2358,9 @@ impl AgentHub {
             .await
             .ok_or_else(|| ApiError::not_found("unknown session"))?;
         let blocked = || {
-            let msg = if s.agent == "agy" {
+            let msg = if s.agent == "opencode" {
+                "This OpenCode session runs in a window on the computer and can only be watched. Start OpenCode with `st-opencode` to control it from the phone, or use \"Continue on phone\" once it is idle."
+            } else if s.agent == "agy" {
                 "This Antigravity session was started on the computer and can only be watched. Start a terminal with `st-agy`, or use \"Continue on phone\"."
             } else {
                 "This Claude Code session was started on the computer and can only be watched. Turn on the takeover hook in Settings → Remote for new VS Code panels, or use \"Continue on phone\"."
@@ -2097,11 +2370,16 @@ impl AgentHub {
         // Not running, but a message from the phone would resume it under SwitchTether: no list
         // yet, the phone falls back to its built-in one (or Antigravity's built-ins).
         if action == "commands"
-            && matches!(s.agent.as_str(), "claude_code" | "codex" | "agy")
+            && matches!(
+                s.agent.as_str(),
+                "claude_code" | "codex" | "agy" | "opencode"
+            )
             && self.resumable(id).await.is_some()
         {
             let cmds = if s.agent == "agy" {
                 agy::default_commands()
+            } else if s.agent == "opencode" {
+                opencode::builtin_commands()
             } else {
                 Vec::new()
             };
@@ -2121,6 +2399,33 @@ impl AgentHub {
                 entry.permission_mode_set = true;
             }
             return Ok(json!({ "mode": mode, "pending": true }));
+        }
+        if s.agent == "opencode" {
+            return match action {
+                "task_output" => {
+                    let task = p
+                        .get("taskId")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| ApiError::validation("invalid task id"))?;
+                    let log = self.ensure_loaded(&s).await?;
+                    let lg = log.lock();
+                    opencode::managed::task_output(&lg, task)
+                }
+                "plan" => {
+                    let todos = self
+                        .oc_db()
+                        .map(|d| d.todos(&s.native_id))
+                        .unwrap_or_default();
+                    Ok(opencode::managed::plan_view(&todos))
+                }
+                "export" => {
+                    let log = self.ensure_loaded(&s).await?;
+                    let text = crate::redact::redact_text(&export_text(&log.lock()));
+                    let date = chrono::Local::now().format("%Y-%m-%d-%H%M%S");
+                    Ok(json!({ "text": text, "filename": format!("{date}-{}.txt", s.native_id) }))
+                }
+                _ => Err(blocked()),
+            };
         }
         if s.agent == "agy" {
             return match action {
@@ -2274,6 +2579,35 @@ impl AgentHub {
             }
             let mut agents: Vec<Value> = by_id.into_values().collect();
             agents.sort_by_key(|a| a.get("updatedAtMs").and_then(Value::as_i64).unwrap_or(0));
+            return Ok(json!({ "sessionId": id, "agents": agents }));
+        }
+        if s.agent == "opencode" {
+            let log = self.ensure_loaded(&s).await?;
+            let mut agents = log_subagent_nodes(&log.lock());
+            if let Some(db) = self.oc_db() {
+                let known: std::collections::HashSet<String> = agents
+                    .iter()
+                    .filter_map(|a| a.get("agentId").and_then(Value::as_str).map(String::from))
+                    .collect();
+                for (r, depth) in db.descendants(&s.native_id) {
+                    if known.contains(&r.id) {
+                        continue;
+                    }
+                    let st = db.turn_state(&r.id).unwrap_or_default();
+                    let running =
+                        opencode::db::observed_status(&st, crate::util::now_ms()) == Some("busy");
+                    agents.push(json!({
+                        "agentId": r.id,
+                        "description": r.real_title().map(|t| crate::redact::redact_text(&t)),
+                        "agentType": st.agent.unwrap_or_else(|| "subagent".into()),
+                        "parentAgentId": r.parent_id.filter(|p| *p != s.native_id),
+                        "spawnDepth": depth,
+                        "status": if running { "running" } else { "completed" },
+                        "finished": !running,
+                        "updatedAtMs": r.updated_ms,
+                    }));
+                }
+            }
             return Ok(json!({ "sessionId": id, "agents": agents }));
         }
         if s.agent != "claude_code" {
@@ -2444,6 +2778,7 @@ impl AgentHub {
                             tail: Some(tail),
                             last_access: Instant::now(),
                             dsh_liveness: None,
+                            oc: None,
                         },
                     );
                     lg
@@ -2502,6 +2837,102 @@ impl AgentHub {
         }))
     }
 
+    /// An OpenCode sub-agent (`task` tool) is a session of its own (`parentID`): its rows are read
+    /// like the session's and followed on every request.
+    fn oc_subagent_events(
+        &self,
+        s: &SessionSummary,
+        agent_id: &str,
+        before: Option<u64>,
+        after: Option<u64>,
+        limit: usize,
+    ) -> ApiResult<Value> {
+        let db = self
+            .oc_db()
+            .ok_or_else(|| ApiError::not_found("OpenCode's database was not found"))?;
+        let (row, depth) = db
+            .descendants(&s.native_id)
+            .into_iter()
+            .find(|(r, _)| r.id == agent_id)
+            .ok_or_else(|| ApiError::not_found("unknown sub-agent"))?;
+        let key = format!("{}|{agent_id}", s.id);
+        let log = {
+            let mut map = self.subagent_logs.lock();
+            map.retain(|_, l| l.last_access.elapsed() < Duration::from_secs(10 * 60));
+            if !map.contains_key(&key) {
+                if map.len() >= 16 {
+                    if let Some(oldest) = map
+                        .iter()
+                        .min_by_key(|(_, l)| l.last_access)
+                        .map(|(k, _)| k.clone())
+                    {
+                        map.remove(&oldest);
+                    }
+                }
+                map.insert(
+                    key.clone(),
+                    Loaded {
+                        log: Arc::new(Mutex::new(SessionLog::new(key.clone(), None))),
+                        tail: None,
+                        last_access: Instant::now(),
+                        dsh_liveness: None,
+                        oc: Some(opencode::db::OcTail::new(agent_id, row.directory.clone())),
+                    },
+                );
+            }
+            let l = map.get_mut(&key).expect("inserted above");
+            l.last_access = Instant::now();
+            if let Some(t) = l.oc.as_mut() {
+                let mut lg = l.log.lock();
+                if let Err(e) = t.poll(&db, &mut lg, false) {
+                    log::debug!("[opencode] sub-agent {agent_id}: {e}");
+                }
+            }
+            l.log.clone()
+        };
+        let parent_row = self
+            .loaded
+            .lock()
+            .get(&s.id)
+            .map(|l| l.log.clone())
+            .and_then(|pl| {
+                pl.lock()
+                    .iter()
+                    .find(|e| {
+                        e.kind == "subagent"
+                            && e.data.get("agentId").and_then(Value::as_str) == Some(agent_id)
+                    })
+                    .map(|e| e.data.clone())
+            });
+        let st = db.turn_state(agent_id).unwrap_or_default();
+        let finished = parent_row
+            .as_ref()
+            .and_then(|d| d.get("status").and_then(Value::as_str))
+            .map(|x| x != "running")
+            .unwrap_or(!st.open);
+        let meta = json!({
+            "agentType": parent_row.as_ref().and_then(|d| d.get("agentType").cloned()).unwrap_or(json!("subagent")),
+            "description": parent_row
+                .as_ref()
+                .and_then(|d| d.get("description").cloned())
+                .or_else(|| row.real_title().map(|t| json!(crate::redact::redact_text(&t)))),
+            "toolUseId": parent_row.as_ref().and_then(|d| d.get("callId").cloned()),
+            "parentAgentId": row.parent_id.as_deref().filter(|p| *p != s.native_id),
+            "spawnDepth": depth,
+            "finished": finished,
+        });
+        let lg = log.lock();
+        let (events, more) = lg.page(before, after, limit);
+        Ok(json!({
+            "sessionId": s.id,
+            "agentId": agent_id,
+            "events": events,
+            "hasMore": more,
+            "lastSeq": lg.last_seq(),
+            "meta": meta,
+        }))
+    }
+
     /// A DeepSeek Harness sub-agent is a session of its own (header `parentSession`): its log is
     /// parsed and tailed like the session itself.
     fn dsh_subagent_events(
@@ -2540,6 +2971,7 @@ impl AgentHub {
                             tail: Some(tail),
                             last_access: Instant::now(),
                             dsh_liveness: None,
+                            oc: None,
                         },
                     );
                     log
@@ -2878,6 +3310,15 @@ impl AgentHub {
                     false,
                 );
             }
+            if s.agent == "opencode" && !matches!(&continue_from, Some((_, true))) {
+                if let Some(db) = self.oc_db() {
+                    let mut t = opencode::db::OcTail::new(&s.native_id, s.cwd.clone());
+                    let mut lg = log.lock();
+                    if let Err(e) = t.poll(&db, &mut lg, false) {
+                        log::warn!("[agents] could not preload OpenCode history: {e}");
+                    }
+                }
+            }
             if s.liveness == Liveness::Live {
                 // The original window is still open on the computer: it will not show these turns.
                 log.lock().upsert(
@@ -3044,6 +3485,54 @@ impl AgentHub {
                 .await
                 .map_err(|e| ApiError::internal("start agy", format!("{e:#}")))?
             }
+            "opencode" => {
+                let bin = self.opencode_bin.read().clone().ok_or_else(|| {
+                    ApiError::validation("OpenCode (`opencode`) was not found on this computer")
+                })?;
+                if req
+                    .model
+                    .as_deref()
+                    .is_some_and(|m| opencode::split_model(m).is_none())
+                {
+                    return Err(ApiError::validation(
+                        "OpenCode models are written provider/model",
+                    ));
+                }
+                let permission_mode = match req.permission_mode.as_deref() {
+                    None => None,
+                    Some(m) => Some(
+                        permission::normalize("opencode", m)
+                            .ok_or_else(|| {
+                                ApiError::validation("unknown permissionMode for OpenCode")
+                            })?
+                            .to_string(),
+                    ),
+                };
+                let attachments_dir = self
+                    .attachments
+                    .read()
+                    .as_ref()
+                    .map(|a| a.root().to_path_buf());
+                let (resume_session, fork) = match &continue_from {
+                    Some((s, fork)) => (Some(s.native_id.clone()), *fork),
+                    None => (None, false),
+                };
+                opencode::managed::ManagedOpenCode::spawn(
+                    opencode::managed::ManagedOpenCodeOptions {
+                        bin,
+                        cwd,
+                        resume_session,
+                        fork,
+                        model: req.model.clone(),
+                        effort: req.effort.clone(),
+                        permission_mode,
+                        attachments_dir,
+                    },
+                    log.clone(),
+                )
+                .await
+                .map_err(|e| ApiError::internal("start opencode", format!("{e:#}")))?
+            }
             other => {
                 return Err(ApiError::unavailable_capability(
                     "UNTESTED",
@@ -3145,6 +3634,7 @@ impl AgentHub {
             "codex" => self.codex_bin.is_some(),
             "dsh" => self.dsh_bin.is_some(),
             "agy" => self.agy_bin.is_some(),
+            "opencode" => self.opencode_bin.read().is_some(),
             _ => false,
         };
         installed
@@ -3330,6 +3820,13 @@ impl AgentHub {
                         .await
                         .ok()
                         .filter(|v| !model_list(v).is_empty()),
+                }
+            }
+            "opencode" => {
+                let bin = self.opencode_bin.read().clone();
+                match bin {
+                    Some(b) => opencode::list_models(&b).await,
+                    None => None,
                 }
             }
             _ => None,
@@ -3559,6 +4056,7 @@ impl AgentHub {
             let mut watch = claude::live::watch_registry(&claude_dir);
             let mut agy_watch = hub.upgrade().and_then(|h| h.agy.watch());
             let mut prev_agy: HashMap<String, ObservedState> = HashMap::new();
+            let mut prev_oc: HashMap<String, ObservedState> = HashMap::new();
             let mut missing_agy: HashMap<String, Instant> = HashMap::new();
             let mut full = tokio::time::interval(Duration::from_secs(4));
             let mut fast = tokio::time::interval(fallback_poll(watch.is_some()));
@@ -3653,6 +4151,51 @@ impl AgentHub {
                     prev_agy = now_agy;
                 }
 
+                // OpenCode sessions running on the computer: read from its database each full tick.
+                if full_tick {
+                    if let Some(db) = hub.oc_db() {
+                        let managed_native: Vec<String> = hub
+                            .managed
+                            .read()
+                            .values()
+                            .filter_map(|m| m.native_session_id())
+                            .collect();
+                        let since = crate::util::now_ms() - 16 * 60 * 1000;
+                        let mut now_oc = HashMap::new();
+                        for r in db
+                            .recent(since, 200)
+                            .iter()
+                            .filter(|r| r.parent_id.is_none() && !managed_native.contains(&r.id))
+                        {
+                            let summary = hub.oc_summary(&db, r);
+                            if summary.liveness != Liveness::Live {
+                                continue;
+                            }
+                            let id = summary.id.clone();
+                            let state = (
+                                Some(summary.status.clone()),
+                                summary.waiting_for.clone(),
+                                summary.title.clone(),
+                                summary.active_tasks,
+                            );
+                            if prev_oc.get(&id) != Some(&state) {
+                                if !prev_oc.contains_key(&id) {
+                                    hub.follow_loaded(&summary);
+                                }
+                                hub.bus.publish("session.upserted", json!(summary));
+                            }
+                            now_oc.insert(id, state);
+                        }
+                        for id in prev_oc.keys().filter(|k| !now_oc.contains_key(*k)) {
+                            // No longer written to: it stays in the list as history.
+                            if let Some(ended) = hub.oc_summary_from_db(id) {
+                                hub.bus.publish("session.upserted", json!(ended));
+                            }
+                        }
+                        prev_oc = now_oc;
+                    }
+                }
+
                 let changed = hub.claude.registry_changed();
                 let live = if full_tick {
                     hub.claude.live_sessions().await
@@ -3717,7 +4260,12 @@ impl AgentHub {
                     .managed
                     .read()
                     .iter()
-                    .filter(|(_, m)| matches!(m.agent(), "claude_code" | "codex" | "agy" | "dsh"))
+                    .filter(|(_, m)| {
+                        matches!(
+                            m.agent(),
+                            "claude_code" | "codex" | "agy" | "dsh" | "opencode"
+                        )
+                    })
                     .map(|(k, m)| (k.clone(), m.clone()))
                     .collect();
                 managed_states.retain(|id, _| watched_managed.iter().any(|(k, _)| k == id));
@@ -3900,6 +4448,7 @@ impl AgentHub {
                 if m.is_none()
                     && (id.starts_with("dsh:")
                         || id.starts_with("agy:")
+                        || id.starts_with("opencode:")
                         || id.starts_with("claude:"))
                     && (matches!(
                         frame.data.get("kind").and_then(|k| k.as_str()),
@@ -3964,7 +4513,7 @@ impl AgentHub {
         });
     }
 
-    fn tail_once(&self) {
+    pub(crate) fn tail_once(&self) {
         let mut loaded = self.loaded.lock();
         let stale: Vec<String> = loaded
             .iter()
@@ -3975,7 +4524,14 @@ impl AgentHub {
             loaded.remove(&k);
         }
         let mut agy_loaded: Vec<(String, Arc<Mutex<SessionLog>>)> = Vec::new();
+        let oc_db = self.oc_db();
         for (id, l) in loaded.iter_mut() {
+            if let (Some(t), Some(db)) = (l.oc.as_mut(), oc_db.as_ref()) {
+                let mut lg = l.log.lock();
+                if let Err(e) = t.poll(db, &mut lg, true) {
+                    log::debug!("[opencode] tail error: {e}");
+                }
+            }
             if let Some(t) = l.tail.as_mut() {
                 if let Err(e) = tail_file(t, &l.log, true) {
                     log::debug!("[agents] tail error: {e}");
@@ -4003,6 +4559,9 @@ impl AgentHub {
         let ttys: Vec<_> = self.ttys.read().values().cloned().collect();
         for t in ttys {
             t.tail_now();
+            if let Some(db) = oc_db.as_ref() {
+                t.poll_oc(db);
+            }
         }
     }
 
@@ -4241,9 +4800,9 @@ fn history_caps(agent: &str) -> Capabilities {
 }
 
 fn observed_caps(agent: &str) -> Capabilities {
-    let rich = matches!(agent, "claude_code" | "codex" | "agy");
-    let live = matches!(agent, "claude_code" | "codex" | "dsh" | "agy");
-    let continuable = matches!(agent, "claude_code" | "codex" | "dsh" | "agy");
+    let rich = matches!(agent, "claude_code" | "codex" | "agy" | "opencode");
+    let live = matches!(agent, "claude_code" | "codex" | "dsh" | "agy" | "opencode");
+    let continuable = matches!(agent, "claude_code" | "codex" | "dsh" | "agy" | "opencode");
     Capabilities {
         read_history: Some(if rich { CapStatus::Verified } else { CapStatus::Partial }),
         live_events: Some(if live { CapStatus::Partial } else { CapStatus::Blocked }),
@@ -4258,6 +4817,7 @@ fn observed_caps(agent: &str) -> Capabilities {
             "codex" => "The original Codex process (CLI / Desktop) cannot be controlled from another program. Use \"Continue on phone\": the thread continues on SwitchTether's own app-server, which Codex allows only when the thread is not open elsewhere.".into(),
             "dsh" => "A DeepSeek Harness window (web / desktop / terminal) cannot be controlled from another program without the opt-in plugin. Use \"Continue on phone\": the session is resumed on SwitchTether's own `dsh --profile acp` process once it is no longer active elsewhere.".into(),
             "agy" => "The original Antigravity process (agy CLI / IDE) cannot be controlled from another program unless started with `st-agy`. Its transcript is tailed live read-only; use \"Continue on phone\" (once idle) to resume the conversation on SwitchTether's own `agy acp` process.".into(),
+            "opencode" => "This OpenCode session runs in a window on the computer: it is read from OpenCode's database and followed live, read-only. Start OpenCode with `st-opencode` to control it from the phone, or use \"Continue on phone\" (once idle) to continue it on SwitchTether's own `opencode serve`.".into(),
             _ => "History only.".into(),
         }),
     }
@@ -4314,6 +4874,7 @@ fn resumable_caps(agent: &str) -> Capabilities {
         "claude_code" => "claude --resume",
         "codex" => "codex resume",
         "agy" => "agy acp, session/resume",
+        "opencode" => "opencode serve, the same session",
         _ => "dsh resume",
     };
     Capabilities {
@@ -4433,6 +4994,8 @@ pub fn model_catalog(agent: &str, reported: &Value) -> Value {
         }
         "codex" => &["minimal", "low", "medium", "high", "xhigh"],
         "agy" => &agy::LEVELS,
+        // Variants differ per model (each model lists its own).
+        "opencode" => &[],
         _ => &[],
     };
     json!({
@@ -4488,6 +5051,21 @@ fn agy_managed_caps() -> Capabilities {
         send_message: Some(CapStatus::Verified),
         approve: Some(CapStatus::Verified),
         answer_question: Some(CapStatus::Partial),
+        interrupt: Some(CapStatus::Verified),
+        continue_session: None,
+        change_model: None,
+        reason: None,
+    }
+}
+
+/// A session on SwitchTether's own `opencode serve` (docs/OPENCODE_REMOTE.md, verification).
+fn opencode_managed_caps() -> Capabilities {
+    Capabilities {
+        read_history: Some(CapStatus::Verified),
+        live_events: Some(CapStatus::Verified),
+        send_message: Some(CapStatus::Verified),
+        approve: Some(CapStatus::Verified),
+        answer_question: Some(CapStatus::Verified),
         interrupt: Some(CapStatus::Verified),
         continue_session: None,
         change_model: None,
@@ -6498,6 +7076,9 @@ mod tests {
             codex_bin: None,
             dsh_bin: None,
             agy_bin: None,
+            opencode_bin: RwLock::new(None),
+            opencode_db: RwLock::new(None),
+            oc_children: Mutex::new(None),
             loaded: Mutex::new(HashMap::new()),
             dsh_children: Mutex::new(HashMap::new()),
             dsh_turns: Mutex::new(HashMap::new()),

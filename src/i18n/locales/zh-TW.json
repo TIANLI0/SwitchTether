@@ -5658,9 +5658,9 @@
         "enabledToast": "已開啟。結束並重新開啟 Codex Desktop 後生效。"
       },
       "cli": {
-        "label": "終端機 · st-claude / st-codex / st-agy",
-        "description": "新增 st-claude、st-codex 與 st-agy 指令（{{dir}}）。想在手機上接管的工作階段改用它們代替 claude / codex / agy 啟動；claude、codex 與 agy 本身不變。",
-        "enabledToast": "已開啟。開啟新的終端機執行 st-claude、st-codex 或 st-agy。"
+        "label": "終端機 · st-claude / st-codex / st-agy / st-opencode",
+        "description": "新增 st-claude、st-codex、st-agy 與 st-opencode 指令（{{dir}}）。想在手機上接管的工作階段改用它們代替 claude / codex / agy / opencode 啟動；claude、codex、agy 與 opencode 本身不變。st-opencode 會讓手機經由 OpenCode 自己的伺服器（127.0.0.1、隨機密碼）傳送訊息、核准與回答。",
+        "enabledToast": "已開啟。開啟新的終端機執行 st-claude、st-codex、st-agy 或 st-opencode。"
       },
       "dsh": {
         "label": "DeepSeek Harness · Web",

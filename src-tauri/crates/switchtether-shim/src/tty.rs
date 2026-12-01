@@ -27,12 +27,14 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 pub fn run(mut argv: Vec<OsString>) -> ExitCode {
     if argv.is_empty() {
-        eprintln!("usage: switchtether-shim tty <claude|codex|agy> [args…]");
+        eprintln!("usage: switchtether-shim tty <claude|codex|agy|opencode> [args…]");
         return ExitCode::from(2);
     }
     let program = argv.remove(0);
     let prog_s = program.to_string_lossy().to_ascii_lowercase();
-    let agent = if prog_s.contains("codex") {
+    let agent = if prog_s.contains("opencode") {
+        "opencode"
+    } else if prog_s.contains("codex") {
         "codex"
     } else if prog_s.contains("agy") || prog_s.contains("antigravity") {
         "agy"
@@ -59,8 +61,20 @@ pub fn run(mut argv: Vec<OsString>) -> ExitCode {
         }
     };
     let resolved = resolve_program(&program);
+    // OpenCode's TUI runs its own HTTP server (the API its web UI and SDK use). Unless the user
+    // chose one, it listens on 127.0.0.1 on a free port with a random password, and SwitchTether
+    // is told where: the phone then controls this very session through OpenCode's own API.
+    let oc_server = if agent == "opencode" {
+        opencode_server(&mut argv)
+    } else {
+        None
+    };
     let mut cmd = CommandBuilder::new(&resolved);
     cmd.args(&argv);
+    if let Some((_, user, password)) = &oc_server {
+        cmd.env("OPENCODE_SERVER_PASSWORD", password);
+        cmd.env("OPENCODE_SERVER_USERNAME", user);
+    }
     if let Ok(cwd) = std::env::current_dir() {
         cmd.cwd(cwd);
     }
@@ -107,6 +121,9 @@ pub fn run(mut argv: Vec<OsString>) -> ExitCode {
                 "rows": r,
                 "command": prog_name,
                 "reattached": reattached,
+                "server": oc_server.as_ref().map(|(port, user, password)| json!({
+                    "port": port, "username": user, "password": password,
+                })),
             })
         }
     };
@@ -273,7 +290,89 @@ pub fn run(mut argv: Vec<OsString>) -> ExitCode {
     ExitCode::from(code.clamp(0, 255) as u8)
 }
 
-/// Resolve `claude` / `codex` / `agy` on PATH (including `.cmd` shims on Windows).
+/// `--port` / `--hostname` and credentials for OpenCode's server: a free port on 127.0.0.1 and a
+/// random password, unless the user passed `--port` (then their server is left alone and not
+/// reported). An existing `OPENCODE_SERVER_PASSWORD` is kept and used.
+fn opencode_server(argv: &mut Vec<OsString>) -> Option<(u16, String, String)> {
+    let has = |flag: &str| {
+        argv.iter().any(|a| {
+            let a = a.to_string_lossy();
+            a == flag || a.starts_with(&format!("{flag}="))
+        })
+    };
+    if has("--port") || has("--hostname") || has("--mdns") {
+        return None;
+    }
+    // Only the interactive TUI (no subcommand) runs a server for its own session.
+    if let Some(first) = argv.first().map(|a| a.to_string_lossy().into_owned()) {
+        let subcommands = [
+            "run",
+            "serve",
+            "web",
+            "acp",
+            "attach",
+            "auth",
+            "providers",
+            "agent",
+            "upgrade",
+            "uninstall",
+            "models",
+            "stats",
+            "export",
+            "import",
+            "github",
+            "pr",
+            "session",
+            "plugin",
+            "db",
+            "debug",
+            "mcp",
+            "completion",
+        ];
+        if subcommands.contains(&first.as_str()) {
+            return None;
+        }
+    }
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .ok()?
+        .local_addr()
+        .ok()?
+        .port();
+    let user = std::env::var("OPENCODE_SERVER_USERNAME")
+        .ok()
+        .filter(|u| !u.is_empty())
+        .unwrap_or_else(|| "opencode".into());
+    let password = std::env::var("OPENCODE_SERVER_PASSWORD")
+        .ok()
+        .filter(|p| !p.is_empty())
+        .unwrap_or_else(random_password);
+    argv.push("--port".into());
+    argv.push(port.to_string().into());
+    argv.push("--hostname".into());
+    argv.push("127.0.0.1".into());
+    Some((port, user, password))
+}
+
+/// 128 bits from the OS-seeded keys of std's `RandomState` (no extra dependency).
+fn random_password() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let mut out = String::new();
+    for i in 0..2u64 {
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u64(i);
+        h.write_u128(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0),
+        );
+        h.write_u32(std::process::id());
+        out.push_str(&format!("{:016x}", h.finish()));
+    }
+    out
+}
+
+/// Resolve `claude` / `codex` / `agy` / `opencode` on PATH (including `.cmd` shims on Windows).
 fn resolve_program(p: &OsString) -> std::path::PathBuf {
     let pb = std::path::PathBuf::from(p);
     if pb.components().count() > 1 || pb.is_file() {
