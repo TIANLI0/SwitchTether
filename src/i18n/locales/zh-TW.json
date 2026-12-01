@@ -5537,6 +5537,7 @@
     "deleteSessionHint": "請在 DeepSeek Harness 中刪除此工作階段，以保持原生歷史記錄一致。"
   },
   "remote": {
+    "noProjectSessions": "無專案的工作階段",
     "title": "遠端存取",
     "help": "允許 SwitchTether Android App 與這台電腦配對，並檢視或控制 Agent、終端機和檔案。連線使用 TLS 1.3 雙向憑證驗證，電腦憑證透過 QR 碼固定。除非選擇「所有網路」，否則不會暴露到公網。",
     "home": {

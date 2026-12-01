@@ -92,6 +92,10 @@ const IDLE_REAP_INTERVAL: Duration = Duration::from_secs(30);
 
 pub(crate) trait LineParser: Send {
     fn feed(&mut self, v: &Value) -> Vec<EventDraft>;
+    /// Cheap pre-filter on the raw line: `false` skips JSON parsing of a line the parser ignores.
+    fn wants(&self, _line: &[u8]) -> bool {
+        true
+    }
 }
 impl LineParser for ClaudeParser {
     fn feed(&mut self, v: &Value) -> Vec<EventDraft> {
@@ -116,13 +120,17 @@ impl LineParser for agy::transcript::AgyParser {
     }
 }
 
-/// Last turn state of a DeepSeek Harness log, read without building events.
+/// Last turn state and session facts of a DeepSeek Harness log, read without building events.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct DshTurnState {
     /// A turn started and has not ended.
     pub open: bool,
     /// How the last ended turn ended (see `dsh::turn_end_kind`).
     pub last_end: Option<String>,
+    /// Title (latest `session/title`), model and effort.
+    pub meta: dsh::DshMeta,
+    /// Approvals asked in dsh and not decided yet (the session waits for the user there).
+    pub pending_approvals: std::collections::HashSet<String>,
 }
 
 struct DshTurnProbe(Arc<Mutex<DshTurnState>>);
@@ -131,24 +139,48 @@ type DshTurnReader = (Tail, Arc<Mutex<DshTurnState>>);
 
 impl LineParser for DshTurnProbe {
     fn feed(&mut self, v: &Value) -> Vec<EventDraft> {
+        let mut st = self.0.lock();
+        st.meta.apply(v);
+        let id = || {
+            v.pointer("/data/id")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        };
         match v.get("type").and_then(Value::as_str) {
-            Some("turn/start") => self.0.lock().open = true,
+            Some("turn/start") => st.open = true,
             Some("turn/end") => {
-                let mut st = self.0.lock();
                 st.open = false;
                 st.last_end = Some(dsh::turn_end_kind(v.get("data").unwrap_or(&Value::Null)));
+                st.pending_approvals.clear();
+            }
+            Some("approval/asked") => {
+                if let Some(id) = id() {
+                    st.pending_approvals.insert(id);
+                }
+            }
+            Some("approval/decided") => {
+                if let Some(id) = id() {
+                    st.pending_approvals.remove(&id);
+                }
             }
             _ => {}
         }
         Vec::new()
     }
+    fn wants(&self, line: &[u8]) -> bool {
+        dsh::meta_line(line)
+    }
 }
 
 /// Live state of an observed DeepSeek Harness session from its log's last turn and last write:
-/// a turn that is still open is working (a long tool call may write nothing for minutes); a
-/// finished one is idle shortly after, then the session counts as ended. `None`: not live.
+/// a turn that is still open is working (a long tool call may write nothing for minutes) or
+/// waiting for an approval in dsh; a finished one is idle shortly after, then the session counts
+/// as ended. `None`: not live.
 fn dsh_observed_status(turn: &DshTurnState, since_write: Duration) -> Option<&'static str> {
-    if turn.open {
+    if turn.open && !turn.pending_approvals.is_empty() {
+        // Nobody answers for a long time: still live while the turn is open (as for busy).
+        (since_write < Duration::from_secs(10 * 60)).then_some("waiting")
+    } else if turn.open {
         (since_write < Duration::from_secs(10 * 60)).then_some("busy")
     } else if since_write < Duration::from_secs(120) {
         Some(if turn.last_end.as_deref() == Some("error") {
@@ -901,7 +933,7 @@ impl AgentHub {
                             claude::transcript::clean_title(Some(model::preview(t, 120).0))
                         })
                 }),
-            project: SessionSummary::project_from_cwd(&cwd),
+            project: SessionSummary::project_for_session(&cwd),
             cwd: Some(cwd),
             liveness: m.liveness(),
             status: m.status().into(),
@@ -993,7 +1025,7 @@ impl AgentHub {
             origin: l.origin(),
             native_id: l.session_id.clone(),
             title,
-            project: cwd.as_deref().and_then(SessionSummary::project_from_cwd),
+            project: cwd.as_deref().and_then(SessionSummary::project_for_session),
             cwd,
             liveness: Liveness::Live,
             status: l.status.clone().unwrap_or_else(|| "unknown".into()),
@@ -1039,7 +1071,7 @@ impl AgentHub {
             origin: r.origin,
             native_id: r.conversation_id.clone(),
             title: r.title.clone(),
-            project: cwd.as_deref().and_then(SessionSummary::project_from_cwd),
+            project: cwd.as_deref().and_then(SessionSummary::project_for_session),
             cwd,
             liveness: Liveness::Live,
             status: status.into(),
@@ -1121,7 +1153,7 @@ impl AgentHub {
                 .real_title()
                 .map(|t| crate::redact::redact_text(&t))
                 .and_then(|t| claude::transcript::clean_title(Some(t))),
-            project: cwd.as_deref().and_then(SessionSummary::project_from_cwd),
+            project: cwd.as_deref().and_then(SessionSummary::project_for_session),
             cwd,
             liveness: if status.is_some() {
                 Liveness::Live
@@ -1242,13 +1274,19 @@ impl AgentHub {
             // A recently written DeepSeek Harness log belongs to a session that is open right now:
             // observe it live (read-only). Busy / idle comes from its last turn, so a stopped or
             // finished turn is not reported as working.
-            let dsh_status = if agent == "dsh" {
+            // The probe also carries what dsh itself shows for the session: its title (the
+            // latest `session/title`: generated, or renamed by the user), model and effort.
+            let dsh_probe = if agent == "dsh" {
                 s.source_path
                     .as_deref()
-                    .and_then(|p| self.dsh_live_status(Path::new(p)))
+                    .and_then(|p| self.dsh_probe(Path::new(p)))
             } else {
                 None
             };
+            let dsh_status = dsh_probe
+                .as_ref()
+                .and_then(|(st, since)| dsh_observed_status(st, *since));
+            let dsh_meta = dsh_probe.map(|(st, _)| st.meta).unwrap_or_default();
             let dsh_live = dsh_status.is_some();
             let prefix = if agent == "claude_code" {
                 "claude"
@@ -1261,6 +1299,8 @@ impl AgentHub {
                     .and_then(|p| self.claude_title(Path::new(p)))
             } else if agent == "agy" {
                 self.agy.row(&s.session_id).and_then(|r| r.title)
+            } else if agent == "dsh" {
+                dsh_meta.title.clone()
             } else {
                 None
             }
@@ -1276,7 +1316,7 @@ impl AgentHub {
                 project: s
                     .project_dir
                     .as_deref()
-                    .and_then(SessionSummary::project_from_cwd),
+                    .and_then(SessionSummary::project_for_session),
                 cwd: s.project_dir.clone(),
                 liveness: if dsh_live {
                     Liveness::Live
@@ -1284,7 +1324,7 @@ impl AgentHub {
                     Liveness::Ended
                 },
                 status: dsh_status.unwrap_or("ended").into(),
-                waiting_for: None,
+                waiting_for: (dsh_status == Some("waiting")).then(|| "permission prompt".into()),
                 control: if dsh_live {
                     Control::Observe
                 } else {
@@ -1292,8 +1332,8 @@ impl AgentHub {
                 },
                 created_at_ms: s.created_at_ms,
                 last_active_at_ms: s.last_active_at_ms,
-                model: None,
-                effort: None,
+                model: dsh_meta.model.clone(),
+                effort: dsh_meta.effort.clone(),
                 git_branch: None,
                 pid: None,
                 managed: false,
@@ -1531,7 +1571,7 @@ impl AgentHub {
             origin: Origin::Unknown,
             native_id: native.to_string(),
             title: parser.title.clone(),
-            project: cwd.as_deref().and_then(SessionSummary::project_from_cwd),
+            project: cwd.as_deref().and_then(SessionSummary::project_for_session),
             cwd,
             liveness: Liveness::Ended,
             status: "ended".into(),
@@ -1566,7 +1606,7 @@ impl AgentHub {
                 origin: r.origin,
                 native_id: native.to_string(),
                 title: r.title.clone(),
-                project: cwd.as_deref().and_then(SessionSummary::project_from_cwd),
+                project: cwd.as_deref().and_then(SessionSummary::project_for_session),
                 cwd,
                 liveness: Liveness::Ended,
                 status: "ended".into(),
@@ -1613,7 +1653,7 @@ impl AgentHub {
             origin: Origin::Unknown,
             native_id: native.to_string(),
             title: parser.title.clone(),
-            project: cwd.as_deref().and_then(SessionSummary::project_from_cwd),
+            project: cwd.as_deref().and_then(SessionSummary::project_for_session),
             cwd,
             liveness: Liveness::Ended,
             status: "ended".into(),
@@ -1657,7 +1697,7 @@ impl AgentHub {
                     return self
                         .claude_summary_from_transcript(id)
                         .or_else(|| self.agy_summary_from_transcript(id))
-                        .or_else(|| dsh_summary_from_log(id))
+                        .or_else(|| self.dsh_summary_from_log(id))
                         .or_else(|| self.oc_summary_from_db(id))
                 }
             }
@@ -2994,38 +3034,64 @@ impl AgentHub {
     }
 
     /// Whether a DeepSeek Harness log belongs to a sub-agent (header `parentSession`), cached.
-    /// Live status of an observed DeepSeek Harness log (see `dsh_observed_status`). Only logs
-    /// written in the last ten minutes are read, incrementally from where the last call stopped.
+    /// Live status of an observed DeepSeek Harness log (see `dsh_observed_status`).
     fn dsh_live_status(&self, path: &Path) -> Option<&'static str> {
+        let (state, since_write) = self.dsh_probe(path)?;
+        dsh_observed_status(&state, since_write)
+    }
+
+    /// Turn state, title, model and effort of a DeepSeek Harness log and the time since its last
+    /// write. The log is read incrementally from where the last call stopped (an unchanged log
+    /// costs one `stat`), and only the few record types that matter are parsed.
+    fn dsh_probe(&self, path: &Path) -> Option<(DshTurnState, Duration)> {
         let since_write = std::fs::metadata(path)
             .ok()?
             .modified()
             .ok()?
             .elapsed()
             .unwrap_or_default();
-        if since_write >= Duration::from_secs(10 * 60) {
-            self.dsh_turns.lock().remove(path);
-            return None;
+        let mut turns = self.dsh_turns.lock();
+        if turns.len() > 4096 && !turns.contains_key(path) {
+            turns.clear();
         }
-        let state = {
-            let mut turns = self.dsh_turns.lock();
-            if turns.len() > 64 {
-                turns.clear();
-            }
-            let (tail, state) = turns.entry(path.to_path_buf()).or_insert_with(|| {
-                let st = Arc::new(Mutex::new(DshTurnState::default()));
-                (
-                    Tail::new(path.to_path_buf(), Box::new(DshTurnProbe(st.clone()))),
-                    st,
-                )
-            });
-            if let Err(e) = tail_file(tail, &self.probe_log, false) {
-                log::debug!("[dsh] turn state of {}: {e}", path.display());
-            }
-            let s = state.lock().clone();
-            s
-        };
-        dsh_observed_status(&state, since_write)
+        let (tail, state) = turns.entry(path.to_path_buf()).or_insert_with(|| {
+            let st = Arc::new(Mutex::new(DshTurnState::default()));
+            (
+                Tail::new(path.to_path_buf(), Box::new(DshTurnProbe(st.clone()))),
+                st,
+            )
+        });
+        if let Err(e) = tail_file(tail, &self.probe_log, false) {
+            log::debug!("[dsh] state of {}: {e}", path.display());
+        }
+        let s = state.lock().clone();
+        Some((s, since_write))
+    }
+
+    /// A DeepSeek Harness session that is not (yet) in CC Switch's index, read from its own log;
+    /// status, title, model and effort as for indexed ones.
+    fn dsh_summary_from_log(&self, id: &str) -> Option<SessionSummary> {
+        let mut s = dsh_summary_from_log(id)?;
+        let path = s.source_path.clone()?;
+        if let Some((st, since)) = self.dsh_probe(Path::new(&path)) {
+            let status = dsh_observed_status(&st, since);
+            s.liveness = if status.is_some() {
+                Liveness::Live
+            } else {
+                Liveness::Ended
+            };
+            s.control = if status.is_some() {
+                Control::Observe
+            } else {
+                Control::History
+            };
+            s.status = status.unwrap_or("ended").into();
+            s.waiting_for = (status == Some("waiting")).then(|| "permission prompt".into());
+            s.title = st.meta.title.or(s.title);
+            s.model = st.meta.model;
+            s.effort = st.meta.effort;
+        }
+        Some(s)
     }
 
     fn dsh_is_child(&self, path: Option<&str>) -> bool {
@@ -5437,7 +5503,7 @@ fn dsh_summary_from_log(id: &str) -> Option<SessionSummary> {
         origin: Origin::Unknown,
         native_id: native.to_string(),
         title,
-        project: cwd.as_deref().and_then(SessionSummary::project_from_cwd),
+        project: cwd.as_deref().and_then(SessionSummary::project_for_session),
         cwd,
         liveness: if live {
             Liveness::Live
@@ -5622,7 +5688,7 @@ pub(crate) fn tail_file(
     while let Some(nl) = t.partial[start..].iter().position(|&b| b == b'\n') {
         let line = &t.partial[start..start + nl];
         start += nl + 1;
-        if line.iter().all(|b| b.is_ascii_whitespace()) {
+        if line.iter().all(|b| b.is_ascii_whitespace()) || !t.parser.wants(line) {
             continue;
         }
         if let Ok(v) = serde_json::from_slice::<Value>(line) {
@@ -6159,14 +6225,48 @@ mod tests {
             r#"{"type":"turn/end","seq":5,"time":4,"data":{"turn":2,"reason":{"kind":"error","error":{"message":"x"}}}}"#,
         ));
         assert_eq!(hub.dsh_live_status(&path), Some("error"));
+        // Waiting for an approval in dsh; title, model and effort as dsh shows them: the latest
+        // `session/title` wins (fallback, then generated, then a rename by the user).
+        append(frame(
+            r#"{"type":"session/title","seq":6,"time":5,"data":{"title":"Fix the bu","messageSeqs":[1],"source":{"kind":"fallback"}}}"#,
+        ));
+        append(frame(
+            r#"{"type":"request/header","seq":7,"time":5,"data":{"header":{"config":{"provider":"deepseek-official","model":"deepseek-flash","reasoningEffort":"high"},"tools":[]}}}"#,
+        ));
+        append(frame(
+            r#"{"type":"turn/start","seq":8,"time":6,"data":{"turn":3}}"#,
+        ));
+        append(frame(
+            r#"{"type":"session/title","seq":9,"time":6,"data":{"title":"Build fix","messageSeqs":[1],"source":{"kind":"provider"}}}"#,
+        ));
+        append(frame(
+            r#"{"type":"approval/asked","seq":10,"time":7,"data":{"id":"a1","toolName":"pwsh","callId":"c1","reason":"escalate"}}"#,
+        ));
+        assert_eq!(hub.dsh_live_status(&path), Some("waiting"));
+        let (st, _) = hub.dsh_probe(&path).unwrap();
+        assert_eq!(st.meta.title.as_deref(), Some("Build fix"));
+        assert_eq!(st.meta.model.as_deref(), Some("deepseek-flash"));
+        assert_eq!(st.meta.effort.as_deref(), Some("high"));
+        append(frame(
+            r#"{"type":"approval/decided","seq":11,"time":8,"data":{"id":"a1","outcome":"allowed-once"}}"#,
+        ));
+        append(frame(
+            r#"{"type":"session/title","seq":12,"time":9,"data":{"title":"My rename","messageSeqs":[],"source":{"kind":"user"}}}"#,
+        ));
+        assert_eq!(hub.dsh_live_status(&path), Some("busy"));
+        assert_eq!(
+            hub.dsh_probe(&path).unwrap().0.meta.title.as_deref(),
+            Some("My rename")
+        );
 
         let open = DshTurnState {
             open: true,
-            last_end: None,
+            ..Default::default()
         };
         let done = DshTurnState {
             open: false,
             last_end: Some("completed".into()),
+            ..Default::default()
         };
         // A long tool call writes nothing for minutes but is still working.
         assert_eq!(

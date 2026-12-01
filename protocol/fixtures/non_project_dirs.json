@@ -1,0 +1,34 @@
+{
+  "_comment": "Working directories of conversations outside any workspace: SessionSummary.project is null for them and clients list them under 'no project' (docs/PROTOCOL.md §10). Path shapes only, any host OS. Shared by the Rust, Android and desktop UI tests.",
+  "nonProject": [
+    "C:\\",
+    "c:",
+    "/",
+    "~",
+    "/root",
+    "C:\\Users\\alice",
+    "c:/users/alice/",
+    "/Users/alice",
+    "/home/alice",
+    "C:\\Users\\alice\\AppData\\Local\\Temp\\tmp6Zp2pU",
+    "C:\\Users\\alice\\AppData\\Local\\Temp\\claude-1f\\scratchpad\\work",
+    "C:\\Windows\\Temp\\x",
+    "D:\\Temp\\try",
+    "/tmp/scratch",
+    "/var/tmp/x",
+    "/var/folders/xy/T/abc",
+    "/private/var/folders/xy/T/abc",
+    "/private/tmp/x",
+    "C:\\Users\\alice\\Documents\\Codex\\2026-07-01\\fix-login",
+    "/Users/alice/Documents/Codex/2026-07-01/fix-login/"
+  ],
+  "project": [
+    { "cwd": "D:\\develop\\SwitchTether", "project": "SwitchTether" },
+    { "cwd": "C:\\Users\\alice\\code\\app", "project": "app" },
+    { "cwd": "/home/alice/proj/.claude/worktrees/feat-x", "project": "proj" },
+    { "cwd": "/Users/alice/Documents/Codex", "project": "Codex" },
+    { "cwd": "/Users/alice/Documents/Codex/2026-07-01", "project": "2026-07-01" },
+    { "cwd": "/srv/tmp-tools", "project": "tmp-tools" },
+    { "cwd": "/home/alice/Desktop", "project": "Desktop" }
+  ]
+}

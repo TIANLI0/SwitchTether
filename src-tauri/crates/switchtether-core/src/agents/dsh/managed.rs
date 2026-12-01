@@ -64,6 +64,8 @@ pub struct ManagedDsh {
     pending: Mutex<HashMap<String, PendingPermission>>,
     resolved: Mutex<HashMap<String, String>>,
     state: Arc<Mutex<State>>,
+    /// Title (dsh's own: generated or renamed), model and effort read from the session log.
+    meta: Arc<Mutex<super::DshMeta>>,
     /// A `session/prompt` is in flight (ACP allows one per session).
     prompting: Arc<AtomicBool>,
     /// Messages sent while a prompt is in flight; drained FIFO once each turn settles.
@@ -75,6 +77,7 @@ pub struct ManagedDsh {
 pub async fn follow_session_log(
     sid: String,
     log: Arc<Mutex<SessionLog>>,
+    meta: Arc<Mutex<super::DshMeta>>,
     alive: impl Fn() -> bool + Send + 'static,
 ) {
     let mut tail: Option<crate::agents::Tail> = None;
@@ -93,7 +96,8 @@ pub async fn follow_session_log(
             None => {
                 let file = super::find_session_dir(&sid).and_then(|d| super::session_file(&d));
                 if let Some(path) = file {
-                    tail = Some(crate::agents::Tail::new(path, Box::new(DshParser::new())));
+                    let parser = DshParser::controlled(meta.clone());
+                    tail = Some(crate::agents::Tail::new(path, Box::new(parser)));
                     continue;
                 }
                 if !live || started.elapsed() > Duration::from_secs(120) {
@@ -210,6 +214,7 @@ impl ManagedDsh {
                 created_at_ms: now,
                 last_active_at_ms: now,
             })),
+            meta: Arc::new(Mutex::new(super::DshMeta::default())),
             prompting: Arc::new(AtomicBool::new(false)),
             queued: Arc::new(Mutex::new(VecDeque::new())),
         });
@@ -272,9 +277,12 @@ impl ManagedDsh {
         };
         me.state.lock().session_id = Some(sid.clone());
         let state = me.state.clone();
-        tokio::spawn(follow_session_log(sid, me.log.clone(), move || {
-            state.lock().liveness == Liveness::Live
-        }));
+        tokio::spawn(follow_session_log(
+            sid,
+            me.log.clone(),
+            me.meta.clone(),
+            move || state.lock().liveness == Liveness::Live,
+        ));
         Ok(me)
     }
 
@@ -532,10 +540,15 @@ impl ManagedSession for ManagedDsh {
         self.state.lock().last_active_at_ms
     }
     fn model(&self) -> Option<String> {
-        None
+        self.meta.lock().model.clone()
     }
+    fn effort(&self) -> Option<String> {
+        self.meta.lock().effort.clone()
+    }
+    /// dsh's own title once it named the session, else the first prompt sent from the phone.
     fn title(&self) -> Option<String> {
-        self.state.lock().title.clone()
+        let own = self.meta.lock().title.clone();
+        own.or_else(|| self.state.lock().title.clone())
     }
     fn has_pending_requests(&self) -> bool {
         !self.pending.lock().is_empty()

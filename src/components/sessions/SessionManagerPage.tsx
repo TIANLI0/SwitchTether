@@ -74,6 +74,7 @@ import {
   sortSessionsByTime,
   type SessionAppId,
   type SessionTimeBucket,
+  UNKNOWN_PROJECT_DIR_KEY,
 } from "./utils";
 
 const CONTENT_SEARCH_TOGGLE_KEY = ["sessionContentSearchToggle"] as const;
@@ -133,7 +134,13 @@ type SessionListRow =
       group: ReturnType<typeof groupSessionsByProject>[number];
       first: boolean;
     }
-  | { kind: "session"; key: string; session: SessionMeta; bordered: boolean };
+  | {
+      kind: "session";
+      key: string;
+      session: SessionMeta;
+      bordered: boolean;
+      showDir?: boolean;
+    };
 
 /** 虚拟列表每种行的固定高度：时间分组标题 h-7、项目分组标题 h-9、会话行 h-14 */
 const LIST_ROW_HEIGHT = { time: 28, project: 36, session: 56 } as const;
@@ -337,8 +344,9 @@ export function SessionManagerPage({
     contentSearchToggle.mutate(enabled);
   };
 
-  const unknownLabel = t("sessionManager.unknownDirectory", {
-    defaultValue: "未知目录",
+  // SwitchTether: the group of sessions without a project (no folder, home, temp).
+  const unknownLabel = t("remote.noProjectSessions", {
+    defaultValue: "无项目会话",
   });
   const codexChatsLabel = t("sessionManager.codexChats", {
     defaultValue: "Codex 聊天",
@@ -738,14 +746,18 @@ export function SessionManagerPage({
   });
 
   // ─── 列表行 ────────────────────────────────────────────────────────────
-  const renderRow = (session: SessionMeta, bordered: boolean) => {
+  const renderRow = (
+    session: SessionMeta,
+    bordered: boolean,
+    showDir = groupMode === "time",
+  ) => {
     const key = getSessionKey(session);
     return (
       <SessionItem
         key={key}
         session={session}
         showAppIcon={showAppIcon}
-        showDir={groupMode === "time"}
+        showDir={showDir}
         selectionMode={selectionMode}
         isChecked={selectedKeys.has(key)}
         searchQuery={trimmedQuery}
@@ -838,6 +850,8 @@ export function SessionManagerPage({
             key: getSessionKey(session),
             session,
             bordered: true,
+            // SwitchTether: sessions without a project still say where they ran.
+            showDir: group.key === UNKNOWN_PROJECT_DIR_KEY,
           }),
         );
       });
@@ -994,7 +1008,7 @@ export function SessionManagerPage({
             ) : row.kind === "project" ? (
               renderProjectHeader(row.group, row.first)
             ) : (
-              renderRow(row.session, row.bordered)
+              renderRow(row.session, row.bordered, row.showDir)
             )}
           </div>
         );

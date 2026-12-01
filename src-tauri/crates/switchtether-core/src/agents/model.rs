@@ -85,6 +85,59 @@ impl SessionSummary {
         let name = name.trim_end_matches(':');
         (!name.is_empty()).then(|| name.to_string())
     }
+
+    /// The project a session in `cwd` belongs to, as the session list shows and filters it:
+    /// [`Self::project_from_cwd`], except that a conversation outside any workspace has none
+    /// ([`Self::is_non_project_dir`]).
+    pub fn project_for_session(cwd: &str) -> Option<String> {
+        if Self::is_non_project_dir(cwd) {
+            return None;
+        }
+        Self::project_from_cwd(cwd)
+    }
+
+    /// A working directory that is not a project: a drive or file-system root, a home directory
+    /// (`C:\Users\<name>`, `/Users/<name>`, `/home/<name>`, `/root`, `~`), a temporary directory
+    /// (`%TEMP%`, `/tmp`, `/var/folders`) or the per-chat folder Codex Desktop creates for a chat
+    /// without a project (`<Documents>/Codex/<YYYY-MM-DD>/<slug>`). Path shapes only, so the phone
+    /// can apply the same rule to any desktop's paths (mirrored in the Android app and the desktop
+    /// session manager).
+    pub fn is_non_project_dir(cwd: &str) -> bool {
+        let parts: Vec<String> = cwd
+            .split(['/', '\\'])
+            .filter(|p| !p.is_empty())
+            .map(|p| p.to_ascii_lowercase())
+            .collect();
+        // A leading Windows drive ("c:") is not part of the shapes below.
+        let rest: &[String] = match parts.first() {
+            Some(d) if d.len() == 2 && d.ends_with(':') => &parts[1..],
+            _ => &parts,
+        };
+        let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
+        match rest.as_slice() {
+            [] | ["~"] | ["root"] => return true,
+            ["users" | "home", _] => return true,
+            ["tmp" | "temp", ..] | ["var", "tmp" | "folders", ..] => return true,
+            ["private", "tmp" | "var", ..] | ["windows", "temp", ..] => return true,
+            _ => {}
+        }
+        if rest.windows(3).any(|w| w == ["appdata", "local", "temp"]) {
+            return true;
+        }
+        // Codex Desktop chat folder: …/Documents/Codex/<YYYY-MM-DD>/<slug>
+        let n = rest.len();
+        n >= 4 && rest[n - 4] == "documents" && rest[n - 3] == "codex" && is_iso_date(rest[n - 2])
+    }
+}
+
+fn is_iso_date(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 10
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b.iter()
+            .enumerate()
+            .all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -565,6 +618,27 @@ mod tests {
             .unwrap()
             .get("activeTasks")
             .is_none());
+    }
+
+    #[test]
+    fn non_project_dirs_fixture() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../protocol/fixtures/non_project_dirs.json");
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        for cwd in v["nonProject"].as_array().unwrap() {
+            let cwd = cwd.as_str().unwrap();
+            assert!(SessionSummary::is_non_project_dir(cwd), "{cwd}");
+            assert_eq!(SessionSummary::project_for_session(cwd), None, "{cwd}");
+        }
+        for case in v["project"].as_array().unwrap() {
+            let cwd = case["cwd"].as_str().unwrap();
+            assert!(!SessionSummary::is_non_project_dir(cwd), "{cwd}");
+            assert_eq!(
+                SessionSummary::project_for_session(cwd).as_deref(),
+                case["project"].as_str(),
+                "{cwd}"
+            );
+        }
     }
 
     #[test]

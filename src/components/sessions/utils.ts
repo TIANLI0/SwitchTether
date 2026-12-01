@@ -3,6 +3,8 @@ import { createElement } from "react";
 import type { AppId } from "@/lib/api";
 import { isWindows } from "@/lib/platform";
 import type { SessionMeta, SessionTextRange } from "@/types";
+// SwitchTether: home / temp / root folders are not projects (docs/UPSTREAM_SYNC.md).
+import { isNonProjectDir } from "@/components/remote/nonProjectDirs";
 
 export const UNKNOWN_PROJECT_DIR_KEY = "__unknown_project_dir__";
 
@@ -238,7 +240,9 @@ export const groupSessionsByProject = (
   sessions.forEach((session) => {
     const rawDir = session.projectDir?.trim() || null;
     const codexChatsRoot = rawDir?.match(CODEX_CHAT_DIR_RE)?.[1] ?? null;
-    const projectDir = codexChatsRoot ?? rawDir;
+    // SwitchTether: a home / temp / root folder joins the "no project" group.
+    const projectDir =
+      codexChatsRoot ?? (rawDir && isNonProjectDir(rawDir) ? null : rawDir);
     const key = codexChatsRoot
       ? CODEX_CHATS_KEY_PREFIX + getProjectDirKey(codexChatsRoot)
       : projectDir

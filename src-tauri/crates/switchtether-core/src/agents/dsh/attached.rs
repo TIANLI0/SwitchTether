@@ -110,6 +110,8 @@ pub struct AttachedDsh {
     conn: Arc<DshPluginConn>,
     log: Arc<Mutex<SessionLog>>,
     state: Arc<Mutex<State>>,
+    /// Title (dsh's own: generated or renamed), model and effort read from the session log.
+    meta: Arc<Mutex<super::DshMeta>>,
     /// requestId → event id of open approval cards.
     pending: Mutex<HashMap<String, String>>,
     resolved: Mutex<HashMap<String, String>>,
@@ -144,6 +146,7 @@ impl AttachedDsh {
                 created_at_ms: now,
                 title: None,
             })),
+            meta: Arc::new(Mutex::new(super::DshMeta::default())),
             pending: Mutex::new(HashMap::new()),
             resolved: Mutex::new(HashMap::new()),
         });
@@ -151,6 +154,7 @@ impl AttachedDsh {
         tokio::spawn(super::managed::follow_session_log(
             session_id,
             log,
+            me.meta.clone(),
             move || state.lock().liveness == Liveness::Live,
         ));
         me
@@ -287,10 +291,15 @@ impl ManagedSession for AttachedDsh {
         self.state.lock().last_activity_ms
     }
     fn model(&self) -> Option<String> {
-        None
+        self.meta.lock().model.clone()
     }
+    fn effort(&self) -> Option<String> {
+        self.meta.lock().effort.clone()
+    }
+    /// dsh's own title (the one its web UI shows), else the first prompt sent from the phone.
     fn title(&self) -> Option<String> {
-        self.state.lock().title.clone()
+        let own = self.meta.lock().title.clone();
+        own.or_else(|| self.state.lock().title.clone())
     }
     fn has_pending_requests(&self) -> bool {
         !self.pending.lock().is_empty()

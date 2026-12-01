@@ -8,6 +8,56 @@ pub fn enter_lightweight_mode(app: &tauri::AppHandle) -> Result<(), String> {
     enter(app, true)
 }
 
+/// 静默启动（开机自启）：主窗口在配置里是 `create: false`，这里不建它，只留托盘，和「关到托盘后
+/// 释放主窗口」同一个状态——没有 WebView，也就没有 WebView2 进程。打开界面时（托盘、深链接、
+/// 再次启动）由 [`exit_lightweight_mode`] 现建。不写进设置。
+pub fn start_without_main_window(app: &tauri::AppHandle) {
+    if let Err(e) = enter(app, false) {
+        log::warn!("静默启动进入无窗口状态失败: {e}");
+    }
+}
+
+/// 按配置建主窗口（配置里 `create: false`：应用启动时不自动建，要显示界面时才建），并在首次显示前
+/// 套好窗口装饰。窗口已存在就直接返回它。
+pub fn build_main_window(app: &tauri::AppHandle) -> Result<tauri::WebviewWindow, String> {
+    use tauri::WebviewWindowBuilder;
+
+    if let Some(window) = app.get_webview_window("main") {
+        return Ok(window);
+    }
+    let window_config = app
+        .config()
+        .app
+        .windows
+        .iter()
+        .find(|w| w.label == "main")
+        .ok_or("主窗口配置未找到")?;
+    let window = WebviewWindowBuilder::from_config(app, window_config)
+        .map_err(|e| format!("加载主窗口配置失败: {e}"))?
+        .build()
+        .map_err(|e| format!("创建主窗口失败: {e}"))?;
+    prepare_main_window(&window);
+    Ok(window)
+}
+
+/// 在窗口首次显示前同步装饰状态，避免前端加载后再切换导致标题栏闪烁。
+fn prepare_main_window(window: &tauri::WebviewWindow) {
+    // Linux：由设置决定（解决 Wayland 下系统窗口按钮不可用的问题）
+    #[cfg(target_os = "linux")]
+    {
+        let settings = crate::settings::get_settings();
+        let _ = window.set_decorations(!settings.use_app_window_controls);
+    }
+    // Windows：一律去掉系统标题栏，用页头里的应用内窗口按钮；保留阴影和边缘缩放
+    #[cfg(target_os = "windows")]
+    {
+        let _ = window.set_decorations(false);
+        let _ = window.set_shadow(true);
+    }
+    #[cfg(target_os = "macos")]
+    let _ = window;
+}
+
 /// 主窗口被关到托盘后释放它的 WebView（Windows 上只要还剩一个 WebView，WebView2 进程就都留着）。
 /// 与轻量模式同一套：销毁主窗口和收着的托盘面板，托盘 / 深链接 / 再次启动时重建。
 /// 不写进设置：下次启动照常按「静默启动」决定，只有用户自己选的轻量模式才跨重启保留。
@@ -63,8 +113,6 @@ fn enter(app: &tauri::AppHandle, persist: bool) -> Result<(), String> {
 }
 
 pub fn exit_lightweight_mode(app: &tauri::AppHandle) -> Result<(), String> {
-    use tauri::WebviewWindowBuilder;
-
     if let Some(window) = app.get_webview_window("main") {
         crate::tray::reveal_main_window(&window, "lightweight-exit");
         LIGHTWEIGHT_MODE.store(false, Ordering::Release);
@@ -75,20 +123,8 @@ pub fn exit_lightweight_mode(app: &tauri::AppHandle) -> Result<(), String> {
         return Ok(());
     }
 
-    let window_config = app
-        .config()
-        .app
-        .windows
-        .iter()
-        .find(|w| w.label == "main")
-        .ok_or("主窗口配置未找到")?;
-
-    WebviewWindowBuilder::from_config(app, window_config)
-        .map_err(|e| format!("加载主窗口配置失败: {e}"))?
-        .build()
-        .map_err(|e| format!("创建主窗口失败: {e}"))?;
-
-    if let Some(window) = app.get_webview_window("main") {
+    {
+        let window = build_main_window(app)?;
         // 重建时 window-state 插件同样会恢复旧位置和尺寸，reveal_main_window 会在显示前调用 fit_to_work_area
         crate::tray::reveal_main_window(&window, "lightweight-recreated");
     }

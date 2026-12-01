@@ -5537,6 +5537,7 @@
     "deleteSessionHint": "Delete this session in DeepSeek Harness to keep its history consistent."
   },
   "remote": {
+    "noProjectSessions": "Sessions without a project",
     "title": "Remote access",
     "help": "Lets the SwitchTether Android app pair with this computer and monitor or control agents, terminals and files. Connections use TLS 1.3 with mutual certificate authentication; the desktop certificate is pinned through the QR code. Nothing is exposed to the Internet unless you choose \"All networks\".",
     "home": {

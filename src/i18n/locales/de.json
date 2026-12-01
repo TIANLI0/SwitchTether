@@ -5537,6 +5537,7 @@
     "deleteSessionHint": "Löschen Sie diese Sitzung in DeepSeek Harness, damit der Verlauf konsistent bleibt."
   },
   "remote": {
+    "noProjectSessions": "Sitzungen ohne Projekt",
     "title": "Fernzugriff",
     "help": "Ermöglicht der SwitchTether-Android-App, sich mit diesem Computer zu koppeln und Agenten, Terminals und Dateien zu überwachen oder zu steuern. Verbindungen nutzen TLS 1.3 mit gegenseitiger Zertifikatsauthentifizierung; das Desktop-Zertifikat wird über den QR-Code fixiert. Ohne die Auswahl „Alle Netzwerke“ ist nichts aus dem Internet erreichbar.",
     "home": {

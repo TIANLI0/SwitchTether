@@ -728,8 +728,8 @@ pub fn run() {
                         db_version: Some(version),
                         supported_version: Some(crate::database::SCHEMA_VERSION),
                     });
-                    // 主窗口默认 visible:false，恢复界面必须强制显示
-                    if let Some(window) = app.get_webview_window("main") {
+                    // 主窗口不随启动自动创建（create:false），恢复界面必须现建并强制显示
+                    if let Ok(window) = crate::lightweight::build_main_window(app.handle()) {
                         #[cfg(target_os = "windows")]
                         {
                             let _ = window.set_skip_taskbar(false);
@@ -1531,56 +1531,48 @@ pub fn run() {
                 });
             });
 
-            // 静默启动：根据设置决定是否显示主窗口
+            // 主窗口在配置里是 `create: false`：只在要显示界面时才建，静默启动（开机自启）和轻量模式
+            // 下不建，不起 WebView2 进程；之后由托盘 / 深链接 / 再次启动现建（exit_lightweight_mode）。
+            // 由深链接冷启动的要给用户看导入对话框，照常显示。
             let settings = crate::settings::get_settings();
-            if let Some(window) = app.get_webview_window("main") {
-                // 在窗口首次显示前同步装饰状态，避免前端加载后再切换导致标题栏闪烁
-                // Linux：由设置决定（解决 Wayland 下系统窗口按钮不可用的问题）
-                #[cfg(target_os = "linux")]
-                let _ = window.set_decorations(!settings.use_app_window_controls);
-                // Windows：一律去掉系统标题栏，用页头里的应用内窗口按钮；保留阴影和边缘缩放
-                #[cfg(target_os = "windows")]
-                {
-                    let _ = window.set_decorations(false);
-                    let _ = window.set_shadow(true);
-                }
-                // window-state 插件恢复的位置可能压在任务栏 / Dock 下面，首次显示前收回工作区。
-                // 放在装饰设置之后，按最终的窗口外框计算。
-                window_fit::fit_to_work_area(&window);
-                // 上次退出时在轻量模式：照旧只留托盘。由深链接冷启动的要给用户看导入对话框，正常启动。
-                if settings.lightweight_mode && !startup_deeplink {
-                    if let Err(e) = crate::lightweight::enter_lightweight_mode(app.handle()) {
-                        log::error!("启动时恢复轻量模式失败: {e}");
-                    } else {
-                        log::info!("上次退出时在轻量模式，启动后已恢复");
-                    }
-                } else if settings.silent_startup {
-                    // 静默启动模式：保持窗口隐藏
-                    if window.hide().is_ok() {
-                        let _ = window.emit("main-window-visibility-changed", ());
-                    }
-                    #[cfg(target_os = "windows")]
-                    let _ = window.set_skip_taskbar(true);
-                    #[cfg(target_os = "macos")]
-                    tray::apply_tray_policy(app.handle(), false);
-                    log::info!("静默启动模式：主窗口已隐藏");
+            if settings.lightweight_mode && !startup_deeplink {
+                // 上次退出时在轻量模式：照旧只留托盘。
+                if let Err(e) = crate::lightweight::enter_lightweight_mode(app.handle()) {
+                    log::error!("启动时恢复轻量模式失败: {e}");
                 } else {
-                    // 正常启动模式：显示窗口
-                    #[cfg(not(target_os = "windows"))]
-                    if window.show().is_ok() {
-                        let _ = window.emit("main-window-visibility-changed", ());
-                    }
-                    #[cfg(target_os = "windows")]
-                    log::info!("正常启动模式：等待主页面加载完成后显示主窗口");
-                    #[cfg(not(target_os = "windows"))]
-                    log::info!("正常启动模式：主窗口已显示");
+                    log::info!("上次退出时在轻量模式，启动后已恢复（未创建主窗口）");
+                }
+            } else if settings.silent_startup && !startup_deeplink {
+                crate::lightweight::start_without_main_window(app.handle());
+                log::info!("静默启动模式：未创建主窗口，打开界面时再创建");
+            } else {
+                match crate::lightweight::build_main_window(app.handle()) {
+                    Ok(window) => {
+                        // window-state 插件恢复的位置可能压在任务栏 / Dock 下面，首次显示前收回工作区。
+                        // 放在装饰设置（build_main_window 里）之后，按最终的窗口外框计算。
+                        window_fit::fit_to_work_area(&window);
+                        // 正常启动模式：显示窗口
+                        #[cfg(not(target_os = "windows"))]
+                        if window.show().is_ok() {
+                            let _ = window.emit("main-window-visibility-changed", ());
+                        }
+                        #[cfg(target_os = "windows")]
+                        log::info!("正常启动模式：等待主页面加载完成后显示主窗口");
+                        #[cfg(not(target_os = "windows"))]
+                        log::info!("正常启动模式：主窗口已显示");
 
-                    // Linux: 解决首次启动 UI 无响应问题（Tauri #10746 + wry #637）。
-                    // 启动时 webview 未获取焦点 + surface 尺寸协商失败，导致点击无效。
-                    // 这里做 set_focus + 伪 resize，等价于无视觉版本的"最大化-还原"。
-                    #[cfg(target_os = "linux")]
-                    {
-                        linux_fix::nudge_main_window(window.clone(), "startup");
+                        // Linux: 解决首次启动 UI 无响应问题（Tauri #10746 + wry #637）。
+                        // 启动时 webview 未获取焦点 + surface 尺寸协商失败，导致点击无效。
+                        // 这里做 set_focus + 伪 resize，等价于无视觉版本的"最大化-还原"。
+                        #[cfg(target_os = "linux")]
+                        {
+                            linux_fix::nudge_main_window(window.clone(), "startup");
+                        }
+                    }
+                    Err(e) => {
+                        log::error!("创建主窗口失败: {e}");
+                        // 只留托盘，打开界面时再试着建。
+                        crate::lightweight::start_without_main_window(app.handle());
                     }
                 }
             }

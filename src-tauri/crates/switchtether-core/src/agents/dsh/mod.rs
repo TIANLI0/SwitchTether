@@ -228,6 +228,13 @@ pub fn child_summary(path: &Path) -> (Option<String>, bool) {
     let mut title = None;
     let mut open_turn = false;
     for line in text.split(|b| *b == b'\n') {
+        let head = &line[..line.len().min(48)];
+        if !head.windows(9).any(|w| w == b"\"subagent")
+            && !head.windows(9).any(|w| w == b"\"session/")
+            && !head.windows(6).any(|w| w == b"\"turn/")
+        {
+            continue; // only these records matter here: skip parsing the rest
+        }
         let Ok(r) = serde_json::from_slice::<Value>(line) else {
             continue;
         };
@@ -239,10 +246,9 @@ pub fn child_summary(path: &Path) -> (Option<String>, bool) {
                     .map(str::to_string)
             }
             Some("session/title") => {
-                title = r
-                    .pointer("/data/title")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
+                if let Some(t) = r.get("data").and_then(title_of) {
+                    title = Some(t);
+                }
             }
             Some("turn/start") => open_turn = true,
             Some("turn/end") => open_turn = false,
@@ -362,6 +368,76 @@ fn started_child(text: &str) -> Option<String> {
     (id.len() >= 8).then_some(id)
 }
 
+/// Session-level facts of a dsh log that the session list shows: the conversation title
+/// (`session/title`, the latest record wins, as in dsh), model and reasoning effort.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DshMeta {
+    /// Title dsh gave the session (fallback, generated or a user rename), redacted.
+    pub title: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+}
+
+impl DshMeta {
+    /// Applies one log record; returns whether anything changed.
+    pub fn apply(&mut self, rec: &Value) -> bool {
+        let before = self.clone();
+        let data = rec.get("data").unwrap_or(&Value::Null);
+        match rec.get("type").and_then(Value::as_str) {
+            Some("session/title") => {
+                if let Some(t) = title_of(data) {
+                    self.title = Some(t);
+                }
+            }
+            Some("request/header") => {
+                self.set_route(data.pointer("/header/config").unwrap_or(&Value::Null))
+            }
+            Some("model/selection") => self.set_route(data),
+            Some("assistant/message") if self.model.is_none() => {
+                self.model = data
+                    .pointer("/message/source/model")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+            }
+            _ => {}
+        }
+        *self != before
+    }
+
+    fn set_route(&mut self, v: &Value) {
+        if let Some(m) = v.get("model").and_then(Value::as_str) {
+            self.model = Some(m.to_string());
+        }
+        if let Some(e) = v.get("reasoningEffort").and_then(Value::as_str) {
+            self.effort = Some(e.to_string());
+        }
+    }
+}
+
+/// Title of a `session/title` record: its first non-empty line, redacted.
+fn title_of(data: &Value) -> Option<String> {
+    let t = data.get("title").and_then(Value::as_str)?;
+    let one = t.lines().find(|l| !l.trim().is_empty())?.trim();
+    Some(clip(&crate::redact::redact_text(one), 200).0)
+}
+
+/// Whether a raw log line can matter to [`DshMeta`] or the turn state: a cheap pre-filter on
+/// the record's leading `type` before JSON parsing (a false positive only costs the parse).
+pub fn meta_line(line: &[u8]) -> bool {
+    const TYPES: [&[u8]; 7] = [
+        b"\"turn/start\"",
+        b"\"turn/end\"",
+        b"\"session/title\"",
+        b"\"request/header\"",
+        b"\"model/selection\"",
+        b"\"approval/asked\"",
+        b"\"approval/decided\"",
+    ];
+    // dsh writes `{"type":"…",` first; look a little further in case of a reordered writer.
+    let head = &line[..line.len().min(48)];
+    TYPES.iter().any(|n| head.windows(n.len()).any(|w| w == *n))
+}
+
 #[derive(Default)]
 pub struct DshParser {
     seen_messages: std::collections::HashSet<String>,
@@ -378,6 +454,16 @@ pub struct DshParser {
     pub busy: bool,
     /// How the last turn ended (`completed`, `interrupted`, `aborted`, `error`).
     pub last_end: Option<String>,
+    /// Title / model / effort from the log; mirrored into `meta_sink` when set.
+    pub meta: DshMeta,
+    meta_sink: Option<std::sync::Arc<parking_lot::Mutex<DshMeta>>>,
+    /// The session is controlled through ACP or the bridge plugin, which raise their own
+    /// approval cards: approvals recorded in the log are not shown a second time.
+    controlled: bool,
+    /// Current turn number (`turn/start`).
+    turn: Option<u64>,
+    /// Approvals asked in the log and not yet decided: id -> (tool, call id, reason).
+    asked: HashMap<String, (String, Option<String>, Option<String>)>,
 }
 
 /// Rolling status event of a session (hidden from the timeline, drives busy / idle).
@@ -410,9 +496,30 @@ impl DshParser {
         Self::default()
     }
 
+    /// Parser of a session SwitchTether controls (managed over ACP or attached through the
+    /// bridge plugin): title, model and effort are mirrored into `sink`.
+    pub fn controlled(sink: std::sync::Arc<parking_lot::Mutex<DshMeta>>) -> Self {
+        Self {
+            meta_sink: Some(sink),
+            controlled: true,
+            ..Self::default()
+        }
+    }
+
     pub fn feed(&mut self, rec: &Value) -> Vec<EventDraft> {
         if rec.pointer("/surfaceOp/op").and_then(Value::as_str) == Some("replace") {
             return vec![];
+        }
+        if self.meta.apply(rec) {
+            if self.meta.title.is_some() {
+                self.title = self.meta.title.clone();
+            }
+            if self.meta.model.is_some() {
+                self.model = self.meta.model.clone();
+            }
+            if let Some(sink) = &self.meta_sink {
+                *sink.lock() = self.meta.clone();
+            }
         }
         let ts = ts_of(rec);
         let data = rec.get("data").cloned().unwrap_or(Value::Null);
@@ -426,14 +533,11 @@ impl DshParser {
                     .map(str::to_string);
                 vec![]
             }
-            "session/title" => {
-                if let Some(t) = data.get("title").and_then(Value::as_str) {
-                    self.title = Some(t.to_string());
-                }
-                vec![]
-            }
+            // Title, model and effort were taken by `DshMeta::apply` above.
+            "session/title" | "request/header" | "model/selection" => vec![],
             "turn/start" => {
                 self.busy = true;
+                self.turn = data.get("turn").and_then(Value::as_u64);
                 vec![EventDraft::new(
                     ROLLING_STATUS_ID,
                     "status",
@@ -456,7 +560,7 @@ impl DshParser {
                     out.push(EventDraft::new(
                         format!("turn-end:{seq}"),
                         "status",
-                        ts,
+                        ts.clone(),
                         json!({ "state": "interrupted", "turn": turn }),
                     ));
                 } else if kind == "error" {
@@ -468,7 +572,7 @@ impl DshParser {
                     out.push(EventDraft::new(
                         format!("turn-end:{seq}"),
                         "error",
-                        ts,
+                        ts.clone(),
                         json!({
                             "message": crate::redact::redact_text(&message),
                             "code": data.pointer("/reason/error/code"),
@@ -477,10 +581,19 @@ impl DshParser {
                     ));
                 }
                 self.last_end = Some(kind);
+                // Approvals still open when the turn ended were withdrawn.
+                let open: Vec<_> = self.asked.drain().collect();
+                for (id, (tool, call, reason)) in open {
+                    out.push(approval_card(&id, &tool, call, reason, "cancelled", &ts));
+                }
                 out
             }
             "user/message" => self.user_message(&data, &ts),
-            "assistant/message" => self.assistant_message(&data, &ts),
+            "assistant/message" => {
+                let mut out = self.assistant_message(&data, &ts);
+                out.extend(self.usage(&data, &ts));
+                out
+            }
             "tool/call" => self.tool_call(
                 data.get("callId")
                     .and_then(Value::as_str)
@@ -490,7 +603,8 @@ impl DshParser {
                 None,
                 &ts,
             ),
-            "tool/ptc-dispatch-start" => self.tool_call(
+            // `code` dispatch: the same nesting from the older code-mode executor.
+            "tool/ptc-dispatch-start" | "tool/code-dispatch-start" => self.tool_call(
                 data.get("subCallId")
                     .and_then(Value::as_str)
                     .unwrap_or_default(),
@@ -514,7 +628,7 @@ impl DshParser {
                     &ts,
                 )
             }
-            "tool/ptc-dispatch" => {
+            "tool/ptc-dispatch" | "tool/code-dispatch" => {
                 let sub = data
                     .get("subCallId")
                     .and_then(Value::as_str)
@@ -560,8 +674,120 @@ impl DshParser {
                 let label = data.get("label").and_then(Value::as_str);
                 self.subagent_row(child, None, label, &ts)
             }
+            "todo/write" => todo_plan(&data, &ts).into_iter().collect(),
+            "command/run" => command_run(&data, &ts).into_iter().collect(),
+            "command/done" => {
+                let text = data.get("text").and_then(Value::as_str).unwrap_or_default();
+                if text.trim().is_empty() {
+                    return vec![];
+                }
+                let id = data
+                    .get("commandId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let (p, _) = clip(&crate::redact::redact_text(text), 4 * 1024);
+                vec![EventDraft::new(
+                    format!("cmd:{id}:done"),
+                    "system",
+                    ts,
+                    json!({ "subtype": "command", "text": p }),
+                )]
+            }
+            "compaction/summary" => {
+                let id = data
+                    .get("compactionId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let text = content_text(data.get("summary").unwrap_or(&Value::Null));
+                let (p, _) = clip(&crate::redact::redact_text(&text), 16 * 1024);
+                vec![
+                    EventDraft::new(
+                        format!("compact:{id}"),
+                        "system",
+                        ts.clone(),
+                        json!({ "subtype": "compacted", "text": "Conversation compacted" }),
+                    ),
+                    EventDraft::new(
+                        format!("compact:{id}:summary"),
+                        "system",
+                        ts,
+                        json!({ "subtype": "compact_summary", "text": p }),
+                    ),
+                ]
+            }
+            "llm/retry" => {
+                let id = data
+                    .get("retryId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let msg = data
+                    .pointer("/failure/message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("the model request failed");
+                let text = match (
+                    data.get("retry").and_then(Value::as_u64),
+                    data.get("maxRetries").and_then(Value::as_u64),
+                ) {
+                    (Some(n), Some(max)) => format!("Retrying ({n}/{max}): {msg}"),
+                    _ => format!("Retrying: {msg}"),
+                };
+                vec![EventDraft::new(
+                    format!("retry:{id}"),
+                    "system",
+                    ts,
+                    json!({ "subtype": "retry", "text": crate::redact::redact_text(&text) }),
+                )]
+            }
+            "goal/change" => goal_change(rec, &data, &ts).into_iter().collect(),
+            "deliverables/presented" => deliverables(rec, &data, &ts).into_iter().collect(),
+            "approval/asked" if !self.controlled => {
+                let Some(id) = data.get("id").and_then(Value::as_str) else {
+                    return vec![];
+                };
+                let s = |k: &str| data.get(k).and_then(Value::as_str).map(str::to_string);
+                self.asked.insert(
+                    id.to_string(),
+                    (
+                        s("toolName").unwrap_or_else(|| "tool".into()),
+                        s("callId"),
+                        s("reason"),
+                    ),
+                );
+                vec![]
+            }
+            "approval/decided" if !self.controlled => {
+                let Some(id) = data.get("id").and_then(Value::as_str) else {
+                    return vec![];
+                };
+                let Some((tool, call, reason)) = self.asked.remove(id) else {
+                    return vec![];
+                };
+                let outcome = data.get("outcome").and_then(Value::as_str).unwrap_or("");
+                vec![approval_card(
+                    id,
+                    &tool,
+                    call,
+                    reason,
+                    approval_decision(outcome),
+                    &ts,
+                )]
+            }
             _ => vec![],
         }
+    }
+
+    /// Token usage of the turn's latest model call (one row per turn, updated in place).
+    fn usage(&self, data: &Value, ts: &str) -> Option<EventDraft> {
+        let u = data.get("usage").filter(|u| u.is_object())?;
+        Some(EventDraft::new(
+            format!("dsh-usage-{}", self.turn.unwrap_or(0)),
+            "usage",
+            ts.to_string(),
+            json!({
+                "inputTokens": u.get("inputTokens"), "outputTokens": u.get("outputTokens"),
+                "cacheReadTokens": u.get("cacheReadTokens"), "cacheWriteTokens": u.get("cacheWriteTokens"),
+            }),
+        ))
     }
 
     fn user_message(&mut self, data: &Value, ts: &str) -> Vec<EventDraft> {
@@ -754,6 +980,168 @@ impl DshParser {
     }
 }
 
+/// SwitchTether decision of a dsh approval outcome (`allowed-once`, `rejected`, `cancelled`).
+fn approval_decision(outcome: &str) -> &'static str {
+    match outcome {
+        "allowed-once" => "allow",
+        o if o.starts_with("allowed") => "allow_session",
+        "rejected" => "deny",
+        _ => "cancelled",
+    }
+}
+
+/// An approval recorded in the log of an observed session, shown as answered in dsh.
+fn approval_card(
+    id: &str,
+    tool: &str,
+    call: Option<String>,
+    reason: Option<String>,
+    decision: &str,
+    ts: &str,
+) -> EventDraft {
+    let kind = match tool_category(tool) {
+        "shell" => "command",
+        "edit" | "write" => "file_change",
+        "web" => "network",
+        _ => "tool",
+    };
+    let reason = reason.map(|r| crate::redact::redact_text(&r));
+    let mut d = EventDraft::new(
+        format!("dsh-approval:{id}"),
+        "approval_request",
+        ts.to_string(),
+        json!({
+            "requestId": format!("dsh-log-{id}"), "kind": kind,
+            "title": reason.clone().unwrap_or_else(|| tool.to_string()),
+            "detail": reason, "toolName": tool, "options": [],
+            "resolved": true, "decision": decision, "by": "desktop", "toolUseId": call,
+        }),
+    );
+    d.parent_id = call.map(|c| format!("tc:{c}"));
+    d
+}
+
+/// A slash command the user ran in dsh (`/permission …`, `/compact`, `/goal …`), shown the way
+/// Claude Code's are: as the user's message `/name args`.
+fn command_run(data: &Value, ts: &str) -> Option<EventDraft> {
+    if data.pointer("/source/kind").and_then(Value::as_str) != Some("user") {
+        return None;
+    }
+    let name = data.get("name").and_then(Value::as_str)?;
+    let args = data
+        .get("args")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim();
+    let text = if args.is_empty() {
+        format!("/{name}")
+    } else {
+        format!("/{name} {args}")
+    };
+    let id = data.get("commandId").and_then(Value::as_str)?;
+    Some(EventDraft::new(
+        format!("cmd:{id}"),
+        "user_message",
+        ts,
+        json!({ "text": crate::redact::redact_text(&text), "source": "unknown", "truncated": false }),
+    ))
+}
+
+/// A goal created, blocked, resumed, completed or cleared (`/goal`, `create_goal`).
+fn goal_change(rec: &Value, data: &Value, ts: &str) -> Option<EventDraft> {
+    let op = data
+        .get("operation")
+        .and_then(Value::as_str)
+        .unwrap_or("update");
+    let goal = data.get("goal").cloned().unwrap_or(Value::Null);
+    let objective = goal
+        .get("objective")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let (objective, cut) = clip(objective, 600);
+    let objective = crate::redact::redact_text(&objective);
+    let mut text = format!("Goal ({op}): {objective}{}", if cut { "…" } else { "" });
+    if let Some(r) = goal
+        .pointer("/blockedReason/message")
+        .and_then(Value::as_str)
+    {
+        text.push_str(&format!(
+            "\nBlocked: {}",
+            crate::redact::redact_text(&clip(r, 600).0)
+        ));
+    }
+    let seq = rec.get("seq").and_then(Value::as_u64)?;
+    Some(EventDraft::new(
+        format!("goal:{seq}"),
+        "system",
+        ts,
+        json!({
+            "subtype": "goal",
+            "text": text,
+            "goal": { "status": goal.get("phase"), "objective": objective },
+        }),
+    ))
+}
+
+/// Files the agent presented to the user (`present`).
+fn deliverables(rec: &Value, data: &Value, ts: &str) -> Option<EventDraft> {
+    let files: Vec<String> = data
+        .get("files")
+        .and_then(Value::as_array)?
+        .iter()
+        .filter_map(|f| {
+            let path = f.get("path").and_then(Value::as_str)?;
+            Some(match f.get("description").and_then(Value::as_str) {
+                Some(d) if !d.trim().is_empty() => format!("{path} — {d}"),
+                _ => path.to_string(),
+            })
+        })
+        .collect();
+    if files.is_empty() {
+        return None;
+    }
+    let seq = rec.get("seq").and_then(Value::as_u64)?;
+    let text = format!("Files presented:\n{}", files.join("\n"));
+    let mut d = EventDraft::new(
+        format!("deliverables:{seq}"),
+        "system",
+        ts,
+        json!({ "subtype": "info", "text": crate::redact::redact_text(&text) }),
+    );
+    d.parent_id = data
+        .get("callId")
+        .and_then(Value::as_str)
+        .map(|c| format!("tc:{c}"));
+    Some(d)
+}
+
+/// The todo list of a `todo/write` record as the session's plan (one row, updated in place).
+fn todo_plan(data: &Value, ts: &str) -> Option<EventDraft> {
+    let items: Vec<Value> = data
+        .get("todos")
+        .and_then(Value::as_array)?
+        .iter()
+        .filter_map(|t| {
+            let text = t
+                .get("content")
+                .or_else(|| t.get("activeForm"))
+                .and_then(Value::as_str)?;
+            let status = match t.get("status").and_then(Value::as_str) {
+                Some("completed" | "done") => "completed",
+                Some("in_progress") => "in_progress",
+                _ => "pending",
+            };
+            Some(json!({ "text": crate::redact::redact_text(text), "status": status }))
+        })
+        .collect();
+    Some(EventDraft::new(
+        "plan",
+        "plan",
+        ts,
+        json!({ "items": items }),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -843,6 +1231,144 @@ mod tests {
             "a completed turn adds no row, only the rolling status"
         );
         assert_eq!(rolling(&d).as_deref(), Some("idle"));
+    }
+
+    #[test]
+    fn dsh_title_model_and_effort_follow_the_log() {
+        let sink = std::sync::Arc::new(parking_lot::Mutex::new(DshMeta::default()));
+        let mut p = DshParser::controlled(sink.clone());
+        feed_all(
+            &mut p,
+            &[
+                json!({"type":"session","id":"s1","cwd":"/p"}),
+                json!({"type":"user/message","seq":1,"time":1,"data":{"id":"u1","source":{"kind":"user"},"content":[{"type":"text","text":"please fix the build of the app"}]}}),
+            ],
+        );
+        // Before dsh names the session: the first prompt.
+        assert_eq!(p.title.as_deref(), Some("please fix the build of the app"));
+        assert_eq!(sink.lock().title, None);
+        feed_all(
+            &mut p,
+            &[
+                json!({"type":"session/title","seq":2,"time":2,"data":{"title":"please fix the build","messageSeqs":[1],"source":{"kind":"fallback"}}}),
+                json!({"type":"request/header","seq":3,"time":2,"data":{"header":{"config":{"provider":"deepseek-official","model":"deepseek-flash","reasoningEffort":"high"}}}}),
+                json!({"type":"session/title","seq":4,"time":3,"data":{"title":"Fix app build\n","messageSeqs":[1],"source":{"kind":"provider"}}}),
+            ],
+        );
+        assert_eq!(p.title.as_deref(), Some("Fix app build"));
+        assert_eq!(
+            *sink.lock(),
+            DshMeta {
+                title: Some("Fix app build".into()),
+                model: Some("deepseek-flash".into()),
+                effort: Some("high".into()),
+            }
+        );
+        // A rename by the user and a model switch win; a later prompt does not retitle.
+        feed_all(
+            &mut p,
+            &[
+                json!({"type":"session/title","seq":5,"time":4,"data":{"title":"Renamed","messageSeqs":[],"source":{"kind":"user"}}}),
+                json!({"type":"model/selection","seq":6,"time":4,"data":{"provider":"deepseek-official","model":"deepseek-pro","reasoningEffort":"max"}}),
+                json!({"type":"user/message","seq":7,"time":5,"data":{"id":"u2","source":{"kind":"user"},"content":[{"type":"text","text":"next"}]}}),
+            ],
+        );
+        assert_eq!(p.title.as_deref(), Some("Renamed"));
+        let m = sink.lock().clone();
+        assert_eq!(m.title.as_deref(), Some("Renamed"));
+        assert_eq!(m.model.as_deref(), Some("deepseek-pro"));
+        assert_eq!(m.effort.as_deref(), Some("max"));
+        // The pre-filter lets these records through and skips the bulk of the log.
+        assert!(meta_line(br#"{"type":"session/title","seq":4}"#));
+        assert!(meta_line(br#"{"type":"turn/end","seq":4}"#));
+        assert!(!meta_line(
+            br#"{"type":"tool/result","seq":4,"data":{"x":"session/title"}}"#
+        ));
+        assert!(!meta_line(
+            br#"{"type":"session/title-llm-request","seq":4}"#
+        ));
+    }
+
+    #[test]
+    fn other_dsh_records_reach_the_timeline() {
+        let mut p = DshParser::new();
+        let ev = feed_all(
+            &mut p,
+            &[
+                json!({"type":"turn/start","seq":1,"time":1,"data":{"turn":2}}),
+                // Older code-mode executor: nested like PTC dispatches.
+                json!({"type":"tool/call","seq":2,"time":1,"data":{"callId":"c1","name":"run_code","arguments":"{}"}}),
+                json!({"type":"tool/code-dispatch-start","seq":3,"time":1,"data":{"rootCallId":"c1","parentCallId":"c1","subCallId":"c1:code:1","name":"glob","arguments":{"pattern":"lib/**"}}}),
+                json!({"type":"tool/code-dispatch","seq":4,"time":1,"data":{"rootCallId":"c1","parentCallId":"c1","subCallId":"c1:code:1","name":"glob","arguments":{"pattern":"lib/**"},"isError":false,"content":[{"type":"text","text":"a.dart"}]}}),
+                json!({"type":"command/run","seq":5,"time":2,"data":{"commandId":"cmd-1","name":"permission","args":" danger-full-access","source":{"kind":"user"}}}),
+                json!({"type":"command/done","seq":6,"time":2,"data":{"commandId":"cmd-1","kind":"success","text":"preset danger-full-access"}}),
+                json!({"type":"todo/write","seq":7,"time":3,"data":{"todos":[{"content":"Build","status":"completed"},{"content":"Test","status":"in_progress"}]}}),
+                json!({"type":"llm/retry","seq":8,"time":3,"data":{"retryId":"r1","retry":1,"maxRetries":5,"failure":{"message":"DeepSeek Messages transport failed","code":"TRANSPORT"}}}),
+                json!({"type":"goal/change","seq":9,"time":3,"data":{"operation":"block","goal":{"objective":"Ship it","phase":"blocked","blockedReason":{"code":"model-reported","message":"no device"}}}}),
+                json!({"type":"compaction/summary","seq":10,"time":4,"data":{"compactionId":"k1","summary":[{"type":"text","text":"## Summary"}]}}),
+                json!({"type":"deliverables/presented","seq":11,"time":4,"data":{"callId":"c1:code:1","files":[{"path":"D:\\p\\out.exe","description":"installer"}]}}),
+                json!({"type":"approval/asked","seq":12,"time":5,"data":{"id":"ap1","toolName":"pwsh","callId":"c1:code:1","reason":"escalate sandbox"}}),
+                json!({"type":"approval/decided","seq":13,"time":6,"data":{"id":"ap1","outcome":"allowed-once"}}),
+                json!({"type":"approval/asked","seq":14,"time":7,"data":{"id":"ap2","toolName":"edit","reason":"write outside"}}),
+                json!({"type":"assistant/message","seq":15,"time":8,"data":{"message":{"id":"a1","source":{"model":"deepseek-flash"},"content":[{"type":"text","text":"ok"}]},"usage":{"inputTokens":10,"outputTokens":2,"cacheReadTokens":5}}}),
+                json!({"type":"turn/end","seq":16,"time":9,"data":{"turn":2,"reason":{"kind":"interrupted"}}}),
+            ],
+        );
+        let by_id = |id: &str| ev.iter().rev().find(|e| e.id == id).cloned();
+        // First emission carries the nesting (the store keeps it on updates).
+        let nested = ev
+            .iter()
+            .find(|e| e.id == "tc:c1:code:1")
+            .expect("code call");
+        assert_eq!(nested.parent_id.as_deref(), Some("tc:c1"));
+        assert_eq!(by_id("tc:c1:code:1").unwrap().data["status"], "completed");
+        assert_eq!(
+            by_id("cmd:cmd-1").unwrap().data["text"],
+            "/permission danger-full-access"
+        );
+        assert_eq!(by_id("cmd:cmd-1:done").unwrap().data["subtype"], "command");
+        let plan = by_id("plan").unwrap();
+        assert_eq!(plan.kind, "plan");
+        assert_eq!(plan.data["items"][1]["status"], "in_progress");
+        assert_eq!(
+            by_id("retry:r1").unwrap().data["text"],
+            "Retrying (1/5): DeepSeek Messages transport failed"
+        );
+        let goal = by_id("goal:9").unwrap();
+        assert!(goal.data["text"]
+            .as_str()
+            .unwrap()
+            .contains("Blocked: no device"));
+        assert_eq!(by_id("compact:k1").unwrap().data["subtype"], "compacted");
+        assert_eq!(
+            by_id("compact:k1:summary").unwrap().data["text"],
+            "## Summary"
+        );
+        let files = by_id("deliverables:11").unwrap();
+        assert_eq!(files.parent_id.as_deref(), Some("tc:c1:code:1"));
+        let ap1 = by_id("dsh-approval:ap1").unwrap();
+        assert_eq!(ap1.data["resolved"], true);
+        assert_eq!(ap1.data["decision"], "allow");
+        assert_eq!(ap1.data["kind"], "command");
+        // Still open when the turn was stopped: withdrawn.
+        assert_eq!(
+            by_id("dsh-approval:ap2").unwrap().data["decision"],
+            "cancelled"
+        );
+        let usage = by_id("dsh-usage-2").unwrap();
+        assert_eq!(usage.data["inputTokens"], 10);
+
+        // A controlled session gets its approval cards from ACP / the plugin: none from the log.
+        let mut c = DshParser::controlled(Default::default());
+        let ev = feed_all(
+            &mut c,
+            &[
+                json!({"type":"approval/asked","seq":1,"time":1,"data":{"id":"x","toolName":"pwsh"}}),
+                json!({"type":"approval/decided","seq":2,"time":2,"data":{"id":"x","outcome":"rejected"}}),
+                json!({"type":"turn/end","seq":3,"time":3,"data":{"turn":1}}),
+            ],
+        );
+        assert!(!ev.iter().any(|e| e.kind == "approval_request"));
     }
 
     #[test]

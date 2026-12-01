@@ -5537,6 +5537,7 @@
     }
   },
   "remote": {
+    "noProjectSessions": "Projesi olmayan oturumlar",
     "title": "Uzaktan erişim",
     "help": "SwitchTether Android uygulamasının bu bilgisayarla eşleşmesine ve ajanları, terminalleri ve dosyaları izlemesine veya yönetmesine izin verir. Bağlantılar karşılıklı sertifika doğrulamalı TLS 1.3 kullanır; masaüstü sertifikası QR kod ile sabitlenir. \"Tüm ağlar\" seçilmedikçe hiçbir şey İnternet'e açılmaz.",
     "home": {
