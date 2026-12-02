@@ -1,0 +1,165 @@
+{
+  "_comment": "docs/PROTOCOL.md §6 text deltas: `event` is the frame as published, `wire` what a socket opened with textDelta=1 sends instead (null: the frame unchanged), `text` the text the client rebuilds.",
+  "frames": [
+    {
+      "event": {
+        "type": "event",
+        "seq": 1,
+        "epoch": "ep1",
+        "ts": "2026-12-03T00:00:00Z",
+        "topic": "session.event",
+        "data": {
+          "id": "e1",
+          "seq": 7,
+          "sessionId": "managed:s1",
+          "turnId": "t1",
+          "ts": "2026-12-03T00:00:00Z",
+          "kind": "assistant_message",
+          "streaming": true,
+          "data": {
+            "text": "Rivers",
+            "format": "markdown"
+          }
+        }
+      },
+      "wire": null,
+      "text": "Rivers"
+    },
+    {
+      "event": {
+        "type": "event",
+        "seq": 2,
+        "epoch": "ep1",
+        "ts": "2026-12-03T00:00:00Z",
+        "topic": "session.event",
+        "data": {
+          "id": "e1",
+          "seq": 7,
+          "sessionId": "managed:s1",
+          "turnId": "t1",
+          "ts": "2026-12-03T00:00:00Z",
+          "kind": "assistant_message",
+          "streaming": true,
+          "data": {
+            "text": "Rivers carry 🌊 water",
+            "format": "markdown"
+          }
+        }
+      },
+      "wire": {
+        "type": "event",
+        "seq": 2,
+        "epoch": "ep1",
+        "ts": "2026-12-03T00:00:00Z",
+        "topic": "session.event",
+        "data": {
+          "id": "e1",
+          "seq": 7,
+          "sessionId": "managed:s1",
+          "turnId": "t1",
+          "ts": "2026-12-03T00:00:00Z",
+          "kind": "assistant_message",
+          "streaming": true,
+          "data": {
+            "format": "markdown",
+            "textAppend": " carry 🌊 water",
+            "textFrom": 6
+          }
+        }
+      },
+      "text": "Rivers carry 🌊 water"
+    },
+    {
+      "event": {
+        "type": "event",
+        "seq": 3,
+        "epoch": "ep1",
+        "ts": "2026-12-03T00:00:00Z",
+        "topic": "session.event",
+        "data": {
+          "id": "e1",
+          "seq": 7,
+          "sessionId": "managed:s1",
+          "turnId": "t1",
+          "ts": "2026-12-03T00:00:00Z",
+          "kind": "assistant_message",
+          "streaming": true,
+          "data": {
+            "text": "Rivers carry 🌊 water to the sea.",
+            "format": "markdown"
+          }
+        }
+      },
+      "wire": {
+        "type": "event",
+        "seq": 3,
+        "epoch": "ep1",
+        "ts": "2026-12-03T00:00:00Z",
+        "topic": "session.event",
+        "data": {
+          "id": "e1",
+          "seq": 7,
+          "sessionId": "managed:s1",
+          "turnId": "t1",
+          "ts": "2026-12-03T00:00:00Z",
+          "kind": "assistant_message",
+          "streaming": true,
+          "data": {
+            "format": "markdown",
+            "textAppend": " to the sea.",
+            "textFrom": 21
+          }
+        }
+      },
+      "text": "Rivers carry 🌊 water to the sea."
+    },
+    {
+      "event": {
+        "type": "event",
+        "seq": 4,
+        "epoch": "ep1",
+        "ts": "2026-12-03T00:00:00Z",
+        "topic": "session.event",
+        "data": {
+          "id": "e1",
+          "seq": 7,
+          "sessionId": "managed:s1",
+          "turnId": "t1",
+          "ts": "2026-12-03T00:00:00Z",
+          "kind": "assistant_message",
+          "streaming": true,
+          "data": {
+            "text": "Lakes",
+            "format": "markdown"
+          }
+        }
+      },
+      "wire": null,
+      "text": "Lakes"
+    },
+    {
+      "event": {
+        "type": "event",
+        "seq": 5,
+        "epoch": "ep1",
+        "ts": "2026-12-03T00:00:00Z",
+        "topic": "session.event",
+        "data": {
+          "id": "e1",
+          "seq": 7,
+          "sessionId": "managed:s1",
+          "turnId": "t1",
+          "ts": "2026-12-03T00:00:00Z",
+          "kind": "assistant_message",
+          "streaming": false,
+          "data": {
+            "text": "Lakes hold still water.",
+            "format": "markdown"
+          }
+        }
+      },
+      "wire": null,
+      "text": "Lakes hold still water."
+    }
+  ]
+}

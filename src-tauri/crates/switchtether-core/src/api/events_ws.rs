@@ -42,10 +42,70 @@ pub fn routes() -> Router<Arc<ApiContext>> {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct EventsQuery {
     #[serde(default)]
     since: u64,
     epoch: Option<String>,
+    /// `textDelta=1`: the client rebuilds streaming text from appended parts (§6).
+    #[serde(default)]
+    text_delta: Option<String>,
+}
+
+/// Most streaming events one socket remembers the text of (a few run at once in practice).
+const MAX_DELTA_EVENTS: usize = 64;
+
+/// Per-socket encoder of streaming `session.event` frames as text deltas (docs/PROTOCOL.md §6).
+///
+/// A streaming update repeats the whole text written so far, so a long reply costs
+/// quadratically many bytes — too much for a relay on a slow link, where the reply then shows
+/// up in jumps. For a client that asked for it, an update whose text extends the text this
+/// socket last sent for the same event carries only the appended part: `data.text` is replaced
+/// by `data.textAppend` plus `data.textFrom`, the length of the text it extends in UTF-16 code
+/// units. Every other field is sent as is, and the final (`streaming: false`) frame always
+/// carries the full text, so a client that cannot apply a delta is corrected at the end.
+#[derive(Default)]
+pub struct TextDeltaEncoder {
+    last: std::collections::HashMap<String, String>,
+}
+
+impl TextDeltaEncoder {
+    /// The frame to send instead of `frame`'s own JSON, or `None` to send it unchanged.
+    pub fn encode(&mut self, frame: &crate::events::EventFrame) -> Option<String> {
+        if frame.topic != "session.event" {
+            return None;
+        }
+        let d = &frame.data;
+        let id = d["id"].as_str()?;
+        let text = match (d["streaming"].as_bool(), d["data"]["text"].as_str()) {
+            (Some(true), Some(text)) => text,
+            _ => {
+                self.last.remove(id);
+                return None;
+            }
+        };
+        if self.last.len() >= MAX_DELTA_EVENTS && !self.last.contains_key(id) {
+            self.last.clear();
+        }
+        let prev = self.last.insert(id.to_string(), text.to_string())?;
+        if prev.is_empty() || !text.starts_with(prev.as_str()) {
+            return None;
+        }
+        let mut data = d.clone();
+        let inner = data.get_mut("data")?.as_object_mut()?;
+        inner.remove("text");
+        inner.insert("textAppend".into(), json!(&text[prev.len()..]));
+        inner.insert("textFrom".into(), json!(prev.encode_utf16().count()));
+        serde_json::to_string(&json!({
+            "type": frame.frame_type,
+            "seq": frame.seq,
+            "epoch": frame.epoch,
+            "ts": frame.ts,
+            "topic": frame.topic,
+            "data": data,
+        }))
+        .ok()
+    }
 }
 
 async fn events(
@@ -65,11 +125,16 @@ async fn send_json(socket: &mut WebSocket, v: &impl serde::Serialize) -> bool {
     }
 }
 
-async fn send_frame(socket: &mut WebSocket, frame: &crate::events::EventFrame) -> bool {
-    socket
-        .send(Message::Text(frame.to_json().to_owned()))
-        .await
-        .is_ok()
+async fn send_frame(
+    socket: &mut WebSocket,
+    frame: &crate::events::EventFrame,
+    deltas: &mut Option<TextDeltaEncoder>,
+) -> bool {
+    let text = deltas
+        .as_mut()
+        .and_then(|d| d.encode(frame))
+        .unwrap_or_else(|| frame.to_json().to_owned());
+    socket.send(Message::Text(text)).await.is_ok()
 }
 
 async fn close(socket: &mut WebSocket, code: u16, reason: &'static str) {
@@ -89,10 +154,11 @@ async fn run(ctx: Arc<ApiContext>, dev: AuthDevice, q: EventsQuery, mut socket: 
     // duplicates are filtered by `last_sent`.
     let mut rx = ctx.events.subscribe();
     let mut last_sent = q.since;
+    let mut deltas = (q.text_delta.as_deref() == Some("1")).then(TextDeltaEncoder::default);
     match ctx.events.replay(q.since, q.epoch.as_deref()) {
         Replay::Events(evs) => {
             for ev in evs.iter().filter(|e| e.visible_to(&device_id)) {
-                if !send_frame(&mut socket, ev.as_ref()).await {
+                if !send_frame(&mut socket, ev.as_ref(), &mut deltas).await {
                     return;
                 }
                 last_sent = ev.seq;
@@ -150,7 +216,7 @@ async fn run(ctx: Arc<ApiContext>, dev: AuthDevice, q: EventsQuery, mut socket: 
                     if ev.seq <= last_sent || !ev.visible_to(&device_id) {
                         continue;
                     }
-                    if !send_frame(&mut socket, ev.as_ref()).await {
+                    if !send_frame(&mut socket, ev.as_ref(), &mut deltas).await {
                         return;
                     }
                     last_sent = ev.seq;
@@ -216,6 +282,96 @@ async fn run(ctx: Arc<ApiContext>, dev: AuthDevice, q: EventsQuery, mut socket: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn frame(seq: u64, id: &str, streaming: bool, text: &str) -> crate::events::EventFrame {
+        let bus = crate::events::EventBus::new(64);
+        let mut rx = bus.subscribe();
+        bus.publish(
+            "session.event",
+            json!({ "id": id, "seq": 3, "kind": "assistant_message", "streaming": streaming,
+                    "data": { "text": text, "format": "markdown" } }),
+        );
+        let mut f = (*rx.try_recv().unwrap()).clone();
+        f.seq = seq;
+        f
+    }
+
+    #[test]
+    fn streaming_text_is_sent_as_appended_parts() {
+        let mut enc = TextDeltaEncoder::default();
+        // The first frame of an event carries the full text.
+        assert!(enc.encode(&frame(1, "e1", true, "Hello")).is_none());
+        let delta: serde_json::Value =
+            serde_json::from_str(&enc.encode(&frame(2, "e1", true, "Hello, wörld")).unwrap())
+                .unwrap();
+        assert_eq!(delta["type"], "event");
+        assert_eq!(delta["seq"], 2);
+        assert_eq!(delta["data"]["id"], "e1");
+        assert_eq!(delta["data"]["streaming"], true);
+        assert_eq!(delta["data"]["data"]["format"], "markdown");
+        assert_eq!(delta["data"]["data"]["textAppend"], ", wörld");
+        assert_eq!(delta["data"]["data"]["textFrom"], 5);
+        assert!(delta["data"]["data"].get("text").is_none());
+        // textFrom counts UTF-16 code units (an emoji is two).
+        let delta: serde_json::Value = serde_json::from_str(
+            &enc.encode(&frame(3, "e1", true, "Hello, wörld 🌍!"))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(delta["data"]["data"]["textFrom"], 12);
+        assert_eq!(delta["data"]["data"]["textAppend"], " 🌍!");
+        // Text that does not extend the last one is sent in full.
+        assert!(enc.encode(&frame(4, "e1", true, "Rewritten")).is_none());
+        // The final frame is always full, and forgets the event.
+        assert!(enc
+            .encode(&frame(5, "e1", false, "Rewritten and done"))
+            .is_none());
+        assert!(enc
+            .encode(&frame(6, "e1", true, "Rewritten and done!"))
+            .is_none());
+    }
+
+    #[test]
+    fn text_delta_fixture() {
+        let root =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../protocol/fixtures");
+        let doc: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(root.join("events_text_delta.json")).unwrap(),
+        )
+        .unwrap();
+        let mut enc = TextDeltaEncoder::default();
+        for f in doc["frames"].as_array().unwrap() {
+            let e = &f["event"];
+            let bus = crate::events::EventBus::new(64);
+            let mut rx = bus.subscribe();
+            bus.publish(e["topic"].as_str().unwrap(), e["data"].clone());
+            let mut frame = (*rx.try_recv().unwrap()).clone();
+            frame.seq = e["seq"].as_u64().unwrap();
+            frame.epoch = e["epoch"].as_str().unwrap().into();
+            frame.ts = e["ts"].as_str().unwrap().into();
+            let wire = enc
+                .encode(&frame)
+                .map(|s| serde_json::from_str::<serde_json::Value>(&s).unwrap());
+            if f["wire"].is_null() {
+                assert!(
+                    wire.is_none(),
+                    "frame {} should be sent unchanged",
+                    e["seq"]
+                );
+            } else {
+                assert_eq!(wire.as_ref(), Some(&f["wire"]), "frame {}", e["seq"]);
+            }
+        }
+    }
+
+    #[test]
+    fn other_frames_are_untouched() {
+        let mut enc = TextDeltaEncoder::default();
+        let mut f = frame(1, "e1", true, "abc");
+        f.topic = "session.upserted".into();
+        assert!(enc.encode(&f).is_none());
+        assert!(enc.encode(&f).is_none());
+    }
 
     #[test]
     fn keepalive_interval_is_clamped() {

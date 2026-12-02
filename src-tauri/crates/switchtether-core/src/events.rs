@@ -5,9 +5,8 @@
 //! the gap is still in the ring buffer they receive the missed events, otherwise
 //! a `resync` instruction tells them to refetch state over REST.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use serde::Serialize;
@@ -19,8 +18,6 @@ pub const DEFAULT_CAPACITY: usize = 10_000;
 /// even if individual frames are large, so idle tray memory stays bounded after heavy streams).
 pub const DEFAULT_MAX_BYTES: usize = 8 * 1024 * 1024;
 const MIN_RETAINED: usize = 16;
-/// Coalescing window for `streaming: true` `session.event` frames (leading + trailing).
-const STREAM_COALESCE_INTERVAL: Duration = Duration::from_millis(60);
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -112,20 +109,11 @@ struct Inner {
     ring_bytes: usize,
 }
 
-#[derive(Default)]
-struct StreamCoalescer {
-    last_sent: HashMap<(String, String), Instant>,
-    /// Latest coalesced payload and earliest wall-clock time it may be flushed.
-    pending: HashMap<(String, String), (Value, Instant)>,
-    scheduled: bool,
-}
-
 pub struct EventBus {
     epoch: String,
     capacity: usize,
     max_bytes: usize,
     inner: Mutex<Inner>,
-    coalescer: Mutex<StreamCoalescer>,
     tx: broadcast::Sender<Arc<EventFrame>>,
 }
 
@@ -145,7 +133,6 @@ impl EventBus {
                 ring: VecDeque::new(),
                 ring_bytes: 0,
             }),
-            coalescer: Mutex::new(StreamCoalescer::default()),
             tx,
         })
     }
@@ -166,138 +153,17 @@ impl EventBus {
         self.publish_inner(topic.into(), data, Some(device_id.to_string()))
     }
 
-    /// Publish a `session.event` frame, coalescing rapid `streaming: true` updates for the same
-    /// `(session_id, event_id)` into ~60 ms leading+trailing bursts when running inside a Tokio
-    /// runtime. Non-streaming frames flush any superseded pending frames for the same session and
-    /// publish immediately so ordering and final text are preserved.
+    /// Publish a `session.event` frame. Streaming updates go out at once, one frame per update:
+    /// the phone renders the reply as it is written. Sockets that asked for text deltas
+    /// (docs/PROTOCOL.md §6) receive only the appended text, so long replies stay cheap.
     pub fn publish_session_event(
         self: &Arc<Self>,
-        session_id: &str,
-        event_id: &str,
-        streaming: bool,
+        _session_id: &str,
+        _event_id: &str,
+        _streaming: bool,
         data: Value,
     ) {
-        if !streaming {
-            let mut stale = Vec::new();
-            {
-                let mut c = self.coalescer.lock();
-                let key = (session_id.to_string(), event_id.to_string());
-                c.pending.remove(&key);
-                c.last_sent.remove(&key);
-                // Flush any other in-flight streaming event of the same session before this
-                // non-streaming event so causal ordering is kept.
-                let other_keys: Vec<(String, String)> = c
-                    .pending
-                    .keys()
-                    .filter(|(sid, _)| sid == session_id)
-                    .cloned()
-                    .collect();
-                for k in other_keys {
-                    if let Some((v, _)) = c.pending.remove(&k) {
-                        stale.push(v);
-                        c.last_sent.insert(k, Instant::now());
-                    }
-                }
-            }
-            for v in stale {
-                self.publish("session.event", v);
-            }
-            self.publish("session.event", data);
-            return;
-        }
-
-        let Ok(handle) = tokio::runtime::Handle::try_current() else {
-            // Synchronous tests without a Tokio runtime publish immediately.
-            self.publish("session.event", data);
-            return;
-        };
-
-        let now = Instant::now();
-        let key = (session_id.to_string(), event_id.to_string());
-        let (send_now, spawn_flusher) = {
-            let mut c = self.coalescer.lock();
-            if c.last_sent.len() > 256 {
-                c.last_sent
-                    .retain(|_, t| now.saturating_duration_since(*t) < Duration::from_secs(10));
-            }
-            let due = c
-                .last_sent
-                .get(&key)
-                .map(|last| *last + STREAM_COALESCE_INTERVAL)
-                .unwrap_or(now);
-            if now >= due {
-                c.pending.remove(&key);
-                c.last_sent.insert(key, now);
-                (true, false)
-            } else {
-                c.pending.insert(key, (data.clone(), due));
-                let spawn = if !c.scheduled {
-                    c.scheduled = true;
-                    true
-                } else {
-                    false
-                };
-                (false, spawn)
-            }
-        };
-
-        if send_now {
-            self.publish("session.event", data);
-        } else if spawn_flusher {
-            let bus = self.clone();
-            handle.spawn(async move {
-                bus.run_stream_flusher().await;
-            });
-        }
-    }
-
-    async fn run_stream_flusher(self: Arc<Self>) {
-        loop {
-            let (ready, next_due) = {
-                let mut c = self.coalescer.lock();
-                let now = Instant::now();
-                let mut ready = Vec::new();
-                let mut next_due: Option<Instant> = None;
-                let mut ready_keys = Vec::new();
-                for (k, (_, due)) in &c.pending {
-                    if *due <= now {
-                        ready_keys.push(k.clone());
-                    } else {
-                        next_due = Some(match next_due {
-                            Some(cur) => cur.min(*due),
-                            None => *due,
-                        });
-                    }
-                }
-                for k in ready_keys {
-                    if let Some((v, _)) = c.pending.remove(&k) {
-                        c.last_sent.insert(k, now);
-                        ready.push(v);
-                    }
-                }
-                if ready.is_empty() && next_due.is_none() {
-                    c.scheduled = false;
-                    return;
-                }
-                (ready, next_due)
-            };
-            for v in ready {
-                self.publish("session.event", v);
-            }
-            if let Some(due) = next_due {
-                let wait = due.saturating_duration_since(Instant::now());
-                if !wait.is_zero() {
-                    tokio::time::sleep(wait).await;
-                }
-            } else {
-                // Re-check once in case new items arrived while publishing.
-                let mut c = self.coalescer.lock();
-                if c.pending.is_empty() {
-                    c.scheduled = false;
-                    return;
-                }
-            }
-        }
+        self.publish("session.event", data);
     }
 
     fn publish_inner(&self, topic: String, data: Value, device_id: Option<String>) -> u64 {
@@ -463,33 +329,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn streaming_events_coalesce_and_flush_final() {
+    async fn streaming_events_are_published_immediately() {
         let bus = EventBus::new(64);
         let mut rx = bus.subscribe();
-        // Leading frame goes out immediately.
-        bus.publish_session_event("s1", "e1", true, json!({ "n": 0, "streaming": true }));
-        for n in 1..20 {
+        for n in 0..20 {
             bus.publish_session_event("s1", "e1", true, json!({ "n": n, "streaming": true }));
         }
-        // Final non-streaming frame supersedes any coalesced intermediate frame immediately.
         bus.publish_session_event("s1", "e1", false, json!({ "n": 20, "streaming": false }));
-
-        let first = rx.recv().await.unwrap();
-        let second = rx.recv().await.unwrap();
-        assert_eq!(first.data["n"], 0);
-        assert_eq!(second.data["n"], 20);
+        for n in 0..=20 {
+            assert_eq!(rx.try_recv().unwrap().data["n"], n);
+        }
         assert!(rx.try_recv().is_err());
-
-        // Trailing flush delivers the latest streaming update after the coalesce window.
-        bus.publish_session_event("s1", "e2", true, json!({ "n": 100 }));
-        bus.publish_session_event("s1", "e2", true, json!({ "n": 101 }));
-        bus.publish_session_event("s1", "e2", true, json!({ "n": 102 }));
-        let lead = rx.recv().await.unwrap();
-        assert_eq!(lead.data["n"], 100);
-        let trail = tokio::time::timeout(Duration::from_secs(1), rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(trail.data["n"], 102);
     }
 }

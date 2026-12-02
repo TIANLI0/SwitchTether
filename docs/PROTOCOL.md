@@ -181,6 +181,20 @@ delivered to every device; `command.completed` only to the device that issued th
   dead socket with one `ping` (10 s to answer) before reconnecting. After a network change it
   checks the existing socket the same way instead of opening a new connection.
 
+- Text deltas (optional): `GET /v1/events?…&textDelta=1`. A streaming update
+  (`session.event` with `streaming: true`) repeats the whole text written so far, so a long
+  reply costs quadratically many bytes; over a slow relay it then arrives in jumps. On a socket
+  opened with `textDelta=1`, a streaming update whose `data.text` extends the text that *this
+  socket* last carried for the same event `id` is sent with `data.text` replaced by
+  `data.textAppend` (the appended part) and `data.textFrom` (the length of the text it extends,
+  in UTF-16 code units). Every other field is unchanged. The client keeps the last streaming
+  text per event id for the socket's lifetime and rebuilds `text = previous + textAppend` when
+  its length equals `textFrom`; otherwise it drops the frame. The first frame of an event on a
+  socket, text that does not extend the previous one, and the final `streaming: false` frame
+  always carry the full `text`, so a dropped delta is corrected at the end. A server without
+  this ignores the parameter and sends full frames. Every streaming update is sent at once (no
+  server-side coalescing). Fixture: `protocol/fixtures/events_text_delta.json`.
+
 Topics: `session.upserted`, `session.removed`, `session.event`, `approval.requested`,
 `approval.resolved`, `provider.switched`, `usage.updated`, `terminal.created`,
 `terminal.exited`, `device.revoked`, `server.shutdown`, `command.completed`.
