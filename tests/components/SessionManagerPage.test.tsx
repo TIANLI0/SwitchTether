@@ -303,7 +303,7 @@ describe("SessionManagerPage", () => {
     discovery.mockRestore();
   });
 
-  it("lists the current app's sessions grouped by project with unknown last", async () => {
+  it("lists the current app's sessions grouped by project with no-project last", async () => {
     renderPage("codex");
 
     await screen.findByRole("button", { name: "Alpha Session" });
@@ -311,7 +311,8 @@ describe("SessionManagerPage", () => {
       .getAllByRole("heading", { level: 3 })
       .map((heading) => heading.textContent);
     expect(headings[0]).toContain("codex");
-    expect(headings[1]).toContain("未知目录");
+    // Sessions without a folder share the "no project" group (SwitchTether).
+    expect(headings[1]).toContain("无项目会话");
     expect(screen.queryByText("Claude Session")).not.toBeInTheDocument();
     // 归档的 Codex 会话带「已归档」
     expect(screen.getByText("已归档")).toBeInTheDocument();
