@@ -2,7 +2,7 @@
 //! by event id, keeps full payloads (bounded), and publishes changes to the
 //! global event bus as `session.event`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use serde_json::json;
@@ -191,6 +191,107 @@ impl SessionLog {
         (self.events[start..end].to_vec(), start > 0)
     }
 
+    /// [`Self::page`] of the main conversation (`scope=main`, docs/PROTOCOL.md §7.5): events that
+    /// ran inside a sub-agent are skipped and `limit` counts only the events returned. Sub-agent
+    /// rows, the calls that started them (and their results), and permission requests / questions
+    /// raised inside a sub-agent (the user must answer them) stay.
+    pub fn page_main(
+        &self,
+        before: Option<u64>,
+        after: Option<u64>,
+        limit: usize,
+    ) -> (Vec<AgentEvent>, bool) {
+        let limit = limit.clamp(1, 500);
+        let nested = self.nested_in_subagents();
+        let keep = |e: &&AgentEvent| !nested.contains(e.id.as_str());
+        if let Some(a) = after {
+            let start = self.events.partition_point(|e| e.seq <= a);
+            let mut it = self.events[start..].iter().filter(keep);
+            let page: Vec<AgentEvent> = it.by_ref().take(limit).cloned().collect();
+            return (page, it.next().is_some());
+        }
+        let end = match before {
+            Some(b) => self.events.partition_point(|e| e.seq < b),
+            None => self.events.len(),
+        };
+        let mut it = self.events[..end].iter().rev().filter(keep);
+        let mut page: Vec<AgentEvent> = it.by_ref().take(limit).cloned().collect();
+        let more = it.next().is_some();
+        page.reverse();
+        (page, more)
+    }
+
+    /// Ids of the events that ran inside a sub-agent: their `parentId` chain reaches a
+    /// `subagent` row, the call it hangs under, or a call that starts sub-agents (Claude
+    /// `Agent` / `Task`, Codex `spawn_agent`, OpenCode `task`, DeepSeek Harness `subagent*`).
+    fn nested_in_subagents(&self) -> HashSet<&str> {
+        let mut roots: HashSet<&str> = HashSet::new();
+        let mut by_call: HashMap<&str, &AgentEvent> = HashMap::new();
+        for e in &self.events {
+            let call = e.data.get("callId").and_then(|v| v.as_str());
+            match e.kind.as_str() {
+                "subagent" => {
+                    roots.insert(e.id.as_str());
+                    roots.extend(e.parent_id.as_deref());
+                    roots.extend(call);
+                }
+                "tool_call" => {
+                    if let Some(c) = call {
+                        by_call.insert(c, e);
+                    }
+                    let name = e.data.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                    if matches!(name, "Agent" | "Task" | "spawn_agent" | "task")
+                        || name.starts_with("subagent")
+                    {
+                        roots.insert(e.id.as_str());
+                        roots.extend(call);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if roots.is_empty() {
+            return HashSet::new();
+        }
+        let mut nested = HashSet::new();
+        for e in &self.events {
+            if matches!(
+                e.kind.as_str(),
+                "subagent" | "approval_request" | "question"
+            ) {
+                continue;
+            }
+            // A spawn call's own result belongs to the conversation.
+            if e.kind == "tool_result" {
+                if let Some(c) = e.data.get("callId").and_then(|v| v.as_str()) {
+                    if roots.contains(c) && by_call.get(c).is_some_and(|tc| tc.parent_id.is_none())
+                    {
+                        continue;
+                    }
+                }
+            }
+            let mut parent = e.parent_id.as_deref();
+            let mut hops = 0;
+            while let Some(p) = parent {
+                if roots.contains(p) {
+                    nested.insert(e.id.as_str());
+                    break;
+                }
+                hops += 1;
+                if hops > 64 {
+                    break;
+                }
+                parent = self
+                    .index
+                    .get(p)
+                    .map(|&i| &self.events[i])
+                    .or_else(|| by_call.get(p).copied())
+                    .and_then(|pe| pe.parent_id.as_deref());
+            }
+        }
+        nested
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = &AgentEvent> {
         self.events.iter()
     }
@@ -256,5 +357,111 @@ mod tests {
         let mut log = SessionLog::new("s", Some(bus.clone()));
         log.upsert(d("a", "user_message"), true);
         assert_eq!(bus.head_seq(), 1);
+    }
+
+    fn child(
+        id: &str,
+        kind: &'static str,
+        parent: Option<&str>,
+        data: serde_json::Value,
+    ) -> EventDraft {
+        let mut e = EventDraft::new(id, kind, "t", data);
+        e.parent_id = parent.map(String::from);
+        e
+    }
+
+    #[test]
+    fn main_scope_skips_what_ran_inside_sub_agents() {
+        let mut log = SessionLog::new("s", None);
+        log.upsert(d("u1", "user_message"), false);
+        log.upsert(
+            child(
+                "m1:0",
+                "tool_call",
+                None,
+                json!({"callId":"toolu_a","name":"Agent"}),
+            ),
+            false,
+        );
+        // A sub-agent's own steps, before its row exists (stream-json).
+        log.upsert(
+            child(
+                "m2:0",
+                "tool_call",
+                Some("toolu_a"),
+                json!({"callId":"toolu_g","name":"Grep"}),
+            ),
+            false,
+        );
+        log.upsert(
+            child(
+                "res:toolu_g",
+                "tool_result",
+                Some("toolu_a"),
+                json!({"callId":"toolu_g"}),
+            ),
+            false,
+        );
+        log.upsert(
+            child(
+                "sa:toolu_a",
+                "subagent",
+                Some("toolu_a"),
+                json!({"callId":"toolu_a","agentId":"x"}),
+            ),
+            false,
+        );
+        log.upsert(
+            child("m3:0", "approval_request", Some("toolu_a"), json!({})),
+            false,
+        );
+        // Nested deeper: a step under a step of the sub-agent.
+        log.upsert(
+            child("m4:0", "assistant_message", Some("m2:0"), json!({})),
+            false,
+        );
+        log.upsert(
+            child(
+                "res:toolu_a",
+                "tool_result",
+                None,
+                json!({"callId":"toolu_a"}),
+            ),
+            false,
+        );
+        log.upsert(d("m5:0", "assistant_message"), false);
+
+        let (all, _) = log.page_main(None, None, 100);
+        let ids: Vec<&str> = all.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["u1", "m1:0", "sa:toolu_a", "m3:0", "res:toolu_a", "m5:0"]
+        );
+
+        // `limit` counts returned events; older kept ones make `hasMore`.
+        let (newest, more) = log.page_main(None, None, 2);
+        assert_eq!(
+            newest.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
+            vec!["res:toolu_a", "m5:0"]
+        );
+        assert!(more);
+        let (older, more) = log.page_main(Some(newest[0].seq), None, 3);
+        assert_eq!(
+            older.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
+            vec!["m1:0", "sa:toolu_a", "m3:0"]
+        );
+        assert!(more);
+        let (after, more) = log.page_main(None, Some(2), 2);
+        assert_eq!(
+            after.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
+            vec!["sa:toolu_a", "m3:0"]
+        );
+        assert!(more);
+        // Without sub-agents the page is the plain one.
+        let mut plain = SessionLog::new("p", None);
+        for i in 0..5 {
+            plain.upsert(d(&format!("e{i}"), "system"), false);
+        }
+        assert_eq!(plain.page_main(None, None, 3), plain.page(None, None, 3));
     }
 }

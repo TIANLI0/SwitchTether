@@ -22,6 +22,7 @@ pub mod opencode;
 pub mod owned_pids;
 pub mod permission;
 pub mod search;
+mod session_index;
 pub mod store;
 
 use std::collections::HashMap;
@@ -367,7 +368,8 @@ pub struct AgentHub {
     /// The agents' own model lists (Claude Code initialize, Codex `model/list`), read by a short
     /// SwitchTether-owned probe process and cached (agent -> (when, list)).
     model_lists: Mutex<HashMap<String, (Instant, Value)>>,
-    index_cache: Mutex<Option<(Instant, Arc<Vec<IndexedSession>>)>>,
+    /// CC Switch's session scan, shared by concurrent lists and served stale while it reruns.
+    index_state: Arc<session_index::SessionIndex>,
     /// Claude transcript path -> (mtime, len, title); avoids re-reading unchanged transcripts.
     title_cache: Mutex<HashMap<PathBuf, TitleCacheEntry>>,
     ttys: RwLock<HashMap<String, Arc<attached_tty::AttachedTty>>>,
@@ -434,7 +436,7 @@ impl AgentHub {
             dsh_children: Mutex::new(HashMap::new()),
             dsh_turns: Mutex::new(HashMap::new()),
             probe_log: Arc::new(Mutex::new(SessionLog::new("probe", None))),
-            index_cache: Mutex::new(None),
+            index_state: session_index::SessionIndex::new(),
             title_cache: Mutex::new(HashMap::new()),
             ttys: RwLock::new(HashMap::new()),
             attachments: RwLock::new(None),
@@ -549,7 +551,7 @@ impl AgentHub {
         let path = match agent {
             "claude_code" => self.claude.transcript_path(cwd, native_id),
             "codex" => {
-                *self.index_cache.lock() = None;
+                self.index_state.invalidate();
                 self.index()
                     .await
                     .iter()
@@ -657,7 +659,7 @@ impl AgentHub {
         } else if tty.agent() == "opencode" {
             self.refresh_opencode_tty(tty, &cwd).await;
         } else if tty.needs_native_id() {
-            *self.index_cache.lock() = None;
+            self.index_state.invalidate();
             let found = self
                 .index()
                 .await
@@ -864,20 +866,20 @@ impl AgentHub {
         title
     }
 
-    /// The session index (cached for 15 s), e.g. to name the sessions usage belongs to.
+    /// The session index (one scan at a time, served from the last scan while a newer one runs;
+    /// see `session_index`), e.g. to name the sessions usage belongs to.
     pub async fn session_index(&self) -> Arc<Vec<IndexedSession>> {
         self.index().await
     }
 
     async fn index(&self) -> Arc<Vec<IndexedSession>> {
-        if let Some((at, v)) = self.index_cache.lock().as_ref() {
-            if at.elapsed() < Duration::from_secs(15) {
-                return v.clone();
-            }
-        }
-        let v = Arc::new(self.backend.session_index().await.unwrap_or_default());
-        *self.index_cache.lock() = Some((Instant::now(), v.clone()));
-        v
+        let backend = self.backend.clone();
+        self.index_state
+            .get(move || {
+                let backend = backend.clone();
+                async move { backend.session_index().await.unwrap_or_default() }
+            })
+            .await
     }
 
     fn managed_summary(&self, id: &str, m: &dyn ManagedSession) -> SessionSummary {
@@ -914,7 +916,7 @@ impl AgentHub {
                         .and_then(|t| codex::indexed_thread_name(&t))
                 })
                 .or_else(|| {
-                    self.index_cache.lock().as_ref().and_then(|(_, items)| {
+                    self.index_state.peek().and_then(|items| {
                         items
                             .iter()
                             .find(|s| {
@@ -1993,13 +1995,30 @@ impl AgentHub {
         after: Option<u64>,
         limit: usize,
     ) -> ApiResult<Value> {
+        self.events_in(id, before, after, limit, false).await
+    }
+
+    /// [`Self::events`]; `main_only` (`scope=main`) leaves out what ran inside sub-agents
+    /// ([`store::SessionLog::page_main`]).
+    pub async fn events_in(
+        &self,
+        id: &str,
+        before: Option<u64>,
+        after: Option<u64>,
+        limit: usize,
+        main_only: bool,
+    ) -> ApiResult<Value> {
         let s = self
             .summary(id)
             .await
             .ok_or_else(|| ApiError::not_found("unknown session"))?;
         let log = self.ensure_loaded(&s).await?;
         let lg = log.lock();
-        let (events, more) = lg.page(before, after, limit);
+        let (events, more) = if main_only {
+            lg.page_main(before, after, limit)
+        } else {
+            lg.page(before, after, limit)
+        };
         Ok(json!({ "sessionId": id, "events": events, "hasMore": more, "lastSeq": lg.last_seq() }))
     }
 
@@ -7188,7 +7207,7 @@ mod tests {
             remembered: Mutex::new(HashMap::new()),
             remembered_path: RwLock::new(None),
             model_lists: Mutex::new(HashMap::new()),
-            index_cache: Mutex::new(None),
+            index_state: session_index::SessionIndex::new(),
             title_cache: Mutex::new(HashMap::new()),
             ttys: RwLock::new(HashMap::new()),
             attachments: RwLock::new(None),

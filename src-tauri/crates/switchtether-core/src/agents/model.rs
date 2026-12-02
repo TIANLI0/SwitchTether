@@ -315,6 +315,43 @@ pub fn tool_title(name: &str, input: &Value) -> String {
             .filter(|m| !is_encrypted_blob(m))
             .or_else(|| s("id")),
         "resume_agent" | "close_agent" => s("id"),
+        // "select:WebSearch,WebFetch" → "WebSearch, WebFetch"; a keyword search stays as typed.
+        "ToolSearch" => s("query").map(|q| {
+            let q = q.strip_prefix("select:").unwrap_or(&q).to_string();
+            q.split(',')
+                .map(str::trim)
+                .filter(|x| !x.is_empty())
+                .collect::<Vec<_>>()
+                .join(", ")
+        }),
+        "Skill" => s("skill").or_else(|| s("name")).map(|n| match s("args") {
+            Some(a) if !a.trim().is_empty() && a.chars().count() <= 60 => {
+                format!("{n} {}", a.trim())
+            }
+            _ => n,
+        }),
+        "SendMessage" => s("to").map(|to| {
+            let first = s("message")
+                .filter(|m| !is_encrypted_blob(m))
+                .and_then(|m| {
+                    m.lines()
+                        .map(str::trim)
+                        .find(|l| !l.is_empty())
+                        .map(String::from)
+                });
+            match first {
+                Some(m) => format!("→ {to}: {m}"),
+                None => format!("→ {to}"),
+            }
+        }),
+        "ListMcpResourcesTool" => s("server"),
+        "ReadMcpResourceTool" | "ReadMcpResourceDirTool" => match (s("server"), s("uri")) {
+            (Some(srv), Some(uri)) => Some(format!("{srv} · {uri}")),
+            (srv, uri) => uri.or(srv),
+        },
+        "Monitor" | "TaskOutput" | "TaskStop" => s("description")
+            .or_else(|| s("task_id"))
+            .or_else(|| s("shell_id")),
         "shell" | "exec_command" | "shell_command" | "local_shell" => input
             .get("command")
             .map(|c| match c {
@@ -656,6 +693,52 @@ mod tests {
         assert_eq!(
             tool_title("shell", &json!({"command":["bash","-lc","ls"]})),
             "bash -lc ls"
+        );
+    }
+
+    #[test]
+    fn titles_of_claude_code_helper_tools() {
+        assert_eq!(
+            tool_title("ToolSearch", &json!({"query":"select:WebSearch,WebFetch"})),
+            "WebSearch, WebFetch"
+        );
+        assert_eq!(
+            tool_title("ToolSearch", &json!({"query":"slack send"})),
+            "slack send"
+        );
+        assert_eq!(
+            tool_title("Skill", &json!({"skill":"pdf","args":"merge a.pdf b.pdf"})),
+            "pdf merge a.pdf b.pdf"
+        );
+        assert_eq!(tool_title("Skill", &json!({"name":"docs"})), "docs");
+        assert_eq!(
+            tool_title(
+                "SendMessage",
+                &json!({"to":"a505","message":"\nKeep going\nmore"})
+            ),
+            "→ a505: Keep going"
+        );
+        assert_eq!(tool_title("SendMessage", &json!({"to":"a505"})), "→ a505");
+        assert_eq!(
+            tool_title(
+                "ReadMcpResourceTool",
+                &json!({"server":"docs","uri":"file:///a.md"})
+            ),
+            "docs · file:///a.md"
+        );
+        assert_eq!(
+            tool_title("ListMcpResourcesTool", &json!({"server":"docs"})),
+            "docs"
+        );
+        assert_eq!(tool_title("TaskOutput", &json!({"task_id":"b12"})), "b12");
+        assert_eq!(
+            tool_title("Monitor", &json!({"description":"Wait for build"})),
+            "Wait for build"
+        );
+        // Unchanged: an unknown tool is its name.
+        assert_eq!(
+            tool_title("ListMcpResourcesTool", &json!({})),
+            "ListMcpResourcesTool"
         );
     }
 

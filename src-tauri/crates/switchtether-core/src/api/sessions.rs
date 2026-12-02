@@ -114,6 +114,8 @@ struct EventsQuery {
     before: Option<u64>,
     after: Option<u64>,
     limit: Option<usize>,
+    /// `main`: only the main conversation, without what ran inside sub-agents.
+    scope: Option<String>,
 }
 
 async fn events(
@@ -123,7 +125,13 @@ async fn events(
     Query(q): Query<EventsQuery>,
 ) -> ApiResult<Json<Value>> {
     ctx.agents
-        .events(&id, q.before, q.after, q.limit.unwrap_or(100))
+        .events_in(
+            &id,
+            q.before,
+            q.after,
+            q.limit.unwrap_or(100),
+            q.scope.as_deref() == Some("main"),
+        )
         .await
         .map(Json)
 }

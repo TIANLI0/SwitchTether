@@ -57,6 +57,7 @@ git branch -f upstream-base v4.0.32
 | `src/App.tsx` | `RemoteStatusButton` import and one header action on the providers page (marked `SwitchTether`) | re-apply |
 | `src/i18n/locales/*.json` | `remote.*` keys | keep both |
 | `src-tauri/src/services/claude_account/{usage,mod,login}.rs` | `OwnedPid` guard right after spawning `claude` (helper hidden from the live-session observer) | re-apply after the `spawn()` |
+| `src-tauri/src/session_manager/providers/dsh.rs` | the scan goes through a `FileParseCache` (`PARSE_CACHE`, `scan_cached`, `session_meta`; marked `SwitchTether`), so unchanged DeepSeek Harness sessions are not decompressed and parsed on every session list (3 s → 10 ms for 22 sessions) | keep upstream's parsing; re-apply the cache around it (drop ours if upstream caches the scan itself) |
 | `.github/workflows/*` | SwitchTether workflows | keep ours; review upstream changes for useful CI improvements |
 | `README*.md` | SwitchTether README | keep ours; upstream README kept as `README_UPSTREAM.md` (refresh it) |
 

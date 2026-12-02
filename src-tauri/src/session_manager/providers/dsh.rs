@@ -97,42 +97,58 @@ fn files(root: &Path) -> Vec<PathBuf> {
     result
 }
 
+// SwitchTether: unchanged files are not decompressed and parsed again on every scan (a few
+// dozen zstd sessions took seconds per scan, which every session list paid). docs/UPSTREAM_SYNC.md
+static PARSE_CACHE: std::sync::LazyLock<utils::FileParseCache> =
+    std::sync::LazyLock::new(utils::FileParseCache::new);
+
 pub fn scan_sessions() -> Vec<SessionMeta> {
-    scan(&session_roots()[0])
+    scan_cached(&PARSE_CACHE, &session_roots()[0])
 }
 
+#[cfg(test)]
 fn scan(root: &Path) -> Vec<SessionMeta> {
-    files(root)
-        .into_iter()
-        .filter_map(|path| {
-            let data = read_session(&path).ok()?;
-            let mut lines = data.split(|byte| *byte == b'\n');
-            let header: Value = serde_json::from_slice(lines.next()?).ok()?;
-            if !matches!(header["type"].as_str(), Some("session" | "header")) {
-                return None;
-            }
-            let id = header["id"]
-                .as_str()
-                .filter(|id| !id.is_empty())?
-                .to_string();
-            let messages = parse_messages(&data).ok()?;
-            let title = messages
-                .iter()
-                .find(|message| message.role == "user" && !message.injected)
-                .map(|message| utils::truncate_summary(&message.content, utils::TITLE_MAX_CHARS));
-            Some(SessionMeta {
-                provider_id: "dsh".into(),
-                session_id: id,
-                title,
-                summary: None,
-                project_dir: header["cwd"].as_str().map(str::to_string),
-                created_at: header["createdAt"].as_i64(),
-                last_active_at: messages.iter().filter_map(|message| message.ts).max(),
-                source_path: Some(path.to_string_lossy().into_owned()),
-                resume_command: None,
-            })
-        })
-        .collect()
+    scan_cached(&utils::FileParseCache::new(), root)
+}
+
+fn scan_cached(cache: &utils::FileParseCache, root: &Path) -> Vec<SessionMeta> {
+    cache.scan_with_status(
+        files(root),
+        |path| {
+            // A file that cannot be read now (busy, too large) is not remembered as "no session".
+            let data = read_session(path).map_err(std::io::Error::other)?;
+            Ok(session_meta(path, &data))
+        },
+        &mut utils::ScanStatus::default(),
+    )
+}
+
+fn session_meta(path: &Path, data: &[u8]) -> Option<SessionMeta> {
+    let mut lines = data.split(|byte| *byte == b'\n');
+    let header: Value = serde_json::from_slice(lines.next()?).ok()?;
+    if !matches!(header["type"].as_str(), Some("session" | "header")) {
+        return None;
+    }
+    let id = header["id"]
+        .as_str()
+        .filter(|id| !id.is_empty())?
+        .to_string();
+    let messages = parse_messages(data).ok()?;
+    let title = messages
+        .iter()
+        .find(|message| message.role == "user" && !message.injected)
+        .map(|message| utils::truncate_summary(&message.content, utils::TITLE_MAX_CHARS));
+    Some(SessionMeta {
+        provider_id: "dsh".into(),
+        session_id: id,
+        title,
+        summary: None,
+        project_dir: header["cwd"].as_str().map(str::to_string),
+        created_at: header["createdAt"].as_i64(),
+        last_active_at: messages.iter().filter_map(|message| message.ts).max(),
+        source_path: Some(path.to_string_lossy().into_owned()),
+        resume_command: None,
+    })
 }
 
 pub fn load_messages(path: &Path) -> Result<Vec<SessionMessage>, String> {

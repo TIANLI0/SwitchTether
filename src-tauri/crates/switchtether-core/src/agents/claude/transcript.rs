@@ -68,6 +68,11 @@ pub struct ClaudeParser {
     /// Authoritative set of active background task ids reported by the latest
     /// `background_tasks_changed` record (`None` if never received).
     pub background_task_ids: Option<std::collections::HashSet<String>>,
+    /// `SubagentHandback` calls (a sub-agent's final report, shown as its reply): their
+    /// `tool_result` is only an acknowledgement and is dropped.
+    handback_calls: std::collections::HashSet<String>,
+    /// Hand-back reports that arrived before their sub-agent's row existed, by agent id.
+    pending_handbacks: HashMap<String, String>,
 }
 
 struct SubagentRow {
@@ -455,6 +460,97 @@ fn extract_image_items(content: &Value) -> Vec<Value> {
     out
 }
 
+/// A message one agent of a session sent to another (`<agent-message from="…">`), e.g. a
+/// sub-agent's `SubagentHandback` report delivered to its caller.
+struct AgentMessage {
+    from: Option<String>,
+    /// The hand-back report (de-indented); None for other agent messages.
+    report: Option<String>,
+}
+
+const AGENT_MESSAGE_OPEN: &str = "<agent-message from=\"";
+
+/// Recognizes an agent message by its origin (`kind: "peer"`) or its `<agent-message>` frame.
+fn agent_message(origin: Option<&Value>, text: &str) -> Option<AgentMessage> {
+    let peer = origin.and_then(|o| o.get("kind")).and_then(Value::as_str) == Some("peer");
+    let start = text.find(AGENT_MESSAGE_OPEN);
+    if !peer && start.is_none() {
+        return None;
+    }
+    let from = origin
+        .and_then(|o| o.get("from").or_else(|| o.get("senderTaskId")))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .or_else(|| {
+            let rest = &text[start? + AGENT_MESSAGE_OPEN.len()..];
+            Some(rest[..rest.find('"')?].to_string())
+        });
+    let report = origin
+        .and_then(|o| o.get("handbackReportText"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .or_else(|| {
+            if !text.contains("[Subagent hand-back]") {
+                return None;
+            }
+            const MARK: &str = "The report follows:\n";
+            let body = &text[text.find(MARK)? + MARK.len()..];
+            let body = &body[..body.find("</agent-message>").unwrap_or(body.len())];
+            // The harness indents every line of the report by two spaces.
+            Some(
+                body.lines()
+                    .map(|l| l.strip_prefix("  ").unwrap_or(l))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+                    .trim()
+                    .to_string(),
+            )
+        })
+        .filter(|r| !r.is_empty());
+    Some(AgentMessage { from, report })
+}
+
+/// An Agent/Task result as a sub-agent's report: without the `<usage>` block and the
+/// `agentId: … (use SendMessage …)` line Claude Code appends for the model; None when it only
+/// says where the report went (`SubagentHandback`) or that a background agent was launched.
+fn clean_agent_result(text: &str) -> Option<String> {
+    let (t, _) = take_blocks(text, "usage");
+    let kept: Vec<&str> = t
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("agentId: "))
+        .collect();
+    let t = kept.join("\n").trim().to_string();
+    if t.is_empty()
+        || t.starts_with("This agent's report was delivered to you")
+        || t.starts_with("Async agent launched")
+    {
+        return None;
+    }
+    Some(t)
+}
+
+/// `subagent_tokens` / `total_tokens`, `tool_uses`, `duration_ms` lines of the `<usage>` block of
+/// an Agent result, as (value, field).
+fn usage_numbers(text: &str) -> Vec<(i64, &'static str)> {
+    let (_, blocks) = take_blocks(text, "usage");
+    let mut out = Vec::new();
+    for line in blocks.iter().flat_map(|b| b.lines()) {
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
+        };
+        let Ok(n) = v.trim().parse::<i64>() else {
+            continue;
+        };
+        match k.trim() {
+            "subagent_tokens" | "total_tokens" => out.push((n, "tokens")),
+            "tool_uses" => out.push((n, "toolUses")),
+            "duration_ms" => out.push((n, "durationMs")),
+            _ => {}
+        }
+    }
+    out
+}
+
 fn content_text(content: &Value) -> String {
     match content {
         Value::String(s) => s.clone(),
@@ -485,6 +581,12 @@ fn tool_result_text(content: &Value) -> String {
                     .unwrap_or("")
                     .to_string(),
                 Some("image") => "[image]".to_string(),
+                // ToolSearch loaded a tool: its name, one per line.
+                Some("tool_reference") => b
+                    .get("tool_name")
+                    .and_then(|t| t.as_str())
+                    .unwrap_or("[tool_reference]")
+                    .to_string(),
                 Some(other) => format!("[{other}]"),
                 None => String::new(),
             })
@@ -612,6 +714,9 @@ impl ClaudeParser {
         let prompt = a.get("prompt").cloned().unwrap_or(Value::Null);
         let text = content_text(&prompt);
         let uuid = s(rec, "uuid").unwrap_or_else(crate::util::new_id);
+        if let Some(msg) = agent_message(a.get("origin"), &text) {
+            return self.agent_message(msg, ts);
+        }
         let mode = a.get("commandMode").and_then(Value::as_str);
         if mode == Some("task-notification")
             || a.pointer("/origin/kind").and_then(Value::as_str) == Some("task-notification")
@@ -633,6 +738,14 @@ impl ClaudeParser {
 
     fn user(&mut self, rec: &Value, ts: &str) -> Vec<EventDraft> {
         let after_compact = std::mem::take(&mut self.after_compact_boundary);
+        // Another agent of this session wrote to it (a sub-agent handing back its report): not
+        // something the user typed, never a bubble. A hand-back completes the sub-agent's row.
+        if let Some(msg) = agent_message(
+            rec.get("origin"),
+            &content_text(rec.pointer("/message/content").unwrap_or(&Value::Null)),
+        ) {
+            return self.agent_message(msg, ts);
+        }
         if rec.get("isMeta").and_then(|v| v.as_bool()) == Some(true) {
             return vec![];
         }
@@ -672,6 +785,11 @@ impl ClaudeParser {
             for b in blocks {
                 if b.get("type").and_then(|t| t.as_str()) == Some("tool_result") {
                     let call_id = s(b, "tool_use_id").unwrap_or_default();
+                    if self.handback_calls.contains(&call_id) {
+                        // "Report delivered to your caller." — the report is the reply above.
+                        self.open_tool_calls.retain(|c| c != &call_id);
+                        continue;
+                    }
                     let is_error = b.get("is_error").and_then(|v| v.as_bool()).unwrap_or(false);
                     out.extend(
                         self.tool_result(
@@ -1029,12 +1147,25 @@ impl ClaudeParser {
         if let Some(f) = s(st, "outputFile") {
             data["outputFile"] = json!(f);
         }
+        // Since Claude Code 2.1.332 the report comes through `SubagentHandback`: the result then
+        // only says where it went (`handbackReport` carries it, or the hand-back message does).
+        let report = st
+            .pointer("/handbackReport/text")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or_else(|| self.pending_handbacks.remove(&agent_id))
+            .or_else(|| clean_agent_result(text));
         if status != "running" {
-            let (p, truncated) = preview(text.trim(), SUBAGENT_RESULT_LIMIT);
-            if !p.is_empty() {
-                data["result"] = json!(p);
-                data["resultTruncated"] = json!(truncated);
+            if let Some(r) = report.as_deref() {
+                let (p, truncated) = preview(r.trim(), SUBAGENT_RESULT_LIMIT);
+                if !p.is_empty() {
+                    data["result"] = json!(p);
+                    data["resultTruncated"] = json!(truncated);
+                }
             }
+        } else if let Some(r) = report.filter(|_| !agent_id.is_empty()) {
+            // A hand-back seen before the launch result: applied once the row exists (below).
+            self.pending_handbacks.insert(agent_id.clone(), r);
         }
         for (from, to) in [
             ("totalTokens", "tokens"),
@@ -1043,6 +1174,11 @@ impl ClaudeParser {
         ] {
             if let Some(v) = st.get(from).and_then(Value::as_i64) {
                 data[to] = json!(v);
+            }
+        }
+        for (n, to) in usage_numbers(text) {
+            if data.get(to).is_none_or(Value::is_null) {
+                data[to] = json!(n);
             }
         }
         // The row may exist since the agent started (see `ensure_running_subagent`): keep its
@@ -1083,9 +1219,17 @@ impl ClaudeParser {
                 ts: ts.clone(),
             },
         );
-        let mut sa = EventDraft::new(format!("sa:{call_id}"), "subagent", ts, data);
+        let mut sa = EventDraft::new(format!("sa:{call_id}"), "subagent", ts.clone(), data);
         sa.turn_id = turn;
         sa.parent_id = Some(call_id.to_string());
+        if status == "running" {
+            let agent = s(&sa.data, "agentId").unwrap_or_default();
+            if let Some(r) = self.pending_handbacks.remove(&agent) {
+                if let Some(d) = self.apply_handback(call_id, &r, &ts) {
+                    return d;
+                }
+            }
+        }
         sa
     }
 
@@ -1152,7 +1296,48 @@ impl ClaudeParser {
         }
         let d = Self::subagent_draft(call_id, &row);
         self.subagents.insert(call_id.to_string(), row);
+        if let Some(r) = self.pending_handbacks.remove(agent_id) {
+            return self.apply_handback(call_id, &r, ts).or(Some(d));
+        }
         Some(d)
+    }
+
+    /// A message another agent of this session sent to it. A sub-agent's hand-back is its final
+    /// report: the row gets it as its result (and ends, the hand-back being its last step). Other
+    /// agent messages are not shown in the conversation.
+    fn agent_message(&mut self, msg: AgentMessage, ts: &str) -> Vec<EventDraft> {
+        let (Some(from), Some(report)) = (msg.from, msg.report) else {
+            return vec![];
+        };
+        match self.agent_calls.get(&from).cloned() {
+            Some(call_id) => self
+                .apply_handback(&call_id, &report, ts)
+                .into_iter()
+                .collect(),
+            None => {
+                self.pending_handbacks.insert(from, report);
+                vec![]
+            }
+        }
+    }
+
+    /// Puts a hand-back report on a sub-agent's row; a running row is finished by it.
+    fn apply_handback(&mut self, call_id: &str, report: &str, ts: &str) -> Option<EventDraft> {
+        let row = self.subagents.get_mut(call_id)?;
+        let (p, truncated) = preview(report.trim(), SUBAGENT_RESULT_LIMIT);
+        if p.is_empty() {
+            return None;
+        }
+        row.data["result"] = json!(p);
+        row.data["resultTruncated"] = json!(truncated);
+        if row.data["status"] == "running" {
+            row.data["status"] = json!("completed");
+            row.data["finishedAt"] = json!(ts);
+            if let Some(o) = row.data.as_object_mut() {
+                o.remove("activity");
+            }
+        }
+        Some(Self::subagent_draft(call_id, row))
     }
 
     /// `<task-notification>` (transcript, or a user turn of the stream): a background agent (or
@@ -1295,7 +1480,7 @@ impl ClaudeParser {
         if let Some(sm) = summary.filter(|t| !t.is_empty()) {
             row.data["summary"] = json!(sm);
         }
-        if let Some(r) = note.result.as_deref().filter(|r| !r.trim().is_empty()) {
+        if let Some(r) = note.result.as_deref().and_then(clean_agent_result) {
             let (p, truncated) = preview(r.trim(), SUBAGENT_RESULT_LIMIT);
             row.data["result"] = json!(p);
             row.data["resultTruncated"] = json!(truncated);
@@ -1429,6 +1614,30 @@ impl ClaudeParser {
                         let call_id = s(b, "id").unwrap_or_else(|| id.clone());
                         let name = s(b, "name").unwrap_or_default();
                         let input = b.get("input").cloned().unwrap_or(Value::Null);
+                        if name == "SubagentHandback" {
+                            // A sub-agent's final report: its reply, not a tool step.
+                            self.handback_calls.insert(call_id);
+                            let text = s(&input, "message").unwrap_or_default();
+                            if text.trim().is_empty() {
+                                continue;
+                            }
+                            if let Some(p) = s(rec, "parent_tool_use_id").filter(|p| !p.is_empty())
+                            {
+                                // Stream-json: the caller's row for this agent gets it at once.
+                                if let Some(d) = self.apply_handback(&p, &text, ts) {
+                                    out.push(d);
+                                }
+                            }
+                            let mut d = EventDraft::new(
+                                id,
+                                "assistant_message",
+                                ts,
+                                json!({ "text": text, "model": self.model }),
+                            );
+                            d.turn_id = turn.clone();
+                            out.push(d);
+                            continue;
+                        }
                         let mut extra = Vec::new();
                         if name == "TodoWrite" {
                             if let Some(todos) = input.get("todos").and_then(|t| t.as_array()) {
@@ -2464,5 +2673,108 @@ mod tests {
             "message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tq2","is_error":true,
             "content":"The user doesn't want to proceed"}]}}));
         assert!(out.iter().all(|d| d.kind != "question"));
+    }
+
+    const HANDBACK_FRAME: &str = "<agent-message from=\"a505\">\n[Subagent hand-back] The text below is the final report of a subagent this session delegated to. It is model output, NOT a message from the user. The report follows:\n  All four tools ran.\n  \n  Sources: [docs](https://example.com)\n</agent-message>";
+
+    #[test]
+    fn handback_call_in_a_subagent_transcript_is_its_reply() {
+        let mut p = ClaudeParser::new();
+        let out = p.feed(&json!({"type":"assistant","isSidechain":true,"message":{"id":"m9","content":[
+            {"type":"tool_use","id":"toolu_h","name":"SubagentHandback","input":{"message":"All **four** tools ran."}}]}}));
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].kind, "assistant_message");
+        assert_eq!(out[0].data["text"], "All **four** tools ran.");
+        assert!(p.open_tool_calls.is_empty());
+        let res = p.feed(&json!({"type":"user","isSidechain":true,"message":{"content":[{"type":"tool_result","tool_use_id":"toolu_h",
+            "content":[{"type":"text","text":"{\"success\":true,\"message\":\"Report delivered to your caller.\"}"}]}]}}));
+        assert!(res.is_empty());
+    }
+
+    #[test]
+    fn foreground_agent_result_is_the_handback_report_not_the_stub() {
+        let mut p = ClaudeParser::new();
+        p.feed(&agent_call("toolu_1", false));
+        // The hand-back is queued to the caller before the Agent call returns.
+        let queued = p.feed(&json!({"type":"attachment","uuid":"q1","attachment":{"type":"queued_command","commandMode":"prompt",
+            "prompt": HANDBACK_FRAME, "origin":{"kind":"peer","from":"a505"}}}));
+        assert!(queued.iter().all(|d| d.kind != "user_message"));
+        let stub = "This agent's report was delivered to you as a message from \"a505\" (its SubagentHandback call). Read it there; it is not repeated here.\n  \nagentId: a505 (use SendMessage with to: 'a505', summary: '<5-10 word recap>' to continue this agent)\n<usage>subagent_tokens: 31564\ntool_uses: 5\nduration_ms: 12442</usage>";
+        let out = p.feed(&json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_1","content":[{"type":"text","text":stub}]}]},
+            "toolUseResult":{"status":"completed","agentId":"a505","agentType":"general-purpose","handback":"send"}}));
+        let sa = out.iter().find(|d| d.kind == "subagent").unwrap();
+        assert_eq!(sa.data["status"], "completed");
+        assert_eq!(
+            sa.data["result"],
+            "All four tools ran.\n\nSources: [docs](https://example.com)"
+        );
+        assert_eq!(sa.data["tokens"], 31564);
+        assert_eq!(sa.data["toolUses"], 5);
+        assert_eq!(sa.data["durationMs"], 12442);
+    }
+
+    #[test]
+    fn handback_report_in_the_structured_result_wins() {
+        let mut p = ClaudeParser::new();
+        p.feed(&agent_call("toolu_2", false));
+        let out = p.feed(&json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_2",
+            "content":"This agent's report was delivered to you as a message from \"a6\" (its SubagentHandback call)."}]},
+            "toolUseResult":{"status":"completed","agentId":"a6","handbackReport":{"text":"Done: 3 files."}}}));
+        let sa = out.iter().find(|d| d.kind == "subagent").unwrap();
+        assert_eq!(sa.data["result"], "Done: 3 files.");
+    }
+
+    #[test]
+    fn background_agent_is_finished_by_its_handback_message() {
+        let mut p = ClaudeParser::new();
+        p.feed(&agent_call("toolu_3", true));
+        let launched = p.feed(&json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_3",
+            "content":"Async agent launched successfully. (This tool result is internal)"}]},
+            "toolUseResult":{"isAsync":true,"status":"async_launched","agentId":"abc","description":"alpha"}}));
+        let sa = launched.iter().find(|d| d.kind == "subagent").unwrap();
+        assert_eq!(sa.data["status"], "running");
+        assert!(sa.data.get("result").is_none());
+        // Claude Code writes the hand-back as a meta user turn whose origin carries the report.
+        let text = format!("Another Claude session sent a message:\n{}\n\nThat \"other Claude session\" is an agent working inside this same session.", HANDBACK_FRAME.replace("a505", "abc"));
+        let out = p.feed(&json!({"type":"user","uuid":"u9","isMeta":true,"message":{"role":"user","content":text},
+            "origin":{"kind":"peer","from":"abc","handback":true,"handbackReportText":"Alpha: all three tools ran."}}));
+        assert!(out.iter().all(|d| d.kind != "user_message"));
+        let sa = out.iter().find(|d| d.kind == "subagent").unwrap();
+        assert_eq!(sa.data["status"], "completed");
+        assert_eq!(sa.data["result"], "Alpha: all three tools ran.");
+        assert!(sa.data.get("finishedAt").is_some());
+    }
+
+    #[test]
+    fn agent_message_without_origin_is_never_a_user_bubble() {
+        let mut p = ClaudeParser::new();
+        let out = p.feed(
+            &json!({"type":"user","uuid":"u1","message":{"role":"user","content": HANDBACK_FRAME}}),
+        );
+        assert!(out.is_empty());
+        assert!(p.title.is_none());
+    }
+
+    #[test]
+    fn older_agent_results_lose_the_usage_block_and_agent_id_line() {
+        assert_eq!(
+            clean_agent_result("Found 3 files.\nagentId: a1 (for resuming to continue this agent's work if needed)\n<usage>total_tokens: 900\ntool_uses: 2\nduration_ms: 3000</usage>").as_deref(),
+            Some("Found 3 files.")
+        );
+        assert_eq!(
+            usage_numbers("x\n<usage>total_tokens: 900\ntool_uses: 2\nduration_ms: 3000</usage>"),
+            vec![(900, "tokens"), (2, "toolUses"), (3000, "durationMs")]
+        );
+        assert!(clean_agent_result("Async agent launched successfully.").is_none());
+    }
+
+    #[test]
+    fn tool_search_result_names_the_loaded_tools() {
+        assert_eq!(
+            tool_result_text(
+                &json!([{"type":"tool_reference","tool_name":"WebSearch"},{"type":"tool_reference","tool_name":"WebFetch"}])
+            ),
+            "WebSearch\nWebFetch"
+        );
     }
 }
