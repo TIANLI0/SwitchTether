@@ -226,8 +226,12 @@ pub fn parse_status_v2(root: &str, raw: &str) -> RepoStatus {
 
 pub async fn status(dir: &Path) -> Result<RepoStatus, GitError> {
     let root = repo_root(dir).await?;
+    status_at_root(&root).await
+}
+
+async fn status_at_root(root: &Path) -> Result<RepoStatus, GitError> {
     let (raw, _) = run(
-        &root,
+        root,
         &[
             "status",
             "--porcelain=v2",
@@ -239,10 +243,18 @@ pub async fn status(dir: &Path) -> Result<RepoStatus, GitError> {
     )
     .await?;
     let mut st = parse_status_v2(&root.to_string_lossy(), &raw);
+    let need_work = st
+        .entries
+        .iter()
+        .any(|e| e.worktree != '.' && e.worktree != '?');
+    let need_index = st.entries.iter().any(|e| e.index != '.' && e.index != '?');
     // Line counts are a nicety: a failure (e.g. no commit yet for --cached) leaves them out.
-    let numstat = |cached: bool| {
-        let root = root.clone();
+    let numstat = |needed: bool, cached: bool| {
+        let root = root.to_path_buf();
         async move {
+            if !needed {
+                return std::collections::HashMap::new();
+            }
             let mut args = vec![
                 "diff",
                 "--numstat",
@@ -260,7 +272,16 @@ pub async fn status(dir: &Path) -> Result<RepoStatus, GitError> {
                 .unwrap_or_default()
         }
     };
-    let (work, index) = (numstat(false).await, numstat(true).await);
+    let merging_fut = async {
+        run(root, &["rev-parse", "-q", "--verify", "MERGE_HEAD"], 1024)
+            .await
+            .is_ok()
+    };
+    let (work, index, merging) = tokio::join!(
+        numstat(need_work, false),
+        numstat(need_index, true),
+        merging_fut,
+    );
     for e in &mut st.entries {
         if let Some(&(a, r)) = work.get(&e.path) {
             e.added = a;
@@ -271,9 +292,7 @@ pub async fn status(dir: &Path) -> Result<RepoStatus, GitError> {
             e.staged_removed = r;
         }
     }
-    st.merging = run(&root, &["rev-parse", "-q", "--verify", "MERGE_HEAD"], 1024)
-        .await
-        .is_ok();
+    st.merging = merging;
     Ok(st)
 }
 
@@ -482,8 +501,8 @@ pub async fn commit_detail(dir: &Path, rev: &str) -> Result<CommitDetail, GitErr
     if f.len() < 7 {
         return Err(GitError::Failed("unknown revision".into()));
     }
-    let parent = first_parent(&root, rev).await;
-    let range: Vec<&str> = match &parent {
+    let parents: Vec<String> = f[4].split_whitespace().map(str::to_string).collect();
+    let range: Vec<&str> = match parents.first() {
         Some(p) => vec![p.as_str(), rev],
         None => vec!["--root", rev],
     };
@@ -496,12 +515,16 @@ pub async fn commit_detail(dir: &Path, rev: &str) -> Result<CommitDetail, GitErr
         "--name-status",
     ];
     ns.extend(&range);
-    let (raw, _) = run(&root, &ns, 4 * 1024 * 1024).await?;
-    let mut files = parse_name_status(&raw);
-    files.truncate(2000);
     let mut nm = vec!["diff-tree", "-r", "-M", "-z", "--no-commit-id", "--numstat"];
     nm.extend(&range);
-    if let Ok((raw, _)) = run(&root, &nm, 4 * 1024 * 1024).await {
+    let (ns_res, nm_res) = tokio::join!(
+        run(&root, &ns, 4 * 1024 * 1024),
+        run(&root, &nm, 4 * 1024 * 1024),
+    );
+    let (raw, _) = ns_res?;
+    let mut files = parse_name_status(&raw);
+    files.truncate(2000);
+    if let Ok((raw, _)) = nm_res {
         let counts = parse_numstat(&raw);
         for file in &mut files {
             if let Some(&(a, r)) = counts.get(&file.path) {
@@ -515,7 +538,7 @@ pub async fn commit_detail(dir: &Path, rev: &str) -> Result<CommitDetail, GitErr
         author: f[1].to_string(),
         email: f[2].to_string(),
         time_ms: f[3].trim().parse::<i64>().unwrap_or(0) * 1000,
-        parents: f[4].split_whitespace().map(str::to_string).collect(),
+        parents,
         subject: f[5].trim_end().to_string(),
         body: f[6].trim().to_string(),
         files,
@@ -730,16 +753,19 @@ pub struct WriteResult {
 }
 
 async fn finish(root: &Path, output: String, with_head: bool) -> Result<WriteResult, GitError> {
-    let head = if with_head {
-        run(root, &["rev-parse", "HEAD"], 1024)
-            .await
-            .ok()
-            .map(|(h, _)| h.trim().to_string())
-    } else {
-        None
+    let head_fut = async {
+        if with_head {
+            run(root, &["rev-parse", "HEAD"], 1024)
+                .await
+                .ok()
+                .map(|(h, _)| h.trim().to_string())
+        } else {
+            None
+        }
     };
+    let (head, st) = tokio::join!(head_fut, status_at_root(root));
     Ok(WriteResult {
-        status: status(root).await?,
+        status: st?,
         output,
         head,
     })

@@ -12,9 +12,13 @@ use super::blocks::{
     assign_turn_ids, count_diff_lines, single_file_diff, thinking_block, tool_call_block,
     tool_result_block, ToolSource,
 };
-use super::utils::{parse_timestamp_to_ms, truncate_summary, ScanStatus};
+use super::utils::{parse_timestamp_to_ms, truncate_summary, FileParseCache, ScanStatus};
 
 const PROVIDER_ID: &str = "gemini";
+
+// SwitchTether: cache parsed Gemini session metadata across scans. docs/UPSTREAM_SYNC.md
+static PARSE_CACHE: std::sync::LazyLock<FileParseCache> =
+    std::sync::LazyLock::new(FileParseCache::new);
 
 pub fn scan_sessions() -> Vec<SessionMeta> {
     scan_sessions_with_status(&mut ScanStatus::default())
@@ -24,7 +28,8 @@ pub(crate) fn scan_sessions_with_status(status: &mut ScanStatus) -> Vec<SessionM
     let gemini_dir = crate::gemini_config::get_gemini_dir();
     let tmp_dir = gemini_dir.join("tmp");
 
-    let mut sessions = Vec::new();
+    let mut files = Vec::new();
+    let mut project_dirs: HashMap<String, Option<String>> = HashMap::new();
 
     // Iterate over project directories: tmp/<project_name>/chats/session-*.json(l)
     for entry in status.entries(&tmp_dir) {
@@ -46,11 +51,16 @@ pub(crate) fn scan_sessions_with_status(status: &mut ScanStatus) -> Vec<SessionM
             if !is_session_file(&path) {
                 continue;
             }
-            if let Some(meta) = parse_session_with_status(&path, status) {
-                sessions.push(SessionMeta {
-                    project_dir: project_dir.clone(),
-                    ..meta
-                });
+            project_dirs.insert(path.to_string_lossy().into_owned(), project_dir.clone());
+            files.push(path);
+        }
+    }
+
+    let mut sessions = PARSE_CACHE.scan_with_status(files, parse_session_cached, status);
+    for session in &mut sessions {
+        if let Some(source) = session.source_path.as_deref() {
+            if let Some(project_dir) = project_dirs.get(source) {
+                session.project_dir = project_dir.clone();
             }
         }
     }
@@ -508,12 +518,16 @@ pub fn delete_session(_root: &Path, path: &Path, session_id: &str) -> Result<boo
 }
 
 fn parse_session(path: &Path) -> Option<SessionMeta> {
-    parse_session_with_status(path, &mut ScanStatus::default())
+    parse_session_cached(path).ok().flatten()
 }
 
-fn parse_session_with_status(path: &Path, status: &mut ScanStatus) -> Option<SessionMeta> {
-    let data = status.record(std::fs::read_to_string(path))?;
-    let value = parse_session_document(&data)?;
+fn parse_session_cached(path: &Path) -> std::io::Result<Option<SessionMeta>> {
+    let data = std::fs::read_to_string(path)?;
+    Ok(parse_session_from_str(path, &data))
+}
+
+fn parse_session_from_str(path: &Path, data: &str) -> Option<SessionMeta> {
+    let value = parse_session_document(data)?;
 
     let session_id = value.get("sessionId").and_then(Value::as_str)?.to_string();
 

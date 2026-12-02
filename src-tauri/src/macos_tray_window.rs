@@ -64,7 +64,11 @@ fn update_phase(window_id: usize, next: Phase) -> Option<Phase> {
 fn did_exit(window: &Window, window_id: usize) {
     let previous = update_phase(window_id, Phase::Hidden);
     if previous == Some(Phase::ExitThenHide) {
-        if !crate::tray::hide_main_to_tray(window) {
+        if crate::tray::hide_main_to_tray(window) {
+            // SwitchTether: release the hidden WebView after fullscreen hide to match the
+            // normal close-to-tray path. docs/UPSTREAM_SYNC.md
+            crate::lightweight::release_main_window_after_close(window.app_handle());
+        } else {
             clear(window_id);
         }
     } else if previous == Some(Phase::ExitThenReopen) {

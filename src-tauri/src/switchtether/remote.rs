@@ -3,7 +3,9 @@
 //! quit flow.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -105,10 +107,41 @@ fn server_id(dir: &std::path::Path) -> String {
     id
 }
 
+fn relay_config_from(
+    c: &RemoteConfig,
+    store: &dyn switchtether_core::secret_store::SecretStore,
+) -> Option<switchtether_core::relay::RelayConfig> {
+    if !c.relay_enabled {
+        return None;
+    }
+    let url = c.relay_url.clone().filter(|u| !u.trim().is_empty())?;
+    let token = match store.get(RELAY_TOKEN_SECRET) {
+        Ok(Some(t)) if !t.is_empty() => t,
+        _ => {
+            let t = switchtether_core::util::random_token();
+            store.set(RELAY_TOKEN_SECRET, &t).ok()?;
+            t
+        }
+    };
+    let key = store
+        .get(RELAY_KEY_SECRET)
+        .ok()
+        .flatten()
+        .filter(|k| !k.is_empty())?;
+    Some(switchtether_core::relay::RelayConfig {
+        url: url.trim().to_string(),
+        token,
+        key,
+    })
+}
+
 pub struct RemoteRuntime {
     pub ctx: Arc<ApiContext>,
     pub secret_backend: SecretBackendKind,
     pub identity_created: bool,
+    secret_store: Arc<dyn switchtether_core::secret_store::SecretStore>,
+    relay_key_set: AtomicBool,
+    hosts_cache: Mutex<Option<(Instant, NetworkMode, Vec<Value>)>>,
     config: Mutex<RemoteConfig>,
     handle: tokio::sync::Mutex<Option<RemoteServerHandle>>,
     last_error: Mutex<Option<String>>,
@@ -120,17 +153,33 @@ pub struct RemoteRuntime {
 impl RemoteRuntime {
     pub async fn init(app: tauri::AppHandle) -> anyhow::Result<Arc<Self>> {
         let dir = remote_dir();
-        std::fs::create_dir_all(&dir)?;
-        let config = load_config();
-        let (identity, created, backend_kind, registry) = {
+        let (config, sid, store, identity, created, backend_kind, registry, has_relay_key) = {
             let dir = dir.clone();
             tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
-                let store = switchtether_core::secret_store::default_store(&dir);
+                std::fs::create_dir_all(&dir)?;
+                let config = load_config();
+                let sid = server_id(&dir);
+                let store: Arc<dyn switchtether_core::secret_store::SecretStore> =
+                    Arc::from(switchtether_core::secret_store::default_store(&dir));
                 let kind = store.kind();
                 let (identity, created) =
                     ServerIdentity::load_or_create(&dir, store.as_ref(), "SwitchTether Desktop")?;
+                let has_relay_key = store
+                    .get(RELAY_KEY_SECRET)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|k| !k.is_empty());
                 let registry = Registry::open(&dir.join("remote.db"))?;
-                Ok((identity, created, kind, registry))
+                Ok((
+                    config,
+                    sid,
+                    store,
+                    identity,
+                    created,
+                    kind,
+                    registry,
+                    has_relay_key,
+                ))
             })
             .await??
         };
@@ -147,7 +196,7 @@ impl RemoteRuntime {
                 server_version: app.package_info().version.to_string(),
                 relay: None,
             },
-            server_id(&dir),
+            sid,
             identity,
             registry,
             bus.clone(),
@@ -199,6 +248,9 @@ impl RemoteRuntime {
             ctx,
             secret_backend: backend_kind,
             identity_created: created,
+            secret_store: store,
+            relay_key_set: AtomicBool::new(has_relay_key),
+            hosts_cache: Mutex::new(None),
             config: Mutex::new(config.clone()),
             handle: tokio::sync::Mutex::new(None),
             last_error: Mutex::new(None),
@@ -230,13 +282,22 @@ impl RemoteRuntime {
         if h.is_some() {
             return Ok(());
         }
+        let c = self.config.lock().clone();
+        let relay = if c.relay_enabled {
+            let store = self.secret_store.clone();
+            let c2 = c.clone();
+            tokio::task::spawn_blocking(move || relay_config_from(&c2, store.as_ref()))
+                .await
+                .map_err(|e| e.to_string())?
+        } else {
+            None
+        };
         {
-            let c = self.config.lock().clone();
             let mut cfg = self.ctx.config.write();
             cfg.port = c.port;
             cfg.network_mode = c.network_mode;
             cfg.server_name = c.server_name.clone().unwrap_or_else(hostname);
-            cfg.relay = self.relay_config(&c);
+            cfg.relay = relay;
         }
         match RemoteServer::start(self.ctx.clone()).await {
             Ok(handle) => {
@@ -272,15 +333,18 @@ impl RemoteRuntime {
             new.server_name = (!trimmed.is_empty()).then_some(trimmed);
         }
         let old = self.config.lock().clone();
-        save_config(&new)?;
-        *self.config.lock() = new.clone();
         if new.relay_enabled {
             let url = new.relay_url.clone().unwrap_or_default();
             switchtether_core::relay::parse_url(&url).map_err(|e| e.to_string())?;
-            if self.relay_key().is_none() {
+            if !self.relay_key_set.load(Ordering::Relaxed) {
                 return Err("set the relay key first".into());
             }
         }
+        let to_save = new.clone();
+        tokio::task::spawn_blocking(move || save_config(&to_save))
+            .await
+            .map_err(|e| e.to_string())??;
+        *self.config.lock() = new.clone();
         let restart = old.port != new.port
             || old.network_mode != new.network_mode
             || old.relay_enabled != new.relay_enabled
@@ -297,56 +361,27 @@ impl RemoteRuntime {
         Ok(self.status().await)
     }
 
-    /// Relay access token (OS keychain), created on first use.
-    fn relay_token(&self, create: bool) -> Option<String> {
-        let store = switchtether_core::secret_store::default_store(&remote_dir());
-        if let Ok(Some(t)) = store.get(RELAY_TOKEN_SECRET) {
-            if !t.is_empty() {
-                return Some(t);
-            }
-        }
-        if !create {
-            return None;
-        }
-        let t = switchtether_core::util::random_token();
-        store.set(RELAY_TOKEN_SECRET, &t).ok()?;
-        Some(t)
-    }
-
-    fn relay_config(&self, c: &RemoteConfig) -> Option<switchtether_core::relay::RelayConfig> {
-        if !c.relay_enabled {
-            return None;
-        }
-        let url = c.relay_url.clone().filter(|u| !u.trim().is_empty())?;
-        Some(switchtether_core::relay::RelayConfig {
-            url: url.trim().to_string(),
-            token: self.relay_token(true)?,
-            key: self.relay_key()?,
-        })
-    }
-
-    /// Relay key from the relay operator (OS keychain).
-    fn relay_key(&self) -> Option<String> {
-        let store = switchtether_core::secret_store::default_store(&remote_dir());
-        store
-            .get(RELAY_KEY_SECRET)
-            .ok()
-            .flatten()
-            .filter(|k| !k.is_empty())
-    }
-
     /// Store (or clear with an empty string) the relay key; restarts the relay link.
     pub async fn set_relay_key(&self, key: String) -> Result<Value, String> {
         let key = key.trim().to_string();
-        let store = switchtether_core::secret_store::default_store(&remote_dir());
-        if key.is_empty() {
-            let _ = store.delete(RELAY_KEY_SECRET);
-        } else {
+        if !key.is_empty() {
             switchtether_core::relay::decode_key(&key).map_err(|e| e.to_string())?;
-            store
-                .set(RELAY_KEY_SECRET, &key)
-                .map_err(|e| e.to_string())?;
         }
+        let store = self.secret_store.clone();
+        let is_set = !key.is_empty();
+        tokio::task::spawn_blocking(move || -> Result<(), String> {
+            if key.is_empty() {
+                let _ = store.delete(RELAY_KEY_SECRET);
+            } else {
+                store
+                    .set(RELAY_KEY_SECRET, &key)
+                    .map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+        self.relay_key_set.store(is_set, Ordering::Relaxed);
         if self.running_port().await.is_some() {
             self.stop().await;
             self.start().await?;
@@ -356,10 +391,14 @@ impl RemoteRuntime {
 
     /// New relay token: phones must re-pair (or fetch it again while connected).
     pub async fn reset_relay_token(&self) -> Result<Value, String> {
-        let store = switchtether_core::secret_store::default_store(&remote_dir());
-        store
-            .set(RELAY_TOKEN_SECRET, &switchtether_core::util::random_token())
-            .map_err(|e| e.to_string())?;
+        let store = self.secret_store.clone();
+        tokio::task::spawn_blocking(move || {
+            store
+                .set(RELAY_TOKEN_SECRET, &switchtether_core::util::random_token())
+                .map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| e.to_string())??;
         if self.running_port().await.is_some() {
             self.stop().await;
             self.start().await?;
@@ -367,14 +406,28 @@ impl RemoteRuntime {
         Ok(self.status().await)
     }
 
+    async fn cached_hosts(&self, mode: NetworkMode) -> Vec<Value> {
+        if let Some((at, m, hosts)) = self.hosts_cache.lock().as_ref() {
+            if *m == mode && at.elapsed() < Duration::from_secs(10) {
+                return hosts.clone();
+            }
+        }
+        let hosts: Vec<Value> = tokio::task::spawn_blocking(move || {
+            candidate_hosts(mode)
+                .into_iter()
+                .map(|h| json!(h))
+                .collect()
+        })
+        .await
+        .unwrap_or_default();
+        *self.hosts_cache.lock() = Some((Instant::now(), mode, hosts.clone()));
+        hosts
+    }
+
     pub async fn status(&self) -> Value {
         let cfg = self.config.lock().clone();
         let port = self.running_port().await;
-        let hosts: Vec<Value> = candidate_hosts(cfg.network_mode)
-            .into_iter()
-            .map(|h| json!(h))
-            .collect();
-        let devices = self.ctx.registry.list_devices().unwrap_or_default();
+        let hosts = self.cached_hosts(cfg.network_mode).await;
         json!({
             "config": cfg,
             "running": port.is_some(),
@@ -387,11 +440,11 @@ impl RemoteRuntime {
             "identityCreatedThisLaunch": self.identity_created,
             "hosts": hosts,
             "connections": self.ctx.connections.list(&self.ctx.registry),
-            "pairedDevices": devices.iter().filter(|d| d.is_active()).count(),
+            "pairedDevices": self.ctx.registry.active_device_count(),
             "terminals": self.ctx.terminals.count(),
             "managedSessions": self.ctx.agents.managed_count(),
             "relay": self.ctx.relay_status.lock().clone(),
-            "relayKeySet": self.relay_key().is_some(),
+            "relayKeySet": self.relay_key_set.load(Ordering::Relaxed),
         })
     }
 

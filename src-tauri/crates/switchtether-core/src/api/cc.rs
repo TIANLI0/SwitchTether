@@ -278,14 +278,10 @@ async fn usage_projects(
         provider: None,
         model: None,
     };
-    let raw = ctx
-        .backend
-        .usage_sessions(q)
-        .await
-        .map_err(|e| backend_err(&ctx, e))?;
+    let (raw_res, index) = tokio::join!(ctx.backend.usage_sessions(q), ctx.agents.session_index(),);
+    let raw = raw_res.map_err(|e| backend_err(&ctx, e))?;
     let rows: Vec<crate::usage_projects::SessionUsageRow> =
         serde_json::from_value(raw).unwrap_or_default();
-    let index = ctx.agents.session_index().await;
     let view = crate::usage_projects::group_by_project(&rows, &index, p.project.as_deref());
     Ok(Json(serde_json::to_value(view).unwrap_or(Value::Null)))
 }

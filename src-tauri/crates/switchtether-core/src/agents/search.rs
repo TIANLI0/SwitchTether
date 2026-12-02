@@ -110,6 +110,31 @@ pub fn raw_needle(folded: &str) -> String {
         .to_string()
 }
 
+/// Zero-allocation case-insensitive byte search for an already-lowercased ASCII needle.
+fn contains_ascii_ignore_case(hay: &[u8], needle_lower: &[u8]) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if hay.len() < needle_lower.len() {
+        return false;
+    }
+    let first = needle_lower[0];
+    let first_upper = first.to_ascii_uppercase();
+    let end = hay.len() - needle_lower.len();
+    for i in 0..=end {
+        let b = hay[i];
+        if (b == first || b == first_upper)
+            && hay[i + 1..i + needle_lower.len()]
+                .iter()
+                .zip(&needle_lower[1..])
+                .all(|(h, n)| h.to_ascii_lowercase() == *n)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Search the lines of one transcript with `parser`. Returns `None` when nothing matched or
 /// `deadline` passed (then `timed_out` is set).
 pub(crate) fn search_lines(
@@ -120,13 +145,20 @@ pub(crate) fn search_lines(
     timed_out: &mut bool,
 ) -> Option<FileHit> {
     let raw = raw_needle(folded);
+    let raw_ascii = raw.is_ascii();
+    let raw_bytes = raw.as_bytes();
     let mut hit = FileHit::default();
     for (n, line) in lines.enumerate() {
         if n % 256 == 0 && Instant::now() > deadline {
             *timed_out = true;
             break;
         }
-        if !fold(&line).contains(&raw) {
+        let matched = if raw_ascii {
+            contains_ascii_ignore_case(line.as_bytes(), raw_bytes)
+        } else {
+            fold(&line).contains(&raw)
+        };
+        if !matched {
             continue;
         }
         let Ok(v) = serde_json::from_str::<Value>(&line) else {

@@ -119,8 +119,10 @@ async fn resize(
     Path(id): Path<String>,
     Json(b): Json<ResizeBody>,
 ) -> ApiResult<Json<Value>> {
-    get_term(&ctx, &id)?
-        .resize(b.cols, b.rows)
+    let term = get_term(&ctx, &id)?;
+    let (cols, rows) = (b.cols, b.rows);
+    tokio::task::spawn_blocking(move || term.resize(cols, rows))
+        .await?
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
     Ok(Json(json!({ "ok": true })))
 }
@@ -139,7 +141,9 @@ async fn scrollback(
 ) -> ApiResult<Json<Value>> {
     require_step_up(&ctx, &dev, Scope::Terminal)?;
     let t = get_term(&ctx, &id)?;
-    let (lines, total) = t.scrollback(q.offset.unwrap_or(0), q.limit.unwrap_or(200));
+    let offset = q.offset.unwrap_or(0);
+    let limit = q.limit.unwrap_or(200);
+    let (lines, total) = tokio::task::spawn_blocking(move || t.scrollback(offset, limit)).await?;
     Ok(Json(json!({ "lines": lines, "total": total })))
 }
 
@@ -187,6 +191,7 @@ async fn run_stream(
     }
     let mut input_bytes: u64 = 0;
     let frame_interval = Duration::from_millis(33);
+    let mut last_sent = tokio::time::Instant::now() - frame_interval;
     loop {
         tokio::select! {
             _ = dev.peer.cancel.cancelled() => {
@@ -195,30 +200,68 @@ async fn run_stream(
             }
             changed = rx.changed() => {
                 if changed.is_err() { break; }
-                // Coalesce bursts of output into ~30 fps frames.
-                tokio::time::sleep(frame_interval).await;
+                // Leading + trailing coalescing: first echo after idle goes out immediately (0 ms),
+                // while sustained bursts are capped at ~30 fps.
+                let wait = frame_interval.saturating_sub(last_sent.elapsed());
+                if !wait.is_zero() {
+                    tokio::time::sleep(wait).await;
+                }
                 let snap = term.snapshot();
                 if snap.version == last_version { continue; }
                 let resized = snap.lines.len() != last_lines.len();
-                let out = if resized {
-                    let mut m = json!(snap);
-                    m["type"] = json!("snapshot");
-                    m
+                let payload = if resized {
+                    #[derive(serde::Serialize)]
+                    struct SnapshotFrame<'a> {
+                        #[serde(rename = "type")]
+                        kind: &'static str,
+                        #[serde(flatten)]
+                        snap: &'a crate::terminal::ScreenSnapshot,
+                    }
+                    serde_json::to_string(&SnapshotFrame { kind: "snapshot", snap: &snap })
+                        .unwrap_or_default()
                 } else {
-                    let changed: Vec<Value> = snap.lines.iter().enumerate()
+                    #[derive(serde::Serialize)]
+                    struct ChangedLine<'a> {
+                        y: usize,
+                        line: &'a Line,
+                    }
+                    #[derive(serde::Serialize)]
+                    #[serde(rename_all = "camelCase")]
+                    struct PatchFrame<'a> {
+                        #[serde(rename = "type")]
+                        kind: &'static str,
+                        version: u64,
+                        lines: Vec<ChangedLine<'a>>,
+                        cursor: &'a crate::terminal::Cursor,
+                        title: &'a str,
+                        alt_screen: bool,
+                        application_cursor: bool,
+                        bracketed_paste: bool,
+                        exited: bool,
+                        exit_code: Option<i32>,
+                    }
+                    let changed: Vec<ChangedLine<'_>> = snap.lines.iter().enumerate()
                         .filter(|(i, l)| last_lines.get(*i) != Some(*l))
-                        .map(|(i, l)| json!({ "y": i, "line": l }))
+                        .map(|(y, line)| ChangedLine { y, line })
                         .collect();
-                    json!({
-                        "type": "patch", "version": snap.version, "lines": changed,
-                        "cursor": snap.cursor, "title": snap.title, "altScreen": snap.alt_screen,
-                        "applicationCursor": snap.application_cursor, "bracketedPaste": snap.bracketed_paste,
-                        "exited": snap.exited, "exitCode": snap.exit_code,
+                    serde_json::to_string(&PatchFrame {
+                        kind: "patch",
+                        version: snap.version,
+                        lines: changed,
+                        cursor: &snap.cursor,
+                        title: &snap.title,
+                        alt_screen: snap.alt_screen,
+                        application_cursor: snap.application_cursor,
+                        bracketed_paste: snap.bracketed_paste,
+                        exited: snap.exited,
+                        exit_code: snap.exit_code,
                     })
+                    .unwrap_or_default()
                 };
                 last_lines = snap.lines;
                 last_version = snap.version;
-                if socket.send(Message::Text(out.to_string())).await.is_err() { break; }
+                last_sent = tokio::time::Instant::now();
+                if socket.send(Message::Text(payload)).await.is_err() { break; }
                 if snap.exited {
                     let _ = socket.send(Message::Text(json!({ "type": "exit", "code": snap.exit_code }).to_string())).await;
                 }
@@ -250,7 +293,10 @@ async fn run_stream(
                             let _ = tokio::task::spawn_blocking(move || t.write_input(&bytes)).await;
                         }
                     }
-                    Ok(ClientMsg::Resize { cols, rows }) => { let _ = term.resize(cols, rows); }
+                    Ok(ClientMsg::Resize { cols, rows }) => {
+                        let t = term.clone();
+                        let _ = tokio::task::spawn_blocking(move || t.resize(cols, rows)).await;
+                    }
                     Ok(ClientMsg::Ack {}) => {}
                     Ok(ClientMsg::Ping {}) => {
                         let _ = socket.send(Message::Text(json!({ "type": "pong" }).to_string())).await;

@@ -92,8 +92,40 @@ pub fn session_file(dir: &Path) -> Option<PathBuf> {
     best.map(|(_, p)| p)
 }
 
-/// First record of a session log (the header), decoding only what is needed.
+type DshFileStamp = (Option<std::time::SystemTime>, u64);
+type HeaderCacheMap = std::collections::HashMap<PathBuf, (DshFileStamp, Option<Value>)>;
+type ChildSummaryCacheMap =
+    std::collections::HashMap<PathBuf, (DshFileStamp, (Option<String>, bool))>;
+
+fn dsh_file_stamp(path: &Path) -> Option<DshFileStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.modified().ok(), meta.len()))
+}
+
+static HEADER_CACHE: std::sync::LazyLock<parking_lot::Mutex<HeaderCacheMap>> =
+    std::sync::LazyLock::new(|| parking_lot::Mutex::new(std::collections::HashMap::new()));
+
+static CHILD_SUMMARY_CACHE: std::sync::LazyLock<parking_lot::Mutex<ChildSummaryCacheMap>> =
+    std::sync::LazyLock::new(|| parking_lot::Mutex::new(std::collections::HashMap::new()));
+
+/// First record of a session log (the header), decoding only what is needed (cached by file stamp).
 pub fn read_header(path: &Path) -> Option<Value> {
+    let stamp = dsh_file_stamp(path)?;
+    if let Some((cached_stamp, val)) = HEADER_CACHE.lock().get(path) {
+        if *cached_stamp == stamp {
+            return val.clone();
+        }
+    }
+    let parsed = read_header_uncached(path);
+    let mut cache = HEADER_CACHE.lock();
+    if cache.len() > 4096 {
+        cache.clear();
+    }
+    cache.insert(path.to_path_buf(), (stamp, parsed.clone()));
+    parsed
+}
+
+fn read_header_uncached(path: &Path) -> Option<Value> {
     let mut f = std::fs::File::open(path).ok()?;
     let mut buf = vec![0u8; 256 * 1024];
     let n = f.read(&mut buf).ok()?;
@@ -214,8 +246,26 @@ pub fn descendants(dir: &Path, root_id: &str) -> Vec<DshChild> {
 }
 
 /// Label of a sub-agent session (its `subagent/descriptor` label, else its title) and whether
-/// its last turn has ended. Reads the whole (bounded) log.
+/// its last turn has ended. Reads the whole (bounded) log, cached by file stamp.
 pub fn child_summary(path: &Path) -> (Option<String>, bool) {
+    let Some(stamp) = dsh_file_stamp(path) else {
+        return (None, false);
+    };
+    if let Some((cached_stamp, val)) = CHILD_SUMMARY_CACHE.lock().get(path) {
+        if *cached_stamp == stamp {
+            return val.clone();
+        }
+    }
+    let parsed = child_summary_uncached(path);
+    let mut cache = CHILD_SUMMARY_CACHE.lock();
+    if cache.len() > 2048 {
+        cache.clear();
+    }
+    cache.insert(path.to_path_buf(), (stamp, parsed.clone()));
+    parsed
+}
+
+fn child_summary_uncached(path: &Path) -> (Option<String>, bool) {
     let Ok(bytes) = std::fs::read(path) else {
         return (None, false);
     };

@@ -99,7 +99,10 @@ async fn roots(State(ctx): State<Arc<ApiContext>>, _d: AuthDevice) -> Json<Value
         .await;
     let mut extra: Vec<String> = sessions.into_iter().filter_map(|s| s.cwd).collect();
     extra.dedup();
-    Json(json!({ "roots": FileService::roots(&extra) }))
+    let roots = tokio::task::spawn_blocking(move || FileService::roots(&extra))
+        .await
+        .unwrap_or_default();
+    Json(json!({ "roots": roots }))
 }
 
 #[derive(Deserialize)]

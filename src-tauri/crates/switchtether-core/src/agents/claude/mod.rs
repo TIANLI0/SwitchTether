@@ -16,6 +16,8 @@ pub struct ClaudeObserver {
     pub claude_dir: PathBuf,
     pub claude_bin: Option<PathBuf>,
     cache: Mutex<Option<(Instant, Vec<LiveClaudeSession>)>>,
+    /// Coalesces concurrent `live_sessions()` calls so `claude agents --json` is not spawned twice.
+    live_lock: tokio::sync::Mutex<()>,
     use_cli: bool,
     /// Fingerprint of the registry directory at the last [`Self::registry_changed`] call.
     registry_stamp: Mutex<Option<live::RegistryStamp>>,
@@ -28,6 +30,7 @@ impl ClaudeObserver {
             use_cli: claude_bin.is_some(),
             claude_bin,
             cache: Mutex::new(None),
+            live_lock: tokio::sync::Mutex::new(()),
             registry_stamp: Mutex::new(None),
         }
     }
@@ -64,8 +67,14 @@ impl ClaudeObserver {
         Self::new(live::claude_dir(), live::find_claude_bin())
     }
 
-    /// Live sessions (cached for 3 s to bound process spawning).
+    /// Live sessions (cached for 3 s to bound process spawning; concurrent callers share one probe).
     pub async fn live_sessions(&self) -> Vec<LiveClaudeSession> {
+        if let Some((at, v)) = self.cache.lock().as_ref() {
+            if at.elapsed() < Duration::from_secs(3) {
+                return v.clone();
+            }
+        }
+        let _guard = self.live_lock.lock().await;
         if let Some((at, v)) = self.cache.lock().as_ref() {
             if at.elapsed() < Duration::from_secs(3) {
                 return v.clone();

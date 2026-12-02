@@ -5,6 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use parking_lot::Mutex;
 use serde_json::json;
 
 use super::model::{AgentEvent, EventDraft};
@@ -24,6 +25,9 @@ pub struct SessionLog {
     /// (normalized text, client id). The event gets `data.clientId` so the
     /// phone can replace its optimistic bubble exactly.
     expected: Vec<(String, String, std::time::Instant)>,
+    /// Cached result of [`Self::nested_in_subagents`] for `page_main`, cleared when
+    /// events that can affect sub-agent nesting are inserted or structurally updated.
+    nested_cache: Mutex<Option<HashSet<String>>>,
 }
 
 fn normalize(text: &str) -> String {
@@ -40,6 +44,7 @@ impl SessionLog {
             payload_bytes: 0,
             bus,
             expected: Vec::new(),
+            nested_cache: Mutex::new(None),
         }
     }
 
@@ -50,6 +55,7 @@ impl SessionLog {
         for e in &mut self.events {
             e.session_id = session_id.to_string();
         }
+        *self.nested_cache.get_mut() = None;
     }
 
     /// Remember that `text` was just sent with `client_id` (the command id).
@@ -97,19 +103,28 @@ impl SessionLog {
             split_attachment_block(&mut d);
             super::delegation::split_user_message(&mut d);
         }
-        if let Some(p) = d.payload.clone() {
+        if let Some(p) = d.payload.take() {
             self.store_payload(&d.id, p);
         }
+        let mut invalidate_nested = false;
         let ev = if let Some(&i) = self.index.get(&d.id) {
             let existing = &mut self.events[i];
+            let new_parent = d.parent_id.or(existing.parent_id.take());
+            if existing.kind != d.kind
+                || existing.parent_id != new_parent
+                || matches!(d.kind, "subagent" | "tool_call" | "tool_result")
+            {
+                invalidate_nested = true;
+            }
             existing.ts = d.ts;
             existing.kind = d.kind.to_string();
             existing.turn_id = d.turn_id.or(existing.turn_id.take());
-            existing.parent_id = d.parent_id.or(existing.parent_id.take());
+            existing.parent_id = new_parent;
             existing.streaming = d.streaming;
             existing.data = d.data;
             existing.clone()
         } else {
+            invalidate_nested = true;
             let seq = self.last_seq() + 1;
             let ev = AgentEvent {
                 id: d.id.clone(),
@@ -126,9 +141,12 @@ impl SessionLog {
             self.events.push(ev.clone());
             ev
         };
+        if invalidate_nested {
+            *self.nested_cache.get_mut() = None;
+        }
         if publish {
             if let Some(bus) = &self.bus {
-                bus.publish("session.event", json!(ev));
+                bus.publish_session_event(&ev.session_id, &ev.id, ev.streaming, json!(ev));
             }
         }
         ev
@@ -144,9 +162,12 @@ impl SessionLog {
         let i = *self.index.get(id)?;
         f(&mut self.events[i]);
         let ev = self.events[i].clone();
+        if matches!(ev.kind.as_str(), "subagent" | "tool_call" | "tool_result") {
+            *self.nested_cache.get_mut() = None;
+        }
         if publish {
             if let Some(bus) = &self.bus {
-                bus.publish("session.event", json!(ev));
+                bus.publish_session_event(&ev.session_id, &ev.id, ev.streaming, json!(ev));
             }
         }
         Some(ev)
@@ -203,7 +224,13 @@ impl SessionLog {
         limit: usize,
     ) -> (Vec<AgentEvent>, bool) {
         let limit = limit.clamp(1, 500);
-        let nested = self.nested_in_subagents();
+        let mut cache = self.nested_cache.lock();
+        let nested = cache.get_or_insert_with(|| {
+            self.nested_in_subagents()
+                .into_iter()
+                .map(str::to_string)
+                .collect()
+        });
         let keep = |e: &&AgentEvent| !nested.contains(e.id.as_str());
         if let Some(a) = after {
             let start = self.events.partition_point(|e| e.seq <= a);
@@ -333,6 +360,7 @@ impl SessionLog {
             };
             self.index.insert(self.events[i].id.clone(), i);
         }
+        *self.nested_cache.get_mut() = None;
     }
 }
 

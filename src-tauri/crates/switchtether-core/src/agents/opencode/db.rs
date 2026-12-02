@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde_json::{json, Value};
@@ -85,6 +85,9 @@ pub struct TurnState {
     pub agent: Option<String>,
 }
 
+/// File-version stamp of `opencode.db` and its `-wal` file.
+pub type DbStamp = (Option<SystemTime>, u64, Option<SystemTime>, u64);
+
 pub struct OcDb {
     path: PathBuf,
 }
@@ -104,6 +107,19 @@ impl OcDb {
 
     pub fn path(&self) -> &std::path::Path {
         &self.path
+    }
+
+    /// `(mtime, len)` of the main DB file and its `-wal` sibling (`None` when the DB is absent).
+    pub fn stamp(&self) -> Option<DbStamp> {
+        let main = std::fs::metadata(&self.path).ok()?;
+        let wal_path = PathBuf::from(format!("{}-wal", self.path.display()));
+        let wal = std::fs::metadata(&wal_path).ok();
+        Some((
+            main.modified().ok(),
+            main.len(),
+            wal.as_ref().and_then(|m| m.modified().ok()),
+            wal.as_ref().map(|m| m.len()).unwrap_or(0),
+        ))
     }
 
     pub fn open(&self) -> rusqlite::Result<Connection> {
@@ -197,16 +213,34 @@ impl OcDb {
     }
 
     /// Every descendant of `id` (sub-agents of sub-agents too) with its depth (1 = direct).
+    /// Reuses a single read-only SQLite connection across the traversal.
     pub fn descendants(&self, id: &str) -> Vec<(SessionRow, u32)> {
+        if !valid_id(id) || !self.exists() {
+            return Vec::new();
+        }
+        let Ok(c) = self.open() else {
+            return Vec::new();
+        };
+        let sql = format!(
+            "SELECT {} FROM session WHERE parent_id = ?1 ORDER BY time_created",
+            Self::COLS
+        );
         let mut out = Vec::new();
         let mut frontier = vec![(id.to_string(), 0u32)];
         while let Some((cur, depth)) = frontier.pop() {
             if out.len() > 500 || depth > 8 {
                 break;
             }
-            for c in self.children(&cur) {
-                frontier.push((c.id.clone(), depth + 1));
-                out.push((c, depth + 1));
+            let Ok(mut st) = c.prepare_cached(&sql) else {
+                break;
+            };
+            let rows: Vec<SessionRow> = st
+                .query_map([cur.as_str()], Self::row)
+                .map(|it| it.flatten().collect())
+                .unwrap_or_default();
+            for child in rows {
+                frontier.push((child.id.clone(), depth + 1));
+                out.push((child, depth + 1));
             }
         }
         out
@@ -247,12 +281,45 @@ impl OcDb {
             )
             .optional()
             .ok()??;
+        Self::turn_state_on(&c, id, session_updated)
+    }
+
+    /// Batch `turn_state` for many rows on a single connection. Rows whose `updated_ms` is older
+    /// than `live_cutoff_ms` can never be observed live and skip the per-row message/part queries,
+    /// using `updated_ms` directly as `last_write_ms`.
+    pub fn turn_states_for(
+        &self,
+        rows: &[SessionRow],
+        live_cutoff_ms: i64,
+    ) -> HashMap<String, TurnState> {
+        let mut out = HashMap::with_capacity(rows.len());
+        let need_db = rows
+            .iter()
+            .any(|r| r.updated_ms >= live_cutoff_ms && valid_id(&r.id));
+        if !need_db {
+            return out;
+        }
+        let Ok(c) = self.open() else {
+            return out;
+        };
+        for r in rows {
+            if r.updated_ms < live_cutoff_ms || !valid_id(&r.id) {
+                continue;
+            }
+            if let Some(st) = Self::turn_state_on(&c, &r.id, r.updated_ms) {
+                out.insert(r.id.clone(), st);
+            }
+        }
+        out
+    }
+
+    fn turn_state_on(c: &Connection, id: &str, session_updated: i64) -> Option<TurnState> {
         let (data, msg_updated): (String, i64) = match c
-            .query_row(
+            .prepare_cached(
                 "SELECT data, time_updated FROM message WHERE session_id = ?1 ORDER BY id DESC LIMIT 1",
-                [id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
             )
+            .ok()?
+            .query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()
             .ok()?
         {
@@ -265,13 +332,13 @@ impl OcDb {
             }
         };
         let part_updated: i64 = c
-            .query_row(
-                "SELECT MAX(time_updated) FROM part WHERE session_id = ?1",
-                [id],
-                |r| r.get::<_, Option<i64>>(0),
-            )
+            .prepare_cached("SELECT MAX(time_updated) FROM part WHERE session_id = ?1")
             .ok()
-            .flatten()
+            .and_then(|mut st| {
+                st.query_row([id], |r| r.get::<_, Option<i64>>(0))
+                    .ok()
+                    .flatten()
+            })
             .unwrap_or(0);
         let v: Value = serde_json::from_str(&data).unwrap_or(Value::Null);
         let assistant = v.get("role").and_then(Value::as_str) == Some("assistant");
@@ -322,6 +389,8 @@ pub struct OcTail {
     since: i64,
     /// Row id → `time_updated` already applied, for rows at the `since` boundary.
     seen: HashMap<String, i64>,
+    /// Last `opencode.db` + `-wal` file stamp polled; skips opening SQLite when unchanged.
+    last_stamp: Option<DbStamp>,
 }
 
 impl OcTail {
@@ -331,6 +400,7 @@ impl OcTail {
             mapper: OcMapper::new(cwd),
             since: 0,
             seen: HashMap::new(),
+            last_stamp: None,
         }
     }
 
@@ -341,7 +411,10 @@ impl OcTail {
         log: &mut SessionLog,
         publish: bool,
     ) -> rusqlite::Result<bool> {
-        if !db.exists() {
+        let Some(stamp) = db.stamp() else {
+            return Ok(false);
+        };
+        if self.last_stamp.as_ref() == Some(&stamp) {
             return Ok(false);
         }
         let c = db.open()?;
@@ -393,6 +466,7 @@ impl OcTail {
                 }
             }
         }
+        self.last_stamp = Some(stamp);
         if messages.is_empty() && parts.is_empty() {
             return Ok(false);
         }

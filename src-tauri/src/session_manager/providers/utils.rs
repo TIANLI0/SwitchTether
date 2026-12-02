@@ -68,6 +68,7 @@ pub struct FileParseCache {
     entries: Mutex<HashMap<PathBuf, CachedParse>>,
 }
 
+#[derive(Clone)]
 struct CachedParse {
     modified: Option<SystemTime>,
     len: u64,
@@ -100,8 +101,10 @@ impl FileParseCache {
         F: Fn(&Path) -> io::Result<Option<SessionMeta>>,
     {
         // 锁中毒（上次扫描 panic）时丢掉旧缓存重来，不影响本次结果
+        // SwitchTether: clone the cached snapshot instead of std::mem::take so concurrent
+        // scans still hit the cache instead of re-parsing every session file. docs/UPSTREAM_SYNC.md
         let mut previous = match self.entries.lock() {
-            Ok(mut guard) => std::mem::take(&mut *guard),
+            Ok(guard) => guard.clone(),
             Err(poisoned) => {
                 let mut guard = poisoned.into_inner();
                 guard.clear();
@@ -182,22 +185,21 @@ pub fn read_head_tail_lines(
     }
 
     // Read head lines from the beginning
-    let reader = BufReader::new(file);
-    let head: Vec<String> = reader
+    let mut reader = BufReader::new(file);
+    let head: Vec<String> = (&mut reader)
         .lines()
         .take(head_n)
         .collect::<io::Result<Vec<_>>>()?;
 
     // Seek to last ~16 KB for tail lines
+    // SwitchTether: reuse the already-open file handle and BufReader instead of opening twice.
     let seek_pos = file_len.saturating_sub(16_384);
-    let mut file2 = File::open(path)?;
-    file2.seek(SeekFrom::Start(seek_pos))?;
-    let mut tail_reader = BufReader::new(file2);
+    reader.seek(SeekFrom::Start(seek_pos))?;
     // Skip the first partial line as bytes: the seek can land inside a UTF-8 character.
     if seek_pos > 0 {
-        tail_reader.read_until(b'\n', &mut Vec::new())?;
+        reader.read_until(b'\n', &mut Vec::new())?;
     }
-    let all_tail: Vec<String> = tail_reader.lines().collect::<io::Result<Vec<_>>>()?;
+    let all_tail: Vec<String> = reader.lines().collect::<io::Result<Vec<_>>>()?;
     let skip = all_tail.len().saturating_sub(tail_n);
     let tail = all_tail.into_iter().skip(skip).collect();
 

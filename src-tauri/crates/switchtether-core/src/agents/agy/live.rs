@@ -8,6 +8,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use parking_lot::Mutex;
@@ -109,14 +110,14 @@ type RootStamp = Vec<(PathBuf, Option<SystemTime>, u64)>;
 
 pub struct AgyObserver {
     roots: Vec<PathBuf>,
-    cache: Mutex<(RootStamp, HashMap<String, AgySummaryRow>)>,
+    cache: Mutex<(RootStamp, Arc<HashMap<String, AgySummaryRow>>)>,
 }
 
 impl AgyObserver {
     pub fn new(roots: Vec<PathBuf>) -> Self {
         Self {
             roots,
-            cache: Mutex::new((Vec::new(), HashMap::new())),
+            cache: Mutex::new((Vec::new(), Arc::new(HashMap::new()))),
         }
     }
 
@@ -176,7 +177,8 @@ impl AgyObserver {
     }
 
     /// Snapshot of all indexed Antigravity conversations across roots (newest write wins).
-    pub fn rows(&self) -> HashMap<String, AgySummaryRow> {
+    /// Returns an `Arc` so lookups and list iterations do not clone the map.
+    pub fn rows(&self) -> Arc<HashMap<String, AgySummaryRow>> {
         let stamp = self.compute_stamp();
         {
             let guard = self.cache.lock();
@@ -200,13 +202,14 @@ impl AgyObserver {
                 }
             }
         }
+        let arc = Arc::new(map);
         let mut guard = self.cache.lock();
-        *guard = (stamp, map.clone());
-        map
+        *guard = (stamp, arc.clone());
+        arc
     }
 
     pub fn row(&self, conversation_id: &str) -> Option<AgySummaryRow> {
-        self.rows().remove(conversation_id)
+        self.rows().get(conversation_id).cloned()
     }
 
     pub fn is_subagent(&self, conversation_id: &str) -> bool {
@@ -256,10 +259,11 @@ impl AgyObserver {
     /// `CASCADE_RUN_STATUS_IDLE`).
     pub fn live_sessions(&self) -> Vec<AgySummaryRow> {
         let now_ms = crate::util::now_ms();
-        let mut out: Vec<AgySummaryRow> = self
-            .rows()
-            .into_values()
+        let all = self.rows();
+        let mut out: Vec<AgySummaryRow> = all
+            .values()
             .filter(|r| r.observed_live(now_ms).is_some())
+            .cloned()
             .collect();
         out.sort_by_key(|r| std::cmp::Reverse(r.last_modified_ms.unwrap_or(0)));
         out

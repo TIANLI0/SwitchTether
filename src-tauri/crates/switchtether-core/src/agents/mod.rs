@@ -347,16 +347,20 @@ pub struct AgentHub {
     opencode_db: RwLock<Option<Arc<opencode::db::OcDb>>>,
     /// Ids of OpenCode sub-agent sessions (they are listed under their parent only), cached.
     oc_children: Mutex<Option<(Instant, Arc<std::collections::HashSet<String>>)>>,
-    loaded: Mutex<HashMap<String, Loaded>>,
+    loaded: Mutex<HashMap<String, Arc<Mutex<Loaded>>>>,
+    /// Per-session in-flight load locks so concurrent `detail`/`events`/`subagents` parse once.
+    load_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Cached OpenCode top-level session list keyed by `opencode.db` + `-wal` stamp (short TTL).
+    oc_sessions_cache: Mutex<Option<(opencode::db::DbStamp, Instant, Vec<SessionSummary>)>>,
     /// DeepSeek Harness log path -> (len, is a sub-agent session) from its header.
     dsh_children: Mutex<HashMap<String, (u64, bool)>>,
     /// DeepSeek Harness log path -> incremental reader of its turn state (recently written logs).
-    dsh_turns: Mutex<HashMap<PathBuf, DshTurnReader>>,
+    dsh_turns: Mutex<HashMap<PathBuf, Arc<Mutex<DshTurnReader>>>>,
     /// Sink for readers that produce no events (`DshTurnProbe`).
     probe_log: Arc<Mutex<SessionLog>>,
     /// Claude Code sub-agent transcripts opened from the phone ("查看过程"), keyed
     /// `<session id>|<agent id>`; tailed on each request, dropped when idle.
-    subagent_logs: Mutex<HashMap<String, Loaded>>,
+    subagent_logs: Mutex<HashMap<String, Arc<Mutex<Loaded>>>>,
     /// Model / effort / permission mode chosen on the phone for a conversation that is not
     /// running: applied when sending a message resumes it (session id -> options).
     next_start: Mutex<HashMap<String, NextStart>>,
@@ -431,6 +435,8 @@ impl AgentHub {
             }),
             oc_children: Mutex::new(None),
             loaded: Mutex::new(HashMap::new()),
+            load_locks: Mutex::new(HashMap::new()),
+            oc_sessions_cache: Mutex::new(None),
             subagent_logs: Mutex::new(HashMap::new()),
             next_start: Mutex::new(HashMap::new()),
             remembered: Mutex::new(HashMap::new()),
@@ -864,8 +870,13 @@ impl AgentHub {
         let title =
             claude::transcript::tail_title(path).map(|title| crate::redact::redact_text(&title));
         let mut cache = self.title_cache.lock();
-        if cache.len() > 512 {
-            cache.clear();
+        if cache.len() >= 8_192 {
+            // Drop half of the entries instead of thrashing the whole cache on every list().
+            let drop_n = cache.len() / 2;
+            let keys: Vec<PathBuf> = cache.keys().take(drop_n).cloned().collect();
+            for k in keys {
+                cache.remove(&k);
+            }
         }
         cache.insert(path.to_path_buf(), (key.0, key.1, title.clone()));
         title
@@ -1020,12 +1031,10 @@ impl AgentHub {
         // Only from a log that is already loaded and followed (open on the phone, or its Agent
         // map polled): a transcript is never parsed just to list sessions.
         let id = format!("claude:{}", l.session_id);
-        let loaded_log = self
-            .loaded
-            .lock()
-            .get(&id)
-            .filter(|x| x.tail.is_some())
-            .map(|x| x.log.clone());
+        let loaded_log = self.loaded.lock().get(&id).cloned().and_then(|entry| {
+            let x = entry.lock();
+            x.tail.is_some().then(|| x.log.clone())
+        });
         let active_tasks = loaded_log.map(|log| active_task_count(&log.lock()));
         Some(SessionSummary {
             id,
@@ -1058,12 +1067,10 @@ impl AgentHub {
         let (status, bg_hint) = r.observed_live(now_ms)?;
         let transcript = r.transcript_path();
         let id = format!("agy:{}", r.conversation_id);
-        let loaded_log = self
-            .loaded
-            .lock()
-            .get(&id)
-            .filter(|x| x.tail.is_some())
-            .map(|x| x.log.clone());
+        let loaded_log = self.loaded.lock().get(&id).cloned().and_then(|entry| {
+            let x = entry.lock();
+            x.tail.is_some().then(|| x.log.clone())
+        });
         let from_log = loaded_log.map(|log| active_task_count(&log.lock()));
         let running_subs = self.agy.running_subagent_count(&r.conversation_id);
         let active_tasks = match (from_log, running_subs, bg_hint && status != "busy") {
@@ -1133,18 +1140,20 @@ impl AgentHub {
         format!("sqlite:{}:{id}", db.path().display())
     }
 
-    /// Summary of an OpenCode session row: live (observed) while it is being written, else history.
-    fn oc_summary(&self, db: &opencode::db::OcDb, r: &opencode::db::SessionRow) -> SessionSummary {
-        let now = crate::util::now_ms();
-        let st = db.turn_state(&r.id).unwrap_or_default();
-        let status = opencode::db::observed_status(&st, now);
+    /// Summary of an OpenCode session row given an already-loaded [`opencode::db::TurnState`].
+    fn oc_summary_with_state(
+        &self,
+        db: &opencode::db::OcDb,
+        r: &opencode::db::SessionRow,
+        st: &opencode::db::TurnState,
+        now: i64,
+    ) -> SessionSummary {
+        let status = opencode::db::observed_status(st, now);
         let id = format!("opencode:{}", r.id);
         let active_tasks = status.and_then(|_| {
-            self.loaded
-                .lock()
-                .get(&id)
-                .filter(|x| x.oc.is_some())
-                .map(|x| active_task_count(&x.log.lock()))
+            let entry = self.loaded.lock().get(&id).cloned()?;
+            let l = entry.lock();
+            l.oc.is_some().then(|| active_task_count(&l.log.lock()))
         });
         let cwd = r
             .directory
@@ -1191,16 +1200,47 @@ impl AgentHub {
         }
     }
 
+    /// Summary of an OpenCode session row: live (observed) while it is being written, else history.
+    fn oc_summary(&self, db: &opencode::db::OcDb, r: &opencode::db::SessionRow) -> SessionSummary {
+        let now = crate::util::now_ms();
+        let st = db.turn_state(&r.id).unwrap_or_default();
+        self.oc_summary_with_state(db, r, &st, now)
+    }
+
     /// OpenCode sessions on the computer (top-level only), newest first.
+    /// Reuses a single SQLite connection, queries `turn_state` only for recently updated rows
+    /// that could still be observed live, and caches the result while `opencode.db` + `-wal` are
+    /// unchanged.
     fn oc_sessions(&self) -> Vec<SessionSummary> {
         let Some(db) = self.oc_db() else {
             return Vec::new();
         };
-        db.recent(0, 5000)
-            .iter()
+        let Some(stamp) = db.stamp() else {
+            return Vec::new();
+        };
+        if let Some((cached_stamp, at, items)) = self.oc_sessions_cache.lock().as_ref() {
+            if *cached_stamp == stamp && at.elapsed() < Duration::from_secs(5) {
+                return items.clone();
+            }
+        }
+        let now = crate::util::now_ms();
+        let rows: Vec<opencode::db::SessionRow> = db
+            .recent(0, 5000)
+            .into_iter()
             .filter(|r| r.parent_id.is_none() && !r.archived)
-            .map(|r| self.oc_summary(&db, r))
-            .collect()
+            .collect();
+        // `observed_status` only marks rows written within the last 15 min as live.
+        let states = db.turn_states_for(&rows, now - 20 * 60 * 1000);
+        let default_state = opencode::db::TurnState::default();
+        let out: Vec<SessionSummary> = rows
+            .iter()
+            .map(|r| {
+                let st = states.get(&r.id).unwrap_or(&default_state);
+                self.oc_summary_with_state(&db, r, st, now)
+            })
+            .collect();
+        *self.oc_sessions_cache.lock() = Some((stamp, Instant::now(), out.clone()));
+        out
     }
 
     /// One OpenCode session by id (also a sub-agent session), from the database.
@@ -1208,10 +1248,90 @@ impl AgentHub {
         let native = id.strip_prefix("opencode:")?;
         let db = self.oc_db()?;
         let r = db.session(native)?;
-        Some(self.oc_summary(&db, &r))
+        let mut s = self.oc_summary(&db, &r);
+        if s.delegated_from.is_none() {
+            s.delegated_from = self.delegated_from(&s.id);
+        }
+        Some(s)
     }
 
-    pub async fn list(&self, q: &SessionQuery) -> (Vec<SessionSummary>, Option<String>) {
+    fn indexed_summary(
+        &self,
+        s: &IndexedSession,
+        agy_row: Option<&agy::live::AgySummaryRow>,
+    ) -> SessionSummary {
+        let agent = agent_of_provider(&s.provider_id);
+        let dsh_probe = if agent == "dsh" {
+            s.source_path
+                .as_deref()
+                .and_then(|p| self.dsh_probe(Path::new(p)))
+        } else {
+            None
+        };
+        let dsh_status = dsh_probe
+            .as_ref()
+            .and_then(|(st, since)| dsh_observed_status(st, *since));
+        let dsh_meta = dsh_probe.map(|(st, _)| st.meta).unwrap_or_default();
+        let dsh_live = dsh_status.is_some();
+        let prefix = if agent == "claude_code" {
+            "claude"
+        } else {
+            s.provider_id.as_str()
+        };
+        let title = if agent == "claude_code" {
+            s.source_path
+                .as_deref()
+                .and_then(|p| self.claude_title(Path::new(p)))
+        } else if agent == "agy" {
+            agy_row.and_then(|r| r.title.clone())
+        } else if agent == "dsh" {
+            dsh_meta.title.clone()
+        } else {
+            None
+        }
+        .or_else(|| s.title.clone())
+        .or_else(|| s.summary.clone())
+        .and_then(|t| claude::transcript::clean_title(Some(t)));
+        SessionSummary {
+            id: format!("{prefix}:{}", s.session_id),
+            agent,
+            origin: Origin::Unknown,
+            native_id: s.session_id.clone(),
+            title,
+            project: s
+                .project_dir
+                .as_deref()
+                .and_then(SessionSummary::project_for_session),
+            cwd: s.project_dir.clone(),
+            liveness: if dsh_live {
+                Liveness::Live
+            } else {
+                Liveness::Ended
+            },
+            status: dsh_status.unwrap_or("ended").into(),
+            waiting_for: (dsh_status == Some("waiting")).then(|| "permission prompt".into()),
+            control: if dsh_live {
+                Control::Observe
+            } else {
+                Control::History
+            },
+            created_at_ms: s.created_at_ms,
+            last_active_at_ms: s.last_active_at_ms,
+            model: dsh_meta.model.clone(),
+            effort: dsh_meta.effort.clone(),
+            git_branch: None,
+            pid: None,
+            managed: false,
+            terminal_id: None,
+            active_tasks: None,
+            delegated_from: None,
+            source_path: s.source_path.clone(),
+        }
+    }
+
+    /// Unpaginated list of all visible sessions (filtered only by optional `agent`), sorted live
+    /// first then newest-active first. Shared by [`Self::list`] and [`Self::search`].
+    async fn list_all(&self, agent_filter: Option<&str>) -> Vec<SessionSummary> {
         let indexed = self.index().await;
         let mut out: Vec<SessionSummary> = Vec::new();
         let managed: Vec<(String, Arc<dyn ManagedSession>)> = self
@@ -1220,49 +1340,73 @@ impl AgentHub {
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
-        let managed_native: Vec<String> = managed
+        let managed_native: std::collections::HashSet<String> = managed
             .iter()
             .filter(|(_, m)| m.liveness() == Liveness::Live || m.resume_id().is_some())
             .filter_map(|(_, m)| m.native_session_id())
             .collect();
         for (id, m) in &managed {
-            out.push(self.managed_summary(id, m.as_ref()));
+            if agent_filter.is_none_or(|a| m.agent() == a) {
+                out.push(self.managed_summary(id, m.as_ref()));
+            }
         }
-        let live = self.claude.live_sessions().await;
         let mut live_ids = std::collections::HashSet::new();
-        let owned = self.owned_claude();
-        for l in &live {
-            if owned.covers(l) {
-                continue;
-            }
-            live_ids.insert(l.session_id.clone());
-            if let Some(summary) = self.observed_live_summary(l) {
-                out.push(summary);
+        if agent_filter.is_none_or(|a| a == "claude_code") {
+            let live = self.claude.live_sessions().await;
+            let owned = self.owned_claude();
+            for l in &live {
+                if owned.covers(l) {
+                    continue;
+                }
+                live_ids.insert(l.session_id.clone());
+                if let Some(summary) = self.observed_live_summary(l) {
+                    out.push(summary);
+                }
             }
         }
-        let agy_live = self.agy.live_sessions();
+        let agy_rows = if agent_filter.is_none_or(|a| a == "agy") {
+            Some(self.agy.rows())
+        } else {
+            None
+        };
         let mut agy_live_ids = std::collections::HashSet::new();
-        for r in &agy_live {
-            if managed_native.contains(&r.conversation_id) {
-                continue;
-            }
-            if let Some(summary) = self.observed_agy_summary(r) {
-                agy_live_ids.insert(r.conversation_id.clone());
-                out.push(summary);
+        if let Some(rows) = &agy_rows {
+            let now_ms = crate::util::now_ms();
+            let mut agy_live: Vec<&agy::live::AgySummaryRow> = rows
+                .values()
+                .filter(|r| r.observed_live(now_ms).is_some())
+                .collect();
+            agy_live.sort_by_key(|r| std::cmp::Reverse(r.last_modified_ms.unwrap_or(0)));
+            for r in agy_live {
+                if managed_native.contains(&r.conversation_id) {
+                    continue;
+                }
+                if let Some(summary) = self.observed_agy_summary(r) {
+                    agy_live_ids.insert(r.conversation_id.clone());
+                    out.push(summary);
+                }
             }
         }
-        let oc_rows = self.oc_sessions();
-        let oc_children = self.oc_children();
-        let oc_ids: std::collections::HashSet<String> =
-            oc_rows.iter().map(|s| s.native_id.clone()).collect();
-        for s in oc_rows {
-            if managed_native.contains(&s.native_id) {
-                continue;
+        let (oc_ids, oc_children) = if agent_filter.is_none_or(|a| a == "opencode") {
+            let oc_rows = self.oc_sessions();
+            let oc_children = self.oc_children();
+            let oc_ids: std::collections::HashSet<String> =
+                oc_rows.iter().map(|s| s.native_id.clone()).collect();
+            for s in oc_rows {
+                if managed_native.contains(&s.native_id) {
+                    continue;
+                }
+                out.push(s);
             }
-            out.push(s);
-        }
+            (oc_ids, oc_children)
+        } else {
+            (Default::default(), Default::default())
+        };
         for s in indexed.iter() {
             let agent = agent_of_provider(&s.provider_id);
+            if agent_filter.is_some_and(|a| a != agent) {
+                continue;
+            }
             if agent == "opencode"
                 && (oc_ids.contains(&s.session_id) || oc_children.contains(&s.session_id))
             {
@@ -1274,99 +1418,36 @@ impl AgentHub {
             {
                 continue;
             }
-            // Sub-agents are sessions of their own in DeepSeek Harness and Antigravity; they are
-            // shown in their parent's branch view and Agent map, never as top-level sessions.
             if agent == "dsh" && self.dsh_is_child(s.source_path.as_deref()) {
                 continue;
             }
-            if agent == "agy" && self.agy.is_subagent(&s.session_id) {
+            let agy_row = if agent == "agy" {
+                agy_rows.as_ref().and_then(|m| m.get(&s.session_id))
+            } else {
+                None
+            };
+            if agy_row.is_some_and(agy::live::AgySummaryRow::is_subagent) {
                 continue;
             }
-            // A recently written DeepSeek Harness log belongs to a session that is open right now:
-            // observe it live (read-only). Busy / idle comes from its last turn, so a stopped or
-            // finished turn is not reported as working.
-            // The probe also carries what dsh itself shows for the session: its title (the
-            // latest `session/title`: generated, or renamed by the user), model and effort.
-            let dsh_probe = if agent == "dsh" {
-                s.source_path
-                    .as_deref()
-                    .and_then(|p| self.dsh_probe(Path::new(p)))
-            } else {
-                None
-            };
-            let dsh_status = dsh_probe
-                .as_ref()
-                .and_then(|(st, since)| dsh_observed_status(st, *since));
-            let dsh_meta = dsh_probe.map(|(st, _)| st.meta).unwrap_or_default();
-            let dsh_live = dsh_status.is_some();
-            let prefix = if agent == "claude_code" {
-                "claude"
-            } else {
-                s.provider_id.as_str()
-            };
-            let title = if agent == "claude_code" {
-                s.source_path
-                    .as_deref()
-                    .and_then(|p| self.claude_title(Path::new(p)))
-            } else if agent == "agy" {
-                self.agy.row(&s.session_id).and_then(|r| r.title)
-            } else if agent == "dsh" {
-                dsh_meta.title.clone()
-            } else {
-                None
-            }
-            .or_else(|| s.title.clone())
-            .or_else(|| s.summary.clone())
-            .and_then(|t| claude::transcript::clean_title(Some(t)));
-            out.push(SessionSummary {
-                id: format!("{prefix}:{}", s.session_id),
-                agent,
-                origin: Origin::Unknown,
-                native_id: s.session_id.clone(),
-                title,
-                project: s
-                    .project_dir
-                    .as_deref()
-                    .and_then(SessionSummary::project_for_session),
-                cwd: s.project_dir.clone(),
-                liveness: if dsh_live {
-                    Liveness::Live
-                } else {
-                    Liveness::Ended
-                },
-                status: dsh_status.unwrap_or("ended").into(),
-                waiting_for: (dsh_status == Some("waiting")).then(|| "permission prompt".into()),
-                control: if dsh_live {
-                    Control::Observe
-                } else {
-                    Control::History
-                },
-                created_at_ms: s.created_at_ms,
-                last_active_at_ms: s.last_active_at_ms,
-                model: dsh_meta.model.clone(),
-                effort: dsh_meta.effort.clone(),
-                git_branch: None,
-                pid: None,
-                managed: false,
-                terminal_id: None,
-                active_tasks: None,
-                delegated_from: None,
-                source_path: s.source_path.clone(),
-            });
+            out.push(self.indexed_summary(s, agy_row));
         }
         for s in out.iter_mut().filter(|s| s.delegated_from.is_none()) {
             s.delegated_from = self.delegated_from(&s.id);
         }
+        out
+    }
+
+    pub async fn list(&self, q: &SessionQuery) -> (Vec<SessionSummary>, Option<String>) {
+        let mut out = self.list_all(q.agent.as_deref()).await;
         // Filters
         let needle =
             q.q.as_deref()
                 .map(|s| s.to_lowercase())
                 .filter(|s| !s.is_empty());
         out.retain(|s| {
-            q.agent.as_deref().is_none_or(|a| s.agent == a)
-                && q.project
-                    .as_deref()
-                    .is_none_or(|p| s.project.as_deref() == Some(p) || s.cwd.as_deref() == Some(p))
+            q.project
+                .as_deref()
+                .is_none_or(|p| s.project.as_deref() == Some(p) || s.cwd.as_deref() == Some(p))
                 && (!q.live_only.unwrap_or(false) || s.liveness == Liveness::Live)
                 && needle.as_ref().is_none_or(|n| {
                     s.title.as_deref().unwrap_or("").to_lowercase().contains(n)
@@ -1407,23 +1488,8 @@ impl AgentHub {
         if folded.is_empty() {
             return (Vec::new(), false);
         }
-        let mut all = Vec::new();
-        let mut cursor = None;
-        loop {
-            let (page, next) = self
-                .list(&SessionQuery {
-                    agent: agent.map(str::to_string),
-                    cursor: cursor.clone(),
-                    limit: Some(200),
-                    ..Default::default()
-                })
-                .await;
-            all.extend(page);
-            match next {
-                Some(n) if all.len() < 20_000 => cursor = Some(n),
-                _ => break,
-            }
-        }
+        let mut all = self.list_all(agent).await;
+        all.truncate(20_000);
         all.sort_by_key(|s| std::cmp::Reverse(s.last_active_at_ms.unwrap_or(0)));
         // Antigravity JSONL transcripts are searched directly via `AgyParser`; legacy trajectory
         // databases without a JSONL transcript fall back to CC Switch's parser below.
@@ -1690,36 +1756,90 @@ impl AgentHub {
         })
     }
 
+    /// Direct O(1)/single-pass lookup of a session summary without rebuilding or paginating `list()`.
     pub async fn summary(&self, id: &str) -> Option<SessionSummary> {
         if let Some((key, m)) = self.find_managed(id) {
             return Some(self.managed_summary(&key, m.as_ref()));
         }
-        let q = SessionQuery {
-            limit: Some(200),
-            ..Default::default()
-        };
-        let mut cursor = None;
-        loop {
-            let (page, next) = self
-                .list(&SessionQuery {
-                    cursor: cursor.clone(),
-                    ..q.clone()
-                })
-                .await;
-            if let Some(s) = page.into_iter().find(|s| s.id == id) {
-                return Some(s);
+        let attach_delegation = |mut s: SessionSummary| {
+            if s.delegated_from.is_none() {
+                s.delegated_from = self.delegated_from(&s.id);
             }
-            match next {
-                Some(n) => cursor = Some(n),
-                None => {
-                    return self
-                        .claude_summary_from_transcript(id)
-                        .or_else(|| self.agy_summary_from_transcript(id))
-                        .or_else(|| self.dsh_summary_from_log(id))
-                        .or_else(|| self.oc_summary_from_db(id))
+            s
+        };
+        if let Some(native) = id.strip_prefix("claude:") {
+            let live = self.claude.live_sessions().await;
+            let owned = self.owned_claude();
+            if let Some(l) = live
+                .iter()
+                .find(|l| l.session_id == native && !owned.covers(l))
+            {
+                if let Some(s) = self.observed_live_summary(l) {
+                    return Some(attach_delegation(s));
                 }
             }
+            let indexed = self.index().await;
+            if let Some(row) = indexed.iter().find(|s| {
+                agent_of_provider(&s.provider_id) == "claude_code" && s.session_id == native
+            }) {
+                return Some(attach_delegation(self.indexed_summary(row, None)));
+            }
+            return self
+                .claude_summary_from_transcript(id)
+                .map(attach_delegation);
         }
+        if let Some(native) = id.strip_prefix("agy:") {
+            let rows = self.agy.rows();
+            if let Some(r) = rows.get(native) {
+                if r.observed_live(crate::util::now_ms()).is_some() {
+                    if let Some(s) = self.observed_agy_summary(r) {
+                        return Some(attach_delegation(s));
+                    }
+                }
+            }
+            let indexed = self.index().await;
+            if let Some(row) = indexed
+                .iter()
+                .find(|s| agent_of_provider(&s.provider_id) == "agy" && s.session_id == native)
+            {
+                let agy_row = rows.get(native);
+                if !agy_row.is_some_and(agy::live::AgySummaryRow::is_subagent) {
+                    return Some(attach_delegation(self.indexed_summary(row, agy_row)));
+                }
+            }
+            return self.agy_summary_from_transcript(id).map(attach_delegation);
+        }
+        if id.starts_with("opencode:") {
+            if let Some(s) = self.oc_summary_from_db(id) {
+                return Some(attach_delegation(s));
+            }
+            let native = id.strip_prefix("opencode:").unwrap_or("");
+            let indexed = self.index().await;
+            if let Some(row) = indexed
+                .iter()
+                .find(|s| agent_of_provider(&s.provider_id) == "opencode" && s.session_id == native)
+            {
+                return Some(attach_delegation(self.indexed_summary(row, None)));
+            }
+            return None;
+        }
+        if let Some((prefix, native)) = id.split_once(':') {
+            let indexed = self.index().await;
+            if let Some(row) = indexed.iter().find(|s| {
+                let p = if agent_of_provider(&s.provider_id) == "claude_code" {
+                    "claude"
+                } else {
+                    s.provider_id.as_str()
+                };
+                p == prefix && s.session_id == native
+            }) {
+                return Some(attach_delegation(self.indexed_summary(row, None)));
+            }
+            if prefix == "dsh" {
+                return self.dsh_summary_from_log(id).map(attach_delegation);
+            }
+        }
+        None
     }
 
     fn capabilities_for(&self, s: &SessionSummary) -> Capabilities {
@@ -1797,22 +1917,42 @@ impl AgentHub {
     /// it again with a tail.
     fn follow_loaded(&self, s: &SessionSummary) {
         let mut loaded = self.loaded.lock();
-        if loaded
-            .get(&s.id)
-            .is_some_and(|l| l.tail.is_none() && l.oc.is_none())
-        {
+        let drop_it = loaded.get(&s.id).is_some_and(|entry| {
+            let l = entry.lock();
+            l.tail.is_none() && l.oc.is_none()
+        });
+        if drop_it {
             loaded.remove(&s.id);
         }
     }
 
     /// Ensure the session log is loaded (parsing its transcript if needed).
+    /// Concurrent callers for the same session share one load, and blocking file/DB parsing runs
+    /// on the blocking thread pool.
     async fn ensure_loaded(&self, s: &SessionSummary) -> ApiResult<Arc<Mutex<SessionLog>>> {
         if let Some((_, m)) = self.find_managed(&s.id) {
             let log = m.log();
             self.overlay_delegations(&s.id, &log, false);
             return Ok(log);
         }
-        if let Some(l) = self.loaded.lock().get_mut(&s.id) {
+        if let Some(entry) = self.loaded.lock().get(&s.id).cloned() {
+            let mut l = entry.lock();
+            l.last_access = Instant::now();
+            return Ok(l.log.clone());
+        }
+        let load_lock = {
+            let mut locks = self.load_locks.lock();
+            if locks.len() > 256 {
+                locks.retain(|_, v| Arc::strong_count(v) > 1);
+            }
+            locks
+                .entry(s.id.clone())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                .clone()
+        };
+        let _one = load_lock.lock().await;
+        if let Some(entry) = self.loaded.lock().get(&s.id).cloned() {
+            let mut l = entry.lock();
             l.last_access = Instant::now();
             return Ok(l.log.clone());
         }
@@ -1820,68 +1960,89 @@ impl AgentHub {
             s.id.clone(),
             Some(self.bus.clone()),
         )));
-        let tail = match s.agent.as_str() {
-            "claude_code" => {
-                let path = s
-                    .source_path
-                    .clone()
-                    .map(PathBuf::from)
-                    .filter(|p| p.extension().is_some_and(|e| e == "jsonl"))
-                    .or_else(|| self.claude.transcript_path(s.cwd.as_deref(), &s.native_id));
-                match path {
-                    Some(p) => {
-                        let tail = load_file(&p, Box::new(ClaudeParser::new()), &log)?;
-                        add_running_subagents(&p, &log, false);
-                        Some(tail)
-                    }
-                    None => None,
-                }
-            }
-            // Codex compresses older rollouts (`rollout-*.jsonl.zst`): those are history too.
-            "codex" => match s
-                .source_path
+        let agent = s.agent.clone();
+        let source_path = s.source_path.clone();
+        let cwd = s.cwd.clone();
+        let native_id = s.native_id.clone();
+        let claude_path = if agent == "claude_code" {
+            source_path
                 .clone()
                 .map(PathBuf::from)
-                .filter(|p| is_rollout_file(p) && p.exists())
-                .or_else(|| find_codex_rollout(&s.native_id))
-            {
-                Some(p) => Some(load_file(&p, Box::new(CodexParser::new()), &log)?),
-                None => None,
-            },
-            "dsh" => match dsh_log_path(s) {
-                Some(p) => Some(load_file(&p, Box::new(DshParser::new()), &log)?),
-                None => None,
-            },
-            "agy" => {
-                let path = s
-                    .source_path
-                    .clone()
-                    .map(PathBuf::from)
-                    .filter(|p| p.extension().is_some_and(|e| e == "jsonl") && p.is_file())
-                    .or_else(|| self.agy.transcript_path(&s.native_id));
-                let tail = match path {
-                    Some(p) => Some(load_file(
-                        &p,
-                        Box::new(agy::transcript::AgyParser::new()),
-                        &log,
-                    )?),
-                    None => None,
-                };
-                self.sync_agy_subagents(&s.native_id, &log, false);
-                tail
-            }
-            _ => None,
+                .filter(|p| p.extension().is_some_and(|e| e == "jsonl"))
+                .or_else(|| self.claude.transcript_path(cwd.as_deref(), &native_id))
+        } else {
+            None
         };
-        let mut oc_tail = None;
-        if s.agent == "opencode" {
-            if let Some(db) = self.oc_db() {
-                let mut t = opencode::db::OcTail::new(&s.native_id, s.cwd.clone());
-                let mut lg = log.lock();
-                match t.poll(&db, &mut lg, false) {
-                    Ok(_) => oc_tail = Some(t),
-                    Err(e) => log::warn!("[opencode] could not read {}: {e}", s.native_id),
+        let agy_path = if agent == "agy" {
+            source_path
+                .clone()
+                .map(PathBuf::from)
+                .filter(|p| p.extension().is_some_and(|e| e == "jsonl") && p.is_file())
+                .or_else(|| self.agy.transcript_path(&native_id))
+        } else {
+            None
+        };
+        let dsh_path = if agent == "dsh" {
+            dsh_log_path(s)
+        } else {
+            None
+        };
+        let oc_db = if agent == "opencode" {
+            self.oc_db()
+        } else {
+            None
+        };
+        let log_bg = log.clone();
+        let (tail, oc_tail) = tokio::task::spawn_blocking(
+            move || -> ApiResult<(Option<Tail>, Option<opencode::db::OcTail>)> {
+                let tail = match agent.as_str() {
+                    "claude_code" => match claude_path {
+                        Some(p) => {
+                            let tail = load_file(&p, Box::new(ClaudeParser::new()), &log_bg)?;
+                            add_running_subagents(&p, &log_bg, false);
+                            Some(tail)
+                        }
+                        None => None,
+                    },
+                    "codex" => match source_path
+                        .map(PathBuf::from)
+                        .filter(|p| is_rollout_file(p) && p.exists())
+                        .or_else(|| find_codex_rollout(&native_id))
+                    {
+                        Some(p) => Some(load_file(&p, Box::new(CodexParser::new()), &log_bg)?),
+                        None => None,
+                    },
+                    "dsh" => match dsh_path {
+                        Some(p) => Some(load_file(&p, Box::new(DshParser::new()), &log_bg)?),
+                        None => None,
+                    },
+                    "agy" => match agy_path {
+                        Some(p) => Some(load_file(
+                            &p,
+                            Box::new(agy::transcript::AgyParser::new()),
+                            &log_bg,
+                        )?),
+                        None => None,
+                    },
+                    _ => None,
+                };
+                let mut oc_tail = None;
+                if agent == "opencode" {
+                    if let Some(db) = oc_db {
+                        let mut t = opencode::db::OcTail::new(&native_id, cwd);
+                        let mut lg = log_bg.lock();
+                        match t.poll(&db, &mut lg, false) {
+                            Ok(_) => oc_tail = Some(t),
+                            Err(e) => log::warn!("[opencode] could not read {native_id}: {e}"),
+                        }
+                    }
                 }
-            }
+                Ok((tail, oc_tail))
+            },
+        )
+        .await??;
+        if s.agent == "agy" {
+            self.sync_agy_subagents(&s.native_id, &log, false);
         }
         if tail.is_none() && oc_tail.is_none() {
             // Plain transcript through CC Switch's own session parser.
@@ -1906,7 +2067,7 @@ impl AgentHub {
         if loaded.len() >= MAX_LOADED_SESSIONS {
             if let Some(oldest) = loaded
                 .iter()
-                .min_by_key(|(_, l)| l.last_access)
+                .min_by_key(|(_, entry)| entry.lock().last_access)
                 .map(|(k, _)| k.clone())
             {
                 loaded.remove(&oldest);
@@ -1914,13 +2075,13 @@ impl AgentHub {
         }
         loaded.insert(
             s.id.clone(),
-            Loaded {
+            Arc::new(Mutex::new(Loaded {
                 log: log.clone(),
                 tail,
                 last_access: Instant::now(),
                 dsh_liveness: (s.agent == "dsh").then_some(s.liveness),
                 oc: oc_tail,
-            },
+            })),
         );
         Ok(log)
     }
@@ -2075,47 +2236,53 @@ impl AgentHub {
         if s.agent != "claude_code" {
             return self.log_subagent_events(&s, agent_id, limit).await;
         }
-        let dir = self.subagent_dir(id).await?;
+        let dir = self.subagent_dir_for(&s)?;
         let path = dir.join(format!("agent-{agent_id}.jsonl"));
         if !path.is_file() {
             return Err(ApiError::not_found("no transcript for this sub-agent"));
         }
         let key = format!("{id}|{agent_id}");
-        let log = {
+        let existing = {
             let mut map = self.subagent_logs.lock();
-            map.retain(|_, l| l.last_access.elapsed() < Duration::from_secs(10 * 60));
-            match map.get_mut(&key) {
-                Some(l) => {
-                    l.last_access = Instant::now();
-                    if let Some(t) = l.tail.as_mut() {
-                        let _ = tail_file(t, &l.log, false);
-                    }
-                    l.log.clone()
+            map.retain(|_, entry| {
+                entry.lock().last_access.elapsed() < Duration::from_secs(10 * 60)
+            });
+            map.get(&key).cloned()
+        };
+        let log = match existing {
+            Some(entry) => {
+                let mut l = entry.lock();
+                l.last_access = Instant::now();
+                let log = l.log.clone();
+                if let Some(t) = l.tail.as_mut() {
+                    let _ = tail_file(t, &log, false);
                 }
-                None => {
-                    let log = Arc::new(Mutex::new(SessionLog::new(key.clone(), None)));
-                    let tail = load_file(&path, Box::new(ClaudeParser::new()), &log)?;
-                    if map.len() >= 16 {
-                        if let Some(oldest) = map
-                            .iter()
-                            .min_by_key(|(_, l)| l.last_access)
-                            .map(|(k, _)| k.clone())
-                        {
-                            map.remove(&oldest);
-                        }
+                log
+            }
+            None => {
+                let log = Arc::new(Mutex::new(SessionLog::new(key.clone(), None)));
+                let tail = load_file(&path, Box::new(ClaudeParser::new()), &log)?;
+                let mut map = self.subagent_logs.lock();
+                if map.len() >= 16 {
+                    if let Some(oldest) = map
+                        .iter()
+                        .min_by_key(|(_, entry)| entry.lock().last_access)
+                        .map(|(k, _)| k.clone())
+                    {
+                        map.remove(&oldest);
                     }
-                    map.insert(
-                        key.clone(),
-                        Loaded {
-                            log: log.clone(),
-                            tail: Some(tail),
-                            last_access: Instant::now(),
-                            dsh_liveness: None,
-                            oc: None,
-                        },
-                    );
-                    log
                 }
+                map.insert(
+                    key,
+                    Arc::new(Mutex::new(Loaded {
+                        log: log.clone(),
+                        tail: Some(tail),
+                        last_access: Instant::now(),
+                        dsh_liveness: None,
+                        oc: None,
+                    })),
+                );
+                log
             }
         };
         let meta = subagent_meta(&dir, agent_id);
@@ -2136,10 +2303,11 @@ impl AgentHub {
     /// current activity, model, prompt, result), the session's background shell tasks, and
     /// whether the phone may stop them (a process SwitchTether started).
     pub async fn subagent_tree(&self, id: &str) -> ApiResult<Value> {
-        let mut tree = self.subagent_nodes(id).await?;
-        let Some(s) = self.summary(id).await else {
-            return Ok(tree);
-        };
+        let s = self
+            .summary(id)
+            .await
+            .ok_or_else(|| ApiError::not_found("unknown session"))?;
+        let mut tree = self.subagent_nodes_for(&s).await?;
         let Ok(log) = self.ensure_loaded(&s).await else {
             return Ok(tree);
         };
@@ -2585,16 +2753,13 @@ impl AgentHub {
     /// All sub-agents of a session as a tree (`parentAgentId` = null for those the session
     /// started itself). Claude Code: from the sidecar metadata written next to each sub-agent
     /// transcript; others: from the log's `subagent` rows. Empty when the session has none.
-    async fn subagent_nodes(&self, id: &str) -> ApiResult<Value> {
-        let s = self
-            .summary(id)
-            .await
-            .ok_or_else(|| ApiError::not_found("unknown session"))?;
+    async fn subagent_nodes_for(&self, s: &SessionSummary) -> ApiResult<Value> {
+        let id = s.id.as_str();
         if s.agent == "dsh" {
-            return Ok(json!({ "sessionId": id, "agents": dsh_subagent_nodes(&s) }));
+            return Ok(json!({ "sessionId": id, "agents": dsh_subagent_nodes(s) }));
         }
         if s.agent == "agy" {
-            let log = self.ensure_loaded(&s).await?;
+            let log = self.ensure_loaded(s).await?;
             let from_log = log_subagent_nodes(&log.lock());
             let mut by_id: HashMap<String, Value> = HashMap::new();
             for n in from_log {
@@ -2661,24 +2826,28 @@ impl AgentHub {
             return Ok(json!({ "sessionId": id, "agents": agents }));
         }
         if s.agent == "opencode" {
-            let log = self.ensure_loaded(&s).await?;
+            let log = self.ensure_loaded(s).await?;
             let mut agents = log_subagent_nodes(&log.lock());
             if let Some(db) = self.oc_db() {
                 let known: std::collections::HashSet<String> = agents
                     .iter()
                     .filter_map(|a| a.get("agentId").and_then(Value::as_str).map(String::from))
                     .collect();
-                for (r, depth) in db.descendants(&s.native_id) {
+                let desc = db.descendants(&s.native_id);
+                let desc_rows: Vec<_> = desc.iter().map(|(r, _)| r.clone()).collect();
+                let states = db.turn_states_for(&desc_rows, 0);
+                let now = crate::util::now_ms();
+                for (r, depth) in desc {
                     if known.contains(&r.id) {
                         continue;
                     }
-                    let st = db.turn_state(&r.id).unwrap_or_default();
+                    let st = states.get(&r.id);
                     let running =
-                        opencode::db::observed_status(&st, crate::util::now_ms()) == Some("busy");
+                        st.and_then(|t| opencode::db::observed_status(t, now)) == Some("busy");
                     agents.push(json!({
                         "agentId": r.id,
                         "description": r.real_title().map(|t| crate::redact::redact_text(&t)),
-                        "agentType": st.agent.unwrap_or_else(|| "subagent".into()),
+                        "agentType": st.and_then(|t| t.agent.clone()).unwrap_or_else(|| "subagent".into()),
                         "parentAgentId": r.parent_id.filter(|p| *p != s.native_id),
                         "spawnDepth": depth,
                         "status": if running { "running" } else { "completed" },
@@ -2691,11 +2860,11 @@ impl AgentHub {
         }
         if s.agent != "claude_code" {
             // Codex and other adapters: the `subagent` rows of the session's own log.
-            let log = self.ensure_loaded(&s).await?;
+            let log = self.ensure_loaded(s).await?;
             let agents = log_subagent_nodes(&log.lock());
             return Ok(json!({ "sessionId": id, "agents": agents }));
         }
-        let dir = match self.subagent_dir(id).await {
+        let dir = match self.subagent_dir_for(s) {
             Ok(d) => d,
             Err(e) if e.code == crate::error::ErrorCode::NotFound => {
                 return Ok(json!({ "sessionId": id, "agents": [] }))
@@ -2827,41 +2996,47 @@ impl AgentHub {
             .ok_or_else(|| ApiError::not_found("no transcript for this sub-agent"))?;
 
         let key = format!("{}|{agent_id}", s.id);
-        let child_log = {
+        let existing = {
             let mut map = self.subagent_logs.lock();
-            map.retain(|_, l| l.last_access.elapsed() < Duration::from_secs(10 * 60));
-            match map.get_mut(&key) {
-                Some(l) => {
-                    l.last_access = Instant::now();
-                    if let Some(t) = l.tail.as_mut() {
-                        let _ = tail_file(t, &l.log, false);
-                    }
-                    l.log.clone()
+            map.retain(|_, entry| {
+                entry.lock().last_access.elapsed() < Duration::from_secs(10 * 60)
+            });
+            map.get(&key).cloned()
+        };
+        let child_log = match existing {
+            Some(entry) => {
+                let mut l = entry.lock();
+                l.last_access = Instant::now();
+                let lg = l.log.clone();
+                if let Some(t) = l.tail.as_mut() {
+                    let _ = tail_file(t, &lg, false);
                 }
-                None => {
-                    let lg = Arc::new(Mutex::new(SessionLog::new(key.clone(), None)));
-                    let tail = load_file(&path, Box::new(agy::transcript::AgyParser::new()), &lg)?;
-                    if map.len() >= 16 {
-                        if let Some(oldest) = map
-                            .iter()
-                            .min_by_key(|(_, l)| l.last_access)
-                            .map(|(k, _)| k.clone())
-                        {
-                            map.remove(&oldest);
-                        }
+                lg
+            }
+            None => {
+                let lg = Arc::new(Mutex::new(SessionLog::new(key.clone(), None)));
+                let tail = load_file(&path, Box::new(agy::transcript::AgyParser::new()), &lg)?;
+                let mut map = self.subagent_logs.lock();
+                if map.len() >= 16 {
+                    if let Some(oldest) = map
+                        .iter()
+                        .min_by_key(|(_, entry)| entry.lock().last_access)
+                        .map(|(k, _)| k.clone())
+                    {
+                        map.remove(&oldest);
                     }
-                    map.insert(
-                        key,
-                        Loaded {
-                            log: lg.clone(),
-                            tail: Some(tail),
-                            last_access: Instant::now(),
-                            dsh_liveness: None,
-                            oc: None,
-                        },
-                    );
-                    lg
                 }
+                map.insert(
+                    key,
+                    Arc::new(Mutex::new(Loaded {
+                        log: lg.clone(),
+                        tail: Some(tail),
+                        last_access: Instant::now(),
+                        dsh_liveness: None,
+                        oc: None,
+                    })),
+                );
+                lg
             }
         };
 
@@ -2935,45 +3110,39 @@ impl AgentHub {
             .find(|(r, _)| r.id == agent_id)
             .ok_or_else(|| ApiError::not_found("unknown sub-agent"))?;
         let key = format!("{}|{agent_id}", s.id);
-        let log = {
+        let entry = {
             let mut map = self.subagent_logs.lock();
-            map.retain(|_, l| l.last_access.elapsed() < Duration::from_secs(10 * 60));
-            if !map.contains_key(&key) {
-                if map.len() >= 16 {
-                    if let Some(oldest) = map
-                        .iter()
-                        .min_by_key(|(_, l)| l.last_access)
-                        .map(|(k, _)| k.clone())
-                    {
-                        map.remove(&oldest);
-                    }
-                }
-                map.insert(
-                    key.clone(),
-                    Loaded {
+            map.retain(|_, e| e.lock().last_access.elapsed() < Duration::from_secs(10 * 60));
+            map.entry(key.clone())
+                .or_insert_with(|| {
+                    Arc::new(Mutex::new(Loaded {
                         log: Arc::new(Mutex::new(SessionLog::new(key.clone(), None))),
                         tail: None,
                         last_access: Instant::now(),
                         dsh_liveness: None,
                         oc: Some(opencode::db::OcTail::new(agent_id, row.directory.clone())),
-                    },
-                );
-            }
-            let l = map.get_mut(&key).expect("inserted above");
+                    }))
+                })
+                .clone()
+        };
+        let log = {
+            let mut l = entry.lock();
             l.last_access = Instant::now();
+            let log = l.log.clone();
             if let Some(t) = l.oc.as_mut() {
-                let mut lg = l.log.lock();
+                let mut lg = log.lock();
                 if let Err(e) = t.poll(&db, &mut lg, false) {
                     log::debug!("[opencode] sub-agent {agent_id}: {e}");
                 }
             }
-            l.log.clone()
+            log
         };
         let parent_row = self
             .loaded
             .lock()
             .get(&s.id)
-            .map(|l| l.log.clone())
+            .cloned()
+            .map(|entry| entry.lock().log.clone())
             .and_then(|pl| {
                 pl.lock()
                     .iter()
@@ -3022,44 +3191,65 @@ impl AgentHub {
         after: Option<u64>,
         limit: usize,
     ) -> ApiResult<Value> {
-        let path = dsh_log_path(s)
+        let child = dsh_log_path(s)
             .and_then(|p| p.parent().map(Path::to_path_buf))
             .map(|dir| dsh::descendants(&dir, &s.native_id))
             .and_then(|kids| kids.into_iter().find(|c| c.id == dsh::norm_id(agent_id)))
-            .map(|c| c.path)
             .ok_or_else(|| ApiError::not_found("unknown sub-agent"))?;
         let key = format!("{}|{agent_id}", s.id);
-        let log = {
+        let existing = {
             let mut map = self.subagent_logs.lock();
-            map.retain(|_, l| l.last_access.elapsed() < Duration::from_secs(10 * 60));
-            match map.get_mut(&key) {
-                Some(l) => {
-                    l.last_access = Instant::now();
-                    if let Some(t) = l.tail.as_mut() {
-                        let _ = tail_file(t, &l.log, false);
+            map.retain(|_, entry| {
+                entry.lock().last_access.elapsed() < Duration::from_secs(10 * 60)
+            });
+            map.get(&key).cloned()
+        };
+        let log = match existing {
+            Some(entry) => {
+                let mut l = entry.lock();
+                l.last_access = Instant::now();
+                let log = l.log.clone();
+                if let Some(t) = l.tail.as_mut() {
+                    let _ = tail_file(t, &log, false);
+                }
+                log
+            }
+            None => {
+                let log = Arc::new(Mutex::new(SessionLog::new(key.clone(), None)));
+                let tail = load_file(&child.path, Box::new(DshParser::new()), &log)?;
+                let mut map = self.subagent_logs.lock();
+                if map.len() >= 16 {
+                    if let Some(oldest) = map
+                        .iter()
+                        .min_by_key(|(_, entry)| entry.lock().last_access)
+                        .map(|(k, _)| k.clone())
+                    {
+                        map.remove(&oldest);
                     }
-                    l.log.clone()
                 }
-                None => {
-                    let log = Arc::new(Mutex::new(SessionLog::new(key.clone(), None)));
-                    let tail = load_file(&path, Box::new(DshParser::new()), &log)?;
-                    map.insert(
-                        key.clone(),
-                        Loaded {
-                            log: log.clone(),
-                            tail: Some(tail),
-                            last_access: Instant::now(),
-                            dsh_liveness: None,
-                            oc: None,
-                        },
-                    );
-                    log
-                }
+                map.insert(
+                    key,
+                    Arc::new(Mutex::new(Loaded {
+                        log: log.clone(),
+                        tail: Some(tail),
+                        last_access: Instant::now(),
+                        dsh_liveness: None,
+                        oc: None,
+                    })),
+                );
+                log
             }
         };
-        let node = dsh_subagent_nodes(s)
-            .into_iter()
-            .find(|n| n.get("agentId").and_then(Value::as_str) == Some(agent_id));
+        let (label, finished) = dsh::child_summary(&child.path);
+        let node = json!({
+            "agentId": child.id,
+            "description": label,
+            "agentType": "subagent",
+            "parentAgentId": (child.parent != dsh::norm_id(&s.native_id)).then(|| child.parent.clone()),
+            "spawnDepth": child.depth,
+            "finished": finished,
+            "updatedAtMs": child.modified_ms,
+        });
         let lg = log.lock();
         let (events, more) = lg.page(before, after, limit);
         Ok(json!({
@@ -3089,21 +3279,27 @@ impl AgentHub {
             .ok()?
             .elapsed()
             .unwrap_or_default();
-        let mut turns = self.dsh_turns.lock();
-        if turns.len() > 4096 && !turns.contains_key(path) {
-            turns.clear();
-        }
-        let (tail, state) = turns.entry(path.to_path_buf()).or_insert_with(|| {
-            let st = Arc::new(Mutex::new(DshTurnState::default()));
-            (
-                Tail::new(path.to_path_buf(), Box::new(DshTurnProbe(st.clone()))),
-                st,
-            )
-        });
-        if let Err(e) = tail_file(tail, &self.probe_log, false) {
+        let entry = {
+            let mut turns = self.dsh_turns.lock();
+            if turns.len() > 4096 && !turns.contains_key(path) {
+                turns.clear();
+            }
+            turns
+                .entry(path.to_path_buf())
+                .or_insert_with(|| {
+                    let st = Arc::new(Mutex::new(DshTurnState::default()));
+                    Arc::new(Mutex::new((
+                        Tail::new(path.to_path_buf(), Box::new(DshTurnProbe(st.clone()))),
+                        st,
+                    )))
+                })
+                .clone()
+        };
+        let mut guard = entry.lock();
+        if let Err(e) = tail_file(&mut guard.0, &self.probe_log, false) {
             log::debug!("[dsh] state of {}: {e}", path.display());
         }
-        let s = state.lock().clone();
+        let s = guard.1.lock().clone();
         Some((s, since_write))
     }
 
@@ -3151,11 +3347,7 @@ impl AgentHub {
         child
     }
 
-    async fn subagent_dir(&self, id: &str) -> ApiResult<PathBuf> {
-        let s = self
-            .summary(id)
-            .await
-            .ok_or_else(|| ApiError::not_found("unknown session"))?;
+    fn subagent_dir_for(&self, s: &SessionSummary) -> ApiResult<PathBuf> {
         if s.agent != "claude_code" {
             return Err(ApiError::not_found(
                 "sub-agent transcripts exist only for Claude Code",
@@ -4166,6 +4358,7 @@ impl AgentHub {
             let mut missing_agy: HashMap<String, Instant> = HashMap::new();
             let mut full = tokio::time::interval(Duration::from_secs(4));
             let mut fast = tokio::time::interval(fallback_poll(watch.is_some()));
+            let mut last_claude_full: Option<Instant> = None;
             full.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             fast.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
@@ -4303,7 +4496,12 @@ impl AgentHub {
                 }
 
                 let changed = hub.claude.registry_changed();
-                let live = if full_tick {
+                let need_full_claude = full_tick
+                    && (watch.is_none()
+                        || changed
+                        || last_claude_full.is_none_or(|t| t.elapsed() >= Duration::from_secs(45)));
+                let live = if need_full_claude {
+                    last_claude_full = Some(Instant::now());
                     hub.claude.live_sessions().await
                 } else if changed || notified {
                     hub.claude.live_sessions_now().await
@@ -4415,7 +4613,8 @@ impl AgentHub {
             .loaded
             .lock()
             .iter()
-            .filter_map(|(id, l)| {
+            .filter_map(|(id, entry)| {
+                let l = entry.lock();
                 Some((id.clone(), l.tail.as_ref()?.path.clone(), l.dsh_liveness?))
             })
             .collect();
@@ -4425,8 +4624,8 @@ impl AgentHub {
                 continue;
             }
             if let Some(summary) = self.summary(&id).await {
-                if let Some(l) = self.loaded.lock().get_mut(&id) {
-                    l.dsh_liveness = Some(summary.liveness);
+                if let Some(entry) = self.loaded.lock().get(&id).cloned() {
+                    entry.lock().dsh_liveness = Some(summary.liveness);
                 }
                 self.bus.publish("session.upserted", json!(summary));
             }
@@ -4621,35 +4820,43 @@ impl AgentHub {
     }
 
     pub(crate) fn tail_once(&self) {
-        let mut loaded = self.loaded.lock();
-        let stale: Vec<String> = loaded
-            .iter()
-            .filter(|(_, l)| l.last_access.elapsed() > Duration::from_secs(30 * 60))
-            .map(|(k, _)| k.clone())
-            .collect();
-        for k in stale {
-            loaded.remove(&k);
-        }
+        let snapshot: Vec<(String, Arc<Mutex<Loaded>>)> = {
+            let mut loaded = self.loaded.lock();
+            let stale: Vec<String> = loaded
+                .iter()
+                .filter(|(_, entry)| {
+                    entry.lock().last_access.elapsed() > Duration::from_secs(30 * 60)
+                })
+                .map(|(k, _)| k.clone())
+                .collect();
+            for k in stale {
+                loaded.remove(&k);
+            }
+            loaded.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+        };
         let mut agy_loaded: Vec<(String, Arc<Mutex<SessionLog>>)> = Vec::new();
         let oc_db = self.oc_db();
-        for (id, l) in loaded.iter_mut() {
+        for (id, entry) in snapshot {
+            let mut l = entry.lock();
+            let log = l.log.clone();
             if let (Some(t), Some(db)) = (l.oc.as_mut(), oc_db.as_ref()) {
-                let mut lg = l.log.lock();
+                let mut lg = log.lock();
                 if let Err(e) = t.poll(db, &mut lg, true) {
                     log::debug!("[opencode] tail error: {e}");
                 }
             }
             if let Some(t) = l.tail.as_mut() {
-                if let Err(e) = tail_file(t, &l.log, true) {
+                if let Err(e) = tail_file(t, &log, true) {
                     log::debug!("[agents] tail error: {e}");
                 }
-                add_running_subagents(&t.path, &l.log, true);
+                if id.starts_with("claude:") {
+                    add_running_subagents(&t.path, &log, true);
+                }
             }
             if let Some(native) = id.strip_prefix("agy:") {
-                agy_loaded.push((native.to_string(), l.log.clone()));
+                agy_loaded.push((native.to_string(), log));
             }
         }
-        drop(loaded);
         for (native, log) in agy_loaded {
             self.sync_agy_subagents(&native, &log, true);
         }
@@ -5272,6 +5479,11 @@ pub(crate) fn export_text(lg: &SessionLog) -> String {
 /// its row) is unanswered.
 fn agent_map_state(lg: &SessionLog) -> (HashMap<String, Value>, Vec<Value>) {
     let by_id: HashMap<&str, &model::AgentEvent> = lg.iter().map(|e| (e.id.as_str(), e)).collect();
+    let by_call: HashMap<&str, &model::AgentEvent> = lg
+        .iter()
+        .filter(|e| e.kind == "tool_call")
+        .filter_map(|e| Some((e.data.get("callId")?.as_str()?, e)))
+        .collect();
     let mut waiting: std::collections::HashSet<String> = std::collections::HashSet::new();
     for e in lg.iter().filter(|e| {
         matches!(e.kind.as_str(), "approval_request" | "question")
@@ -5310,12 +5522,8 @@ fn agent_map_state(lg: &SessionLog) -> (HashMap<String, Value>, Vec<Value>) {
                 .map(|t| json!(model::preview(t, 600).0))
                 .unwrap_or(Value::Null)
         };
-        let prompt = by_id
-            .values()
-            .find(|c| {
-                c.kind == "tool_call"
-                    && c.data.get("callId").and_then(Value::as_str) == Some(call.as_str())
-            })
+        let prompt = by_call
+            .get(call.as_str())
             .and_then(|c| c.data.pointer("/input/prompt").and_then(Value::as_str))
             .map(|p| json!(model::preview(p, 2000).0))
             .unwrap_or(Value::Null);
@@ -7222,6 +7430,8 @@ mod tests {
             opencode_db: RwLock::new(None),
             oc_children: Mutex::new(None),
             loaded: Mutex::new(HashMap::new()),
+            load_locks: Mutex::new(HashMap::new()),
+            oc_sessions_cache: Mutex::new(None),
             dsh_children: Mutex::new(HashMap::new()),
             dsh_turns: Mutex::new(HashMap::new()),
             probe_log: Arc::new(Mutex::new(SessionLog::new("probe", None))),

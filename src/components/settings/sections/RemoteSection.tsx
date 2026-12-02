@@ -85,6 +85,13 @@ export function RemoteSection() {
   pairingRef.current = pairing;
   const secondsLeft = useCountdown(pairing?.expiresAt);
 
+  const refreshTakeover = useCallback(() => {
+    remoteApi
+      .takeoverStatus()
+      .then(setTakeoverState)
+      .catch(() => setTakeoverState(null));
+  }, []);
+
   const refresh = useCallback(async () => {
     try {
       const [s, d, term, a, fw] = await Promise.all([
@@ -100,10 +107,6 @@ export function RemoteSection() {
       setForwards(fw);
       setAudit(a);
       setLoadError(null);
-      remoteApi
-        .takeoverStatus()
-        .then(setTakeoverState)
-        .catch(() => setTakeoverState(null));
       setPortDraft((p) => p || String(s.config.port));
       setNameDraft((n) => n || s.config.serverName || s.serverName);
     } catch (e) {
@@ -112,10 +115,18 @@ export function RemoteSection() {
   }, []);
 
   useEffect(() => {
+    let disposed = false;
+    let debounceTimer: number | undefined;
     void refresh();
-    const id = window.setInterval(() => void refresh(), 5000);
+    refreshTakeover();
+    const id = window.setInterval(() => {
+      if (!document.hidden) {
+        void refresh();
+      }
+    }, 5000);
     let unlisten: (() => void) | undefined;
     void listen<RemoteUiEvent>(REMOTE_UI_EVENT, (event) => {
+      if (disposed) return;
       const { topic, data } = event.payload;
       if (topic === "device.paired" && pairingRef.current) {
         setPaired({
@@ -124,15 +135,31 @@ export function RemoteSection() {
         });
         setPairing(null);
       }
-      void refresh();
+      // High-frequency session status pushes do not affect the Remote settings tables.
+      if (topic === "session.upserted") return;
+      if (debounceTimer !== undefined) {
+        window.clearTimeout(debounceTimer);
+      }
+      debounceTimer = window.setTimeout(() => {
+        debounceTimer = undefined;
+        if (!disposed) void refresh();
+      }, 250);
     }).then((u) => {
-      unlisten = u;
+      if (disposed) {
+        u();
+      } else {
+        unlisten = u;
+      }
     });
     return () => {
+      disposed = true;
       window.clearInterval(id);
+      if (debounceTimer !== undefined) {
+        window.clearTimeout(debounceTimer);
+      }
       unlisten?.();
     };
-  }, [refresh]);
+  }, [refresh, refreshTakeover]);
 
   const save = async (patch: Partial<RemoteStatus["config"]>) => {
     if (!status) return;
@@ -229,7 +256,10 @@ export function RemoteSection() {
           <Button
             variant="neutral"
             size="compact"
-            onClick={() => void refresh()}
+            onClick={() => {
+              void refresh();
+              refreshTakeover();
+            }}
           >
             <RefreshCw className="mr-1.5 h-3.5 w-3.5" />
             {t("remote.refresh")}

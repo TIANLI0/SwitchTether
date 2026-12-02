@@ -63,7 +63,16 @@ async fn remote(
         model: None,
     };
     if ctx.backend.available() {
-        match ctx.backend.usage_hours(q.clone()).await {
+        let hours_fut = ctx.backend.usage_hours(q.clone());
+        let sessions_fut = async {
+            if ids.is_empty() {
+                None
+            } else {
+                Some(ctx.backend.usage_sessions(q).await)
+            }
+        };
+        let (hours_res, sessions_res) = tokio::join!(hours_fut, sessions_fut);
+        match hours_res {
             Ok(raw) => {
                 let rows: Vec<crate::stats::AgentHour> =
                     serde_json::from_value(raw).unwrap_or_default();
@@ -71,15 +80,14 @@ async fn remote(
             }
             Err(e) => log::debug!("[remote] stats: agent hours unavailable: {e}"),
         }
-    }
-    if !ids.is_empty() && ctx.backend.available() {
-        match ctx.backend.usage_sessions(q).await {
-            Ok(raw) => {
+        match sessions_res {
+            Some(Ok(raw)) => {
                 let rows: Vec<crate::usage_projects::SessionUsageRow> =
                     serde_json::from_value(raw).unwrap_or_default();
                 view.cost = Some(crate::stats::phone_cost(&rows, &ids));
             }
-            Err(e) => log::warn!("[remote] stats: usage unavailable: {e}"),
+            Some(Err(e)) => log::warn!("[remote] stats: usage unavailable: {e}"),
+            None => view.cost = Some(Default::default()),
         }
     } else if ids.is_empty() {
         view.cost = Some(Default::default());

@@ -863,7 +863,8 @@ impl AgentHub {
                 self.loaded
                     .lock()
                     .get(&d.parent_session_id)
-                    .map(|l| l.log.clone())
+                    .cloned()
+                    .map(|entry| entry.lock().log.clone())
             });
         if let Some(log) = log {
             log.lock().upsert(d.event(), true);

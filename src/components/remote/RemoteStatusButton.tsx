@@ -1,13 +1,24 @@
+import { useEffect, useRef } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Smartphone } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import { HoverTip } from "@/components/ui/hover-tip";
 import { useTauriEvent } from "@/hooks/useTauriEvent";
-import { remoteApi, REMOTE_UI_EVENT } from "@/lib/api/remote";
+import {
+  remoteApi,
+  REMOTE_UI_EVENT,
+  type RemoteUiEvent,
+} from "@/lib/api/remote";
 import { cn } from "@/lib/utils";
 
 const REMOTE_STATUS_KEY = ["switchtether", "remote", "status"] as const;
+const STATUS_TOPICS = new Set([
+  "device.paired",
+  "device.revoked",
+  "terminal.created",
+  "terminal.exited",
+]);
 
 /**
  * SwitchTether: compact Remote entry for the home page header. Shows whether the
@@ -16,6 +27,7 @@ const REMOTE_STATUS_KEY = ["switchtether", "remote", "status"] as const;
 export function RemoteStatusButton({ onOpen }: { onOpen: () => void }) {
   const { t } = useTranslation();
   const queryClient = useQueryClient();
+  const debounceRef = useRef<number | undefined>(undefined);
   const { data: status, isError } = useQuery({
     queryKey: REMOTE_STATUS_KEY,
     queryFn: () => remoteApi.status(),
@@ -24,8 +36,23 @@ export function RemoteStatusButton({ onOpen }: { onOpen: () => void }) {
     retryDelay: 2000,
     refetchInterval: 15_000,
   });
-  useTauriEvent(REMOTE_UI_EVENT, () => {
-    void queryClient.invalidateQueries({ queryKey: REMOTE_STATUS_KEY });
+  useEffect(
+    () => () => {
+      if (debounceRef.current !== undefined) {
+        window.clearTimeout(debounceRef.current);
+      }
+    },
+    [],
+  );
+  useTauriEvent<RemoteUiEvent>(REMOTE_UI_EVENT, (payload) => {
+    if (payload?.topic && !STATUS_TOPICS.has(payload.topic)) return;
+    if (debounceRef.current !== undefined) {
+      window.clearTimeout(debounceRef.current);
+    }
+    debounceRef.current = window.setTimeout(() => {
+      debounceRef.current = undefined;
+      void queryClient.invalidateQueries({ queryKey: REMOTE_STATUS_KEY });
+    }, 300);
   });
 
   const state = !status

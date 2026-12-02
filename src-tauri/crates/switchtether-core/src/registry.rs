@@ -144,6 +144,8 @@ impl Registry {
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;
+             PRAGMA synchronous=NORMAL;
+             PRAGMA temp_store=MEMORY;
              PRAGMA foreign_keys=ON;
              CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS devices(
@@ -180,6 +182,7 @@ impl Registry {
                 completed_at INTEGER,
                 PRIMARY KEY(device_id, command_id)
              );
+             CREATE INDEX IF NOT EXISTS commands_created_at ON commands(created_at);
              CREATE TABLE IF NOT EXISTS push_subscriptions(
                 device_id TEXT PRIMARY KEY,
                 endpoint TEXT NOT NULL,
@@ -207,7 +210,8 @@ impl Registry {
                 first_ms INTEGER NOT NULL,
                 last_ms INTEGER NOT NULL,
                 PRIMARY KEY(session_id, device_id)
-             );",
+             );
+             CREATE INDEX IF NOT EXISTS stats_sessions_last_ms ON stats_sessions(last_ms);",
         )?;
         let version: Option<String> = conn
             .query_row(
@@ -319,6 +323,16 @@ impl Registry {
     /// Active (non-revoked) device for a TLS client fingerprint.
     pub fn device_by_fingerprint(&self, fp: &str) -> Option<DeviceRecord> {
         self.by_fp.read().get(fp).cloned()
+    }
+
+    /// Zero-allocation check whether `fp` belongs to an active (non-revoked) device.
+    pub fn is_active_fingerprint(&self, fp: &str) -> bool {
+        self.by_fp.read().contains_key(fp)
+    }
+
+    /// Number of currently paired, non-revoked devices (served from the in-memory cache).
+    pub fn active_device_count(&self) -> usize {
+        self.by_fp.read().len()
     }
 
     pub fn is_revoked_fingerprint(&self, fp: &str) -> bool {
@@ -559,22 +573,55 @@ impl Registry {
         if value == 0 {
             return;
         }
-        let c = self.conn.lock();
-        let res = c
-            .execute(
+        let mut c = self.conn.lock();
+        let res = (|| -> rusqlite::Result<()> {
+            let tx = c.transaction()?;
+            tx.prepare_cached(
                 "INSERT INTO stats_daily(day,device_id,metric,value) VALUES(?1,?2,?3,?4)
                  ON CONFLICT(day,device_id,metric) DO UPDATE SET value=value+excluded.value",
-                params![day, device_id, metric, value],
-            )
-            .and_then(|_| {
-                c.execute(
-                    "INSERT INTO stats_hourly(day,hour,metric,value) VALUES(?1,?2,?3,?4)
-                     ON CONFLICT(day,hour,metric) DO UPDATE SET value=value+excluded.value",
-                    params![day, hour, metric, value],
-                )
-            });
+            )?
+            .execute(params![day, device_id, metric, value])?;
+            tx.prepare_cached(
+                "INSERT INTO stats_hourly(day,hour,metric,value) VALUES(?1,?2,?3,?4)
+                 ON CONFLICT(day,hour,metric) DO UPDATE SET value=value+excluded.value",
+            )?
+            .execute(params![day, hour, metric, value])?;
+            tx.commit()
+        })();
         if let Err(e) = res {
             log::warn!("[remote] stats write failed: {e}");
+        }
+    }
+
+    /// Adds a batch of `(day, hour, device_id, metric, value)` counters in a single transaction.
+    pub fn stats_add_batch(&self, rows: &[(String, u32, &str, &str, i64)]) {
+        if rows.is_empty() {
+            return;
+        }
+        let mut c = self.conn.lock();
+        let res = (|| -> rusqlite::Result<()> {
+            let tx = c.transaction()?;
+            {
+                let mut daily = tx.prepare_cached(
+                    "INSERT INTO stats_daily(day,device_id,metric,value) VALUES(?1,?2,?3,?4)
+                     ON CONFLICT(day,device_id,metric) DO UPDATE SET value=value+excluded.value",
+                )?;
+                let mut hourly = tx.prepare_cached(
+                    "INSERT INTO stats_hourly(day,hour,metric,value) VALUES(?1,?2,?3,?4)
+                     ON CONFLICT(day,hour,metric) DO UPDATE SET value=value+excluded.value",
+                )?;
+                for (day, hour, device_id, metric, value) in rows {
+                    if *value == 0 {
+                        continue;
+                    }
+                    daily.execute(params![day, device_id, metric, value])?;
+                    hourly.execute(params![day, hour, metric, value])?;
+                }
+            }
+            tx.commit()
+        })();
+        if let Err(e) = res {
+            log::warn!("[remote] stats batch write failed: {e}");
         }
     }
 

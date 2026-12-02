@@ -123,29 +123,374 @@ fn scan_cached(cache: &utils::FileParseCache, root: &Path) -> Vec<SessionMeta> {
     )
 }
 
+// SwitchTether: lightweight typed metadata scan avoids building full SessionBlock/Value trees
+// for every assistant response and tool output during directory scans. docs/UPSTREAM_SYNC.md
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum OptStr {
+    Str(String),
+    Other(serde::de::IgnoredAny),
+}
+
+impl OptStr {
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::Str(s) => Some(s.as_str()),
+            Self::Other(_) => None,
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum OptI64 {
+    Int(i64),
+    Other(serde::de::IgnoredAny),
+}
+
+impl OptI64 {
+    fn as_i64(&self) -> Option<i64> {
+        match self {
+            Self::Int(n) => Some(*n),
+            Self::Other(_) => None,
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum SurfaceOp {
+    Obj {
+        #[serde(default)]
+        op: Option<OptStr>,
+    },
+    Other(serde::de::IgnoredAny),
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum OptSource {
+    Obj {
+        #[serde(default)]
+        kind: Option<OptStr>,
+    },
+    Other(serde::de::IgnoredAny),
+}
+
+struct IsString(bool);
+
+impl<'de> serde::Deserialize<'de> for IsString {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = IsString;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(IsString(true))
+            }
+
+            fn visit_borrowed_str<E>(self, _: &'de str) -> Result<Self::Value, E> {
+                Ok(IsString(true))
+            }
+
+            fn visit_string<E>(self, _: String) -> Result<Self::Value, E> {
+                Ok(IsString(true))
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(IsString(false))
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(IsString(false))
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(IsString(false))
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(IsString(false))
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(IsString(false))
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(IsString(false))
+            }
+
+            fn visit_some<D2: serde::Deserializer<'de>>(
+                self,
+                d: D2,
+            ) -> Result<Self::Value, D2::Error> {
+                <serde::de::IgnoredAny as serde::Deserialize>::deserialize(d)?;
+                Ok(IsString(false))
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(IsString(false))
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(IsString(false))
+            }
+        }
+        d.deserialize_any(Visitor)
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct MetaHeader {
+    #[serde(rename = "type", default)]
+    kind: Option<OptStr>,
+    #[serde(default)]
+    id: Option<OptStr>,
+    #[serde(default)]
+    cwd: Option<OptStr>,
+    #[serde(rename = "createdAt", default)]
+    created_at: Option<OptI64>,
+}
+
+#[derive(serde::Deserialize)]
+struct UserContentPart {
+    #[serde(rename = "type", default)]
+    kind: Option<OptStr>,
+    #[serde(default)]
+    text: Option<OptStr>,
+    #[serde(default)]
+    name: Option<OptStr>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum UserContent {
+    Parts(Vec<UserContentPart>),
+    Other(serde::de::IgnoredAny),
+}
+
+#[derive(serde::Deserialize)]
+struct AssistantContentPart {
+    #[serde(rename = "type", default)]
+    kind: Option<OptStr>,
+    #[serde(default)]
+    text: Option<IsString>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum AssistantContent {
+    Parts(Vec<AssistantContentPart>),
+    Other(serde::de::IgnoredAny),
+}
+
+#[derive(serde::Deserialize)]
+struct MetaMessage {
+    #[serde(default)]
+    id: Option<OptStr>,
+    #[serde(default)]
+    content: Option<AssistantContent>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum OptMetaMessage {
+    Obj(MetaMessage),
+    Other(serde::de::IgnoredAny),
+}
+
+#[derive(serde::Deserialize)]
+struct MetaData {
+    #[serde(default)]
+    id: Option<OptStr>,
+    #[serde(default)]
+    source: Option<OptSource>,
+    #[serde(default)]
+    content: Option<UserContent>,
+    #[serde(default)]
+    message: Option<OptMetaMessage>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum OptMetaData {
+    Obj(MetaData),
+    Other(serde::de::IgnoredAny),
+}
+
+#[derive(serde::Deserialize)]
+struct MetaRecord {
+    #[serde(rename = "type", default)]
+    kind: Option<OptStr>,
+    #[serde(default)]
+    time: Option<OptI64>,
+    #[serde(rename = "surfaceOp", default)]
+    surface_op: Option<SurfaceOp>,
+    #[serde(default)]
+    data: Option<OptMetaData>,
+}
+
 fn session_meta(path: &Path, data: &[u8]) -> Option<SessionMeta> {
     let mut lines = data.split(|byte| *byte == b'\n');
-    let header: Value = serde_json::from_slice(lines.next()?).ok()?;
-    if !matches!(header["type"].as_str(), Some("session" | "header")) {
+    let header: MetaHeader = serde_json::from_slice(lines.next()?).ok()?;
+    if !matches!(
+        header.kind.as_ref().and_then(OptStr::as_str),
+        Some("session" | "header")
+    ) {
         return None;
     }
-    let id = header["id"]
-        .as_str()
+    let id = header
+        .id
+        .as_ref()
+        .and_then(OptStr::as_str)
         .filter(|id| !id.is_empty())?
         .to_string();
-    let messages = parse_messages(data).ok()?;
-    let title = messages
-        .iter()
-        .find(|message| message.role == "user" && !message.injected)
-        .map(|message| utils::truncate_summary(&message.content, utils::TITLE_MAX_CHARS));
+
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut title: Option<String> = None;
+    let mut last_active_at: Option<i64> = None;
+
+    for line in data.split_inclusive(|byte| *byte == b'\n') {
+        if !line.ends_with(b"\n") {
+            break;
+        }
+        let record: MetaRecord = serde_json::from_slice(line).ok()?;
+        if matches!(
+            record.surface_op,
+            Some(SurfaceOp::Obj { op: Some(ref op) }) if op.as_str() == Some("replace")
+        ) {
+            continue;
+        }
+        let kind = record.kind.as_ref().and_then(OptStr::as_str).unwrap_or("");
+        let data_obj = match record.data {
+            Some(OptMetaData::Obj(ref d)) => Some(d),
+            _ => None,
+        };
+        let has_block = match kind {
+            "user/message" => {
+                let id = data_obj
+                    .and_then(|d| d.id.as_ref())
+                    .and_then(OptStr::as_str);
+                if let Some(id) = id {
+                    if !seen.insert(id.to_string()) {
+                        continue;
+                    }
+                }
+                let parts = match data_obj.and_then(|d| d.content.as_ref()) {
+                    Some(UserContent::Parts(parts)) => parts.as_slice(),
+                    _ => &[],
+                };
+                let mut any_block = false;
+                let injected = matches!(
+                    data_obj.and_then(|d| d.source.as_ref()),
+                    Some(OptSource::Obj { kind: Some(k) }) if k.as_str().is_some_and(|s| s != "user")
+                );
+                let mut text_parts: Vec<String> = Vec::new();
+                for part in parts {
+                    match part.kind.as_ref().and_then(OptStr::as_str) {
+                        Some("text") => {
+                            if let Some(text) = part.text.as_ref().and_then(OptStr::as_str) {
+                                any_block = true;
+                                if title.is_none() && !injected && !text.trim().is_empty() {
+                                    text_parts.push(text.to_string());
+                                }
+                            }
+                        }
+                        Some("thinking" | "reasoning") => {
+                            any_block = true;
+                        }
+                        Some("tool-call") => {
+                            any_block = true;
+                            if title.is_none() && !injected {
+                                let name = part
+                                    .name
+                                    .as_ref()
+                                    .and_then(OptStr::as_str)
+                                    .unwrap_or_default();
+                                text_parts.push(format!("[Tool: {name}]"));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if any_block && title.is_none() && !injected {
+                    let projected = text_parts.join("\n\n");
+                    title = Some(utils::truncate_summary(&projected, utils::TITLE_MAX_CHARS));
+                }
+                any_block
+            }
+            "assistant/message" => {
+                let msg = match data_obj.and_then(|d| d.message.as_ref()) {
+                    Some(OptMetaMessage::Obj(m)) => Some(m),
+                    _ => None,
+                };
+                if let Some(id) = msg.and_then(|m| m.id.as_ref()).and_then(OptStr::as_str) {
+                    if !seen.insert(id.to_string()) {
+                        continue;
+                    }
+                }
+                let parts = match msg.and_then(|m| m.content.as_ref()) {
+                    Some(AssistantContent::Parts(parts)) => parts.as_slice(),
+                    _ => &[],
+                };
+                parts
+                    .iter()
+                    .any(|part| match part.kind.as_ref().and_then(OptStr::as_str) {
+                        Some("text") => matches!(part.text, Some(IsString(true))),
+                        Some("thinking" | "reasoning" | "tool-call") => true,
+                        _ => false,
+                    })
+            }
+            "tool/result" => {
+                let msg = match data_obj.and_then(|d| d.message.as_ref()) {
+                    Some(OptMetaMessage::Obj(m)) => Some(m),
+                    _ => None,
+                };
+                if let Some(id) = msg.and_then(|m| m.id.as_ref()).and_then(OptStr::as_str) {
+                    if !seen.insert(id.to_string()) {
+                        continue;
+                    }
+                }
+                true
+            }
+            _ => continue,
+        };
+        if !has_block {
+            continue;
+        }
+        if let Some(ts) = record.time.as_ref().and_then(OptI64::as_i64) {
+            last_active_at = Some(last_active_at.map_or(ts, |prev| prev.max(ts)));
+        }
+    }
+
     Some(SessionMeta {
         provider_id: "dsh".into(),
         session_id: id,
         title,
         summary: None,
-        project_dir: header["cwd"].as_str().map(str::to_string),
-        created_at: header["createdAt"].as_i64(),
-        last_active_at: messages.iter().filter_map(|message| message.ts).max(),
+        project_dir: header
+            .cwd
+            .as_ref()
+            .and_then(OptStr::as_str)
+            .map(str::to_string),
+        created_at: header.created_at.as_ref().and_then(OptI64::as_i64),
+        last_active_at,
         source_path: Some(path.to_string_lossy().into_owned()),
         resume_command: None,
     })

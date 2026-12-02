@@ -303,7 +303,7 @@ pub struct UploadView {
 
 pub struct FileService {
     write_locks: Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>,
-    uploads: Mutex<HashMap<String, UploadSession>>,
+    uploads: Mutex<HashMap<String, Arc<Mutex<UploadSession>>>>,
 }
 
 impl Default for FileService {
@@ -440,11 +440,7 @@ impl FileService {
                 path: path.to_string_lossy().into_owned(),
             });
         }
-        entries.sort_by(|a, b| {
-            (a.kind != "dir")
-                .cmp(&(b.kind != "dir"))
-                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-        });
+        entries.sort_by_cached_key(|e| (e.kind != "dir", e.name.to_lowercase()));
         Ok(Listing {
             parent: dir.parent().map(|p| p.to_string_lossy().into_owned()),
             path: dir.to_string_lossy().into_owned(),
@@ -661,27 +657,35 @@ impl FileService {
             &id[..8]
         ));
         std::fs::File::create(&temp)?;
-        let mut ups = self.uploads.lock();
-        ups.retain(|_, u| {
-            let keep = u.created.elapsed() < Duration::from_secs(3600);
-            if !keep {
-                let _ = std::fs::remove_file(&u.temp_path);
-            }
-            keep
-        });
-        ups.insert(
-            id.clone(),
-            UploadSession {
-                device_id: device_id.to_string(),
-                final_path: path.clone(),
-                temp_path: temp,
-                size,
-                received: 0,
-                sha256,
-                overwrite,
-                created: Instant::now(),
-            },
-        );
+        let expired_paths: Vec<PathBuf> = {
+            let mut ups = self.uploads.lock();
+            let mut stale = Vec::new();
+            ups.retain(|_, u| {
+                let guard = u.lock();
+                let keep = guard.created.elapsed() < Duration::from_secs(3600);
+                if !keep {
+                    stale.push(guard.temp_path.clone());
+                }
+                keep
+            });
+            ups.insert(
+                id.clone(),
+                Arc::new(Mutex::new(UploadSession {
+                    device_id: device_id.to_string(),
+                    final_path: path.clone(),
+                    temp_path: temp,
+                    size,
+                    received: 0,
+                    sha256,
+                    overwrite,
+                    created: Instant::now(),
+                })),
+            );
+            stale
+        };
+        for p in expired_paths {
+            let _ = std::fs::remove_file(p);
+        }
         Ok(UploadView {
             upload_id: id,
             path: path.to_string_lossy().into_owned(),
@@ -699,59 +703,85 @@ impl FileService {
         data: &[u8],
     ) -> Result<UploadView, FsError> {
         use std::io::{Seek, SeekFrom, Write};
-        let mut ups = self.uploads.lock();
-        let u = ups
-            .get_mut(upload_id)
-            .filter(|u| u.device_id == device_id)
+        let entry = self
+            .uploads
+            .lock()
+            .get(upload_id)
+            .cloned()
             .ok_or_else(|| FsError::Invalid("unknown upload".into()))?;
-        if offset != u.received {
-            return Err(FsError::Invalid(format!("expected offset {}", u.received)));
-        }
-        if offset + data.len() as u64 > u.size {
-            return Err(FsError::TooLarge);
-        }
-        let mut f = std::fs::OpenOptions::new().write(true).open(&u.temp_path)?;
-        f.seek(SeekFrom::Start(offset))?;
-        f.write_all(data)?;
-        u.received += data.len() as u64;
-        let mut view = UploadView {
-            upload_id: upload_id.to_string(),
-            path: u.final_path.to_string_lossy().into_owned(),
-            size: u.size,
-            received: u.received,
-            complete: false,
+        let (mut view, finalize) = {
+            let mut u = entry.lock();
+            if u.device_id != device_id {
+                return Err(FsError::Invalid("unknown upload".into()));
+            }
+            if offset != u.received {
+                return Err(FsError::Invalid(format!("expected offset {}", u.received)));
+            }
+            if offset + data.len() as u64 > u.size {
+                return Err(FsError::TooLarge);
+            }
+            let mut f = std::fs::OpenOptions::new().write(true).open(&u.temp_path)?;
+            f.seek(SeekFrom::Start(offset))?;
+            f.write_all(data)?;
+            u.received += data.len() as u64;
+            let view = UploadView {
+                upload_id: upload_id.to_string(),
+                path: u.final_path.to_string_lossy().into_owned(),
+                size: u.size,
+                received: u.received,
+                complete: false,
+            };
+            let finalize = if u.received == u.size {
+                f.sync_all()?;
+                Some((
+                    u.temp_path.clone(),
+                    u.final_path.clone(),
+                    u.sha256.clone(),
+                    u.overwrite,
+                ))
+            } else {
+                None
+            };
+            (view, finalize)
         };
-        if u.received == u.size {
-            f.sync_all()?;
-            drop(f);
-            let u = ups.remove(upload_id).expect("present");
-            if let Some(expected) = &u.sha256 {
-                let actual = hash_file(&u.temp_path)?;
+        if let Some((temp_path, final_path, sha256, overwrite)) = finalize {
+            self.uploads.lock().remove(upload_id);
+            if let Some(expected) = &sha256 {
+                let actual = hash_file(&temp_path)?;
                 if !actual.eq_ignore_ascii_case(expected) {
-                    let _ = std::fs::remove_file(&u.temp_path);
+                    let _ = std::fs::remove_file(&temp_path);
                     return Err(FsError::Invalid("checksum mismatch".into()));
                 }
             }
-            if u.final_path.exists() && !u.overwrite {
-                let _ = std::fs::remove_file(&u.temp_path);
+            if final_path.exists() && !overwrite {
+                let _ = std::fs::remove_file(&temp_path);
                 return Err(FsError::Conflict {
-                    current_sha256: hash_file(&u.final_path).ok(),
+                    current_sha256: hash_file(&final_path).ok(),
                     current_text: None,
-                    suggested_copy: conflict_copy_name(&u.final_path),
+                    suggested_copy: conflict_copy_name(&final_path),
                 });
             }
-            std::fs::rename(&u.temp_path, &u.final_path)?;
+            std::fs::rename(&temp_path, &final_path)?;
             view.complete = true;
         }
         Ok(view)
     }
 
     pub fn cancel_upload(&self, device_id: &str, upload_id: &str) {
-        let mut ups = self.uploads.lock();
-        if ups.get(upload_id).is_some_and(|u| u.device_id == device_id) {
-            if let Some(u) = ups.remove(upload_id) {
-                let _ = std::fs::remove_file(u.temp_path);
+        let removed = {
+            let mut ups = self.uploads.lock();
+            let owned = ups
+                .get(upload_id)
+                .is_some_and(|u| u.lock().device_id == device_id);
+            if owned {
+                ups.remove(upload_id)
+            } else {
+                None
             }
+        };
+        if let Some(u) = removed {
+            let temp = u.lock().temp_path.clone();
+            let _ = std::fs::remove_file(temp);
         }
     }
 }

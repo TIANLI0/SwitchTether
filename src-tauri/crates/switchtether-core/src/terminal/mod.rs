@@ -60,8 +60,13 @@ fn is_posix_login_capable(path: &str) -> bool {
     )
 }
 
-/// Shells available on this desktop, default first.
+/// Shells available on this desktop, default first (probed once and cached).
 pub fn available_shells() -> Vec<ShellInfo> {
+    static SHELLS: std::sync::OnceLock<Vec<ShellInfo>> = std::sync::OnceLock::new();
+    SHELLS.get_or_init(probe_available_shells).clone()
+}
+
+fn probe_available_shells() -> Vec<ShellInfo> {
     let mut out = Vec::new();
     let mut push = |id: &str, name: &str, path: PathBuf| {
         if !out.iter().any(|s: &ShellInfo| s.id == id) {

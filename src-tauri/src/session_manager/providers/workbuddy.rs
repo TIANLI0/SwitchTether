@@ -27,8 +27,13 @@ use super::blocks::{
     ToolSource,
 };
 use super::utils::{
-    for_each_jsonl_value, parse_timestamp_to_ms, truncate_summary, TITLE_MAX_CHARS,
+    for_each_jsonl_value, parse_timestamp_to_ms, truncate_summary, FileParseCache, ScanStatus,
+    TITLE_MAX_CHARS,
 };
+
+// SwitchTether: cache parsed WorkBuddy session metadata across scans. docs/UPSTREAM_SYNC.md
+static PARSE_CACHE: std::sync::LazyLock<FileParseCache> =
+    std::sync::LazyLock::new(FileParseCache::new);
 
 pub(crate) fn projects_dir() -> PathBuf {
     crate::workbuddy_config::data_dir().join("projects")
@@ -39,7 +44,7 @@ pub(crate) fn session_roots() -> Vec<PathBuf> {
 }
 
 pub fn scan_sessions() -> Vec<SessionMeta> {
-    scan(&projects_dir())
+    scan_cached(&PARSE_CACHE, &projects_dir())
 }
 
 /// 每个项目目录下的顶层 `*.jsonl`（子目录里的子代理记录不是独立会话）。
@@ -101,11 +106,17 @@ pub(crate) fn usage_files(projects: &Path) -> Vec<(PathBuf, Option<String>)> {
     files
 }
 
+#[cfg(test)]
 fn scan(projects: &Path) -> Vec<SessionMeta> {
-    session_files(projects)
-        .iter()
-        .filter_map(|path| parse_session(path))
-        .collect()
+    scan_cached(&FileParseCache::new(), projects)
+}
+
+fn scan_cached(cache: &FileParseCache, projects: &Path) -> Vec<SessionMeta> {
+    cache.scan_with_status(
+        session_files(projects),
+        parse_session_io,
+        &mut ScanStatus::default(),
+    )
 }
 
 fn kind(record: &Value) -> &str {
@@ -154,7 +165,7 @@ fn user_prompt(record: &Value) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
-fn parse_session(path: &Path) -> Option<SessionMeta> {
+fn parse_session_io(path: &Path) -> std::io::Result<Option<SessionMeta>> {
     let mut session_id = None;
     let mut project_dir = None;
     let mut prompt = None;
@@ -195,16 +206,20 @@ fn parse_session(path: &Path) -> Option<SessionMeta> {
         }
         Ok(())
     })
-    .ok()?;
+    .map_err(std::io::Error::other)?;
     // 没有真实提问的会话（刚开就关的）只是噪音。
-    let prompt = prompt?;
-    let session_id = session_id.or_else(|| {
+    let Some(prompt) = prompt else {
+        return Ok(None);
+    };
+    let Some(session_id) = session_id.or_else(|| {
         path.file_stem()
             .and_then(|stem| stem.to_str())
             .map(str::to_string)
-    })?;
+    }) else {
+        return Ok(None);
+    };
     let title = title.unwrap_or_else(|| prompt.lines().next().unwrap_or_default().to_string());
-    Some(SessionMeta {
+    Ok(Some(SessionMeta {
         provider_id: "workbuddy".into(),
         session_id,
         title: Some(truncate_summary(&title, TITLE_MAX_CHARS)),
@@ -214,7 +229,7 @@ fn parse_session(path: &Path) -> Option<SessionMeta> {
         last_active_at,
         source_path: Some(path.to_string_lossy().into_owned()),
         resume_command: None,
-    })
+    }))
 }
 
 /// assistant 消息的用量口径，会话阅读器和用量导入共用。

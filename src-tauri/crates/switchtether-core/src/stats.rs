@@ -180,9 +180,12 @@ impl StatsTracker {
     }
 
     fn add_time(&self, device_id: &str, metric: &str, start_ms: i64, end_ms: i64) {
-        for (day, hour, ms) in split_by_hour(start_ms, end_ms) {
-            self.registry.stats_add(&day, hour, device_id, metric, ms);
-        }
+        let parts = split_by_hour(start_ms, end_ms);
+        let batch: Vec<(String, u32, &str, &str, i64)> = parts
+            .into_iter()
+            .map(|(day, hour, ms)| (day, hour, device_id, metric, ms))
+            .collect();
+        self.registry.stats_add_batch(&batch);
     }
 
     /// A phone started (or continued) a session; `prompt` when it also sent the first message.
@@ -238,15 +241,19 @@ impl StatsTracker {
         iv.sort_unstable();
         let mut total = 0;
         let mut covered = i64::MIN;
+        let mut batch: Vec<(String, u32, &str, &str, i64)> = Vec::new();
         for (s, e) in iv {
             let s = s.max(covered);
             if e <= s {
                 continue;
             }
-            self.add_time(device_id, M_FOREGROUND_MS, s, e);
+            for (day, hour, ms) in split_by_hour(s, e) {
+                batch.push((day, hour, device_id, M_FOREGROUND_MS, ms));
+            }
             total += e - s;
             covered = e;
         }
+        self.registry.stats_add_batch(&batch);
         total
     }
 
@@ -274,18 +281,17 @@ impl StatsTracker {
         t.last_change_ms = now;
     }
 
-    /// Adds the stretch the agent is working on now, up to `now`.
-    fn close(&self, t: &mut Turn, now: i64) {
-        if let Some(s) = t.open_since.take() {
-            let end = now.min(s + MAX_SEGMENT_MS);
-            if end > s {
-                self.add_time(&t.device_id, M_TASK_MS, s, end);
-            }
-        }
+    /// Takes the open stretch up to `now` without performing DB I/O (callers write outside locks).
+    fn take_open_segment(t: &mut Turn, now: i64) -> Option<(String, i64, i64)> {
+        let s = t.open_since.take()?;
+        let end = now.min(s + MAX_SEGMENT_MS);
+        (end > s).then(|| (t.device_id.clone(), s, end))
     }
 
     fn finish(&self, id: &str, mut t: Turn, end: i64) {
-        self.close(&mut t, end);
+        if let Some((dev, s, e)) = Self::take_open_segment(&mut t, end) {
+            self.add_time(&dev, M_TASK_MS, s, e);
+        }
         self.registry.stats_touch_session(id, &t.device_id, end);
     }
 
@@ -306,65 +312,81 @@ impl StatsTracker {
                 st.insert(id.to_string(), status.to_string());
             }
         }
-        let mut turns = self.turns.lock();
-        let Some(t) = turns.get_mut(id) else {
-            return;
-        };
-        let finished = match topic {
-            "session.removed" => true,
-            "session.upserted" => {
-                let ended = data.get("liveness").and_then(Value::as_str) == Some("ended");
-                match status {
-                    _ if ended => true,
-                    "busy" => {
-                        t.seen_active = true;
-                        t.idle_since = None;
-                        t.open_since.get_or_insert(now);
-                        t.last_change_ms = now;
-                        false
+        let mut waiting_segment: Option<(String, i64, i64)> = None;
+        let finished_turn: Option<Turn> = {
+            let mut turns = self.turns.lock();
+            let Some(t) = turns.get_mut(id) else {
+                return;
+            };
+            let finished = match topic {
+                "session.removed" => true,
+                "session.upserted" => {
+                    let ended = data.get("liveness").and_then(Value::as_str) == Some("ended");
+                    match status {
+                        _ if ended => true,
+                        "busy" => {
+                            t.seen_active = true;
+                            t.idle_since = None;
+                            t.open_since.get_or_insert(now);
+                            t.last_change_ms = now;
+                            false
+                        }
+                        "waiting" => {
+                            t.seen_active = true;
+                            t.idle_since = None;
+                            waiting_segment = Self::take_open_segment(t, now);
+                            t.last_change_ms = now;
+                            false
+                        }
+                        // A status from before the agent picked the message up; the sweep ends the
+                        // turn if nothing else follows.
+                        _ if !t.seen_active && now - t.sent_ms < START_GRACE_MS => {
+                            t.idle_since.get_or_insert(now);
+                            false
+                        }
+                        _ => true,
                     }
-                    "waiting" => {
-                        t.seen_active = true;
-                        t.idle_since = None;
-                        self.close(t, now);
-                        t.last_change_ms = now;
-                        false
-                    }
-                    // A status from before the agent picked the message up; the sweep ends the
-                    // turn if nothing else follows.
-                    _ if !t.seen_active && now - t.sent_ms < START_GRACE_MS => {
-                        t.idle_since.get_or_insert(now);
-                        false
-                    }
-                    _ => true,
                 }
+                _ => false,
+            };
+            if finished {
+                turns.remove(id)
+            } else {
+                None
             }
-            _ => false,
         };
-        if finished {
-            if let Some(t) = turns.remove(id) {
-                self.finish(id, t, now);
-            }
+        if let Some((dev, s, e)) = waiting_segment {
+            self.add_time(&dev, M_TASK_MS, s, e);
+        }
+        if let Some(t) = finished_turn {
+            self.finish(id, t, now);
         }
     }
 
     /// Ends turns that stayed idle through the grace period after the message (the agent answered
     /// before any `busy` was seen), and forgets turns without news for a day.
     pub fn sweep(&self, now: i64) {
-        let mut turns = self.turns.lock();
-        let done: Vec<String> = turns
-            .iter()
-            .filter(|(_, t)| {
-                (!t.seen_active && t.idle_since.is_some() && now - t.sent_ms >= START_GRACE_MS)
-                    || now - t.last_change_ms >= STALE_TURN_MS
-            })
-            .map(|(k, _)| k.clone())
-            .collect();
-        for id in done {
-            if let Some(t) = turns.remove(&id) {
-                let end = t.idle_since.unwrap_or(now).min(now);
-                self.finish(&id, t, end);
-            }
+        let finished: Vec<(String, Turn, i64)> = {
+            let mut turns = self.turns.lock();
+            let done: Vec<String> = turns
+                .iter()
+                .filter(|(_, t)| {
+                    (!t.seen_active && t.idle_since.is_some() && now - t.sent_ms >= START_GRACE_MS)
+                        || now - t.last_change_ms >= STALE_TURN_MS
+                })
+                .map(|(k, _)| k.clone())
+                .collect();
+            done.into_iter()
+                .filter_map(|id| {
+                    turns.remove(&id).map(|t| {
+                        let end = t.idle_since.unwrap_or(now).min(now);
+                        (id, t, end)
+                    })
+                })
+                .collect()
+        };
+        for (id, t, end) in finished {
+            self.finish(&id, t, end);
         }
     }
 

@@ -95,7 +95,18 @@ fn color(c: vt100::Color) -> Option<String> {
 }
 
 fn row_line(screen: &vt100::Screen, row: u16, cols: u16) -> Line {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct CellStyle {
+        fg: vt100::Color,
+        bg: vt100::Color,
+        b: bool,
+        i: bool,
+        u: bool,
+        inv: bool,
+    }
+
     let mut runs: Vec<Run> = Vec::new();
+    let mut last_style: Option<CellStyle> = None;
     for col in 0..cols {
         let Some(cell) = screen.cell(row, col) else {
             continue;
@@ -103,32 +114,32 @@ fn row_line(screen: &vt100::Screen, row: u16, cols: u16) -> Line {
         if cell.is_wide_continuation() {
             continue;
         }
-        let mut text = cell.contents().to_string();
-        if text.is_empty() {
-            text.push(' ');
-        }
-        let attrs = Run {
-            t: String::new(),
-            fg: color(cell.fgcolor()),
-            bg: color(cell.bgcolor()),
+        let raw_text = cell.contents();
+        let text = if raw_text.is_empty() { " " } else { raw_text };
+        let style = CellStyle {
+            fg: cell.fgcolor(),
+            bg: cell.bgcolor(),
             b: cell.bold(),
             i: cell.italic(),
             u: cell.underline(),
             inv: cell.inverse(),
         };
-        match runs.last_mut() {
-            Some(last)
-                if last.fg == attrs.fg
-                    && last.bg == attrs.bg
-                    && last.b == attrs.b
-                    && last.i == attrs.i
-                    && last.u == attrs.u
-                    && last.inv == attrs.inv =>
-            {
-                last.t.push_str(&text);
+        if last_style == Some(style) {
+            if let Some(last) = runs.last_mut() {
+                last.t.push_str(text);
+                continue;
             }
-            _ => runs.push(Run { t: text, ..attrs }),
         }
+        last_style = Some(style);
+        runs.push(Run {
+            t: text.to_string(),
+            fg: color(style.fg),
+            bg: color(style.bg),
+            b: style.b,
+            i: style.i,
+            u: style.u,
+            inv: style.inv,
+        });
     }
     // Trim trailing default-styled spaces to keep frames small.
     if let Some(last) = runs.last_mut() {

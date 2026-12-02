@@ -182,15 +182,19 @@ impl CcSwitchBackend for CcSwitchBridge {
 
     async fn test_provider(&self, app: &str, id: &str) -> BackendResult<Value> {
         let app_type = parse_app(app)?;
-        let state = self.state()?;
-        let providers = state
-            .db
-            .get_all_providers(&app_type)
-            .map_err(|e| e.to_string())?;
-        let provider = providers
-            .get(id)
-            .cloned()
-            .ok_or_else(|| format!("provider {id} not found"))?;
+        let app_for_db = app_type.clone();
+        let id_owned = id.to_string();
+        let provider = self
+            .blocking(move |s| {
+                let providers =
+                    s.db.get_all_providers(&app_for_db)
+                        .map_err(|e| e.to_string())?;
+                providers
+                    .get(&id_owned)
+                    .cloned()
+                    .ok_or_else(|| format!("provider {id_owned} not found"))
+            })
+            .await?;
         if is_copilot(&provider) {
             return Err(
                 "Copilot connection tests need the desktop app (OAuth endpoint resolution)".into(),
@@ -412,6 +416,11 @@ impl CcSwitchBackend for CcSwitchBridge {
                 &conn, "l", q.from, q.to,
             )
             .map_err(|e| e.to_string())?;
+            let app_clause = if q.app.is_some() {
+                " AND l.app_type = ?3"
+            } else {
+                ""
+            };
             let sql = format!(
                 "SELECT l.app_type, NULLIF(l.session_id, ''), COUNT(*),
                     COALESCE(SUM(CAST(l.total_cost_usd AS REAL)), 0),
@@ -419,35 +428,36 @@ impl CcSwitchBackend for CcSwitchBridge {
                     COALESCE(SUM(l.cache_read_tokens), 0), COALESCE(SUM(l.cache_creation_tokens), 0),
                     MAX(l.created_at)
                  FROM proxy_request_logs l
-                 WHERE ({dedup}) AND l.created_at >= ?1 AND l.created_at <= ?2
-                    AND (?3 IS NULL OR l.app_type = ?3)
+                 WHERE ({dedup}) AND l.created_at >= ?1 AND l.created_at <= ?2{app_clause}
                  GROUP BY l.app_type, NULLIF(l.session_id, '')"
             );
             let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
-            let rows = stmt
-                .query_map(
-                    rusqlite::params![
-                        q.from.unwrap_or(0),
-                        q.to.unwrap_or(i64::MAX / 2),
-                        q.app.as_deref()
-                    ],
-                    |r| {
-                        Ok(json!({
-                            "app": r.get::<_, String>(0)?,
-                            "sessionId": r.get::<_, Option<String>>(1)?,
-                            "requests": r.get::<_, i64>(2)?,
-                            "costUsd": r.get::<_, f64>(3)?,
-                            "inputTokens": r.get::<_, i64>(4)?,
-                            "outputTokens": r.get::<_, i64>(5)?,
-                            "cacheReadTokens": r.get::<_, i64>(6)?,
-                            "cacheCreationTokens": r.get::<_, i64>(7)?,
-                            "lastMs": r.get::<_, Option<i64>>(8)?.map(|t| t.saturating_mul(1000)),
-                        }))
-                    },
-                )
-                .map_err(|e| e.to_string())?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| e.to_string())?;
+            let from = q.from.unwrap_or(0);
+            let to = q.to.unwrap_or(i64::MAX / 2);
+            let map_row = |r: &rusqlite::Row<'_>| {
+                Ok(json!({
+                    "app": r.get::<_, String>(0)?,
+                    "sessionId": r.get::<_, Option<String>>(1)?,
+                    "requests": r.get::<_, i64>(2)?,
+                    "costUsd": r.get::<_, f64>(3)?,
+                    "inputTokens": r.get::<_, i64>(4)?,
+                    "outputTokens": r.get::<_, i64>(5)?,
+                    "cacheReadTokens": r.get::<_, i64>(6)?,
+                    "cacheCreationTokens": r.get::<_, i64>(7)?,
+                    "lastMs": r.get::<_, Option<i64>>(8)?.map(|t| t.saturating_mul(1000)),
+                }))
+            };
+            let rows = if let Some(app) = q.app.as_deref() {
+                stmt.query_map(rusqlite::params![from, to, app], map_row)
+                    .map_err(|e| e.to_string())?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| e.to_string())?
+            } else {
+                stmt.query_map(rusqlite::params![from, to], map_row)
+                    .map_err(|e| e.to_string())?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| e.to_string())?
+            };
             Ok(Value::Array(rows))
         })
         .await
@@ -606,10 +616,28 @@ impl CcSwitchBackend for CcSwitchBridge {
     async fn session_messages(&self, provider_id: &str, source_path: &str) -> BackendResult<Value> {
         let (p, s) = (provider_id.to_string(), source_path.to_string());
         tokio::task::spawn_blocking(move || {
-            // load_transcript validates that source_path belongs to the provider.
-            let loaded = crate::session_manager::load_transcript(&p, &s)?;
-            let msgs: Vec<Value> = loaded
-                .transcript
+            // In tray/lightweight mode the desktop's 96 MiB TranscriptCache is disabled to keep
+            // idle RAM down; keep a small 2-entry / 16 MiB cache here so phones browsing sessions
+            // while the desktop sits in the tray do not re-parse the same file on every request.
+            let transcript = if crate::lightweight::is_lightweight_mode() {
+                static REMOTE_CACHE: std::sync::LazyLock<
+                    crate::session_manager::cache::TranscriptCache,
+                > = std::sync::LazyLock::new(|| {
+                    crate::session_manager::cache::TranscriptCache::new(2, 16 * 1024 * 1024)
+                });
+                let source = crate::session_manager::content::validate_source(&p, &s)?;
+                let fp = crate::session_manager::cache::source_fingerprint(&source)
+                    .map_err(|e| format!("Failed to read session source: {e}"))?;
+                let key = (source.provider_id.clone(), source.raw.clone());
+                let (t, _) = REMOTE_CACHE.get_or_load(key, fp, || {
+                    crate::session_manager::load_messages(&source.provider_id, &source.load_path())
+                        .map(crate::session_manager::cache::Transcript::new)
+                })?;
+                t
+            } else {
+                crate::session_manager::load_transcript(&p, &s)?.transcript
+            };
+            let msgs: Vec<Value> = transcript
                 .messages
                 .iter()
                 .map(|m| json!({ "role": m.role, "content": m.content, "ts": m.ts }))
@@ -648,6 +676,11 @@ fn usage_hour_rows(conn: &rusqlite::Connection, q: &UsageQuery) -> Result<Vec<Va
     let dedup =
         crate::services::usage_stats::effective_usage_log_filter_for_range(conn, "l", q.from, q.to)
             .map_err(|e| e.to_string())?;
+    let app_clause = if q.app.is_some() {
+        " AND l.app_type = ?3"
+    } else {
+        ""
+    };
     let sql = format!(
         "SELECT CAST(strftime('%H', l.created_at, 'unixepoch', 'localtime') AS INTEGER),
             COUNT(*),
@@ -655,30 +688,31 @@ fn usage_hour_rows(conn: &rusqlite::Connection, q: &UsageQuery) -> Result<Vec<Va
                 + l.cache_creation_tokens), 0),
             COALESCE(SUM(CAST(l.total_cost_usd AS REAL)), 0)
          FROM proxy_request_logs l
-         WHERE ({dedup}) AND l.created_at >= ?1 AND l.created_at <= ?2
-            AND (?3 IS NULL OR l.app_type = ?3)
+         WHERE ({dedup}) AND l.created_at >= ?1 AND l.created_at <= ?2{app_clause}
          GROUP BY 1"
     );
     let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
-    let rows = stmt
-        .query_map(
-            rusqlite::params![
-                q.from.unwrap_or(0),
-                q.to.unwrap_or(i64::MAX / 2),
-                q.app.as_deref()
-            ],
-            |r| {
-                Ok(json!({
-                    "hour": r.get::<_, Option<i64>>(0)?.unwrap_or(0),
-                    "requests": r.get::<_, i64>(1)?,
-                    "totalTokens": r.get::<_, i64>(2)?,
-                    "costUsd": r.get::<_, f64>(3)?,
-                }))
-            },
-        )
-        .map_err(|e| e.to_string())?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| e.to_string())?;
+    let from = q.from.unwrap_or(0);
+    let to = q.to.unwrap_or(i64::MAX / 2);
+    let map_row = |r: &rusqlite::Row<'_>| {
+        Ok(json!({
+            "hour": r.get::<_, Option<i64>>(0)?.unwrap_or(0),
+            "requests": r.get::<_, i64>(1)?,
+            "totalTokens": r.get::<_, i64>(2)?,
+            "costUsd": r.get::<_, f64>(3)?,
+        }))
+    };
+    let rows = if let Some(app) = q.app.as_deref() {
+        stmt.query_map(rusqlite::params![from, to, app], map_row)
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?
+    } else {
+        stmt.query_map(rusqlite::params![from, to], map_row)
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?
+    };
     Ok(rows)
 }
 

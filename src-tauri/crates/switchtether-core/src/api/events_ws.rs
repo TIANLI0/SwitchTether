@@ -65,6 +65,13 @@ async fn send_json(socket: &mut WebSocket, v: &impl serde::Serialize) -> bool {
     }
 }
 
+async fn send_frame(socket: &mut WebSocket, frame: &crate::events::EventFrame) -> bool {
+    socket
+        .send(Message::Text(frame.to_json().to_owned()))
+        .await
+        .is_ok()
+}
+
 async fn close(socket: &mut WebSocket, code: u16, reason: &'static str) {
     let _ = socket
         .send(Message::Close(Some(CloseFrame {
@@ -85,7 +92,7 @@ async fn run(ctx: Arc<ApiContext>, dev: AuthDevice, q: EventsQuery, mut socket: 
     match ctx.events.replay(q.since, q.epoch.as_deref()) {
         Replay::Events(evs) => {
             for ev in evs.iter().filter(|e| e.visible_to(&device_id)) {
-                if !send_json(&mut socket, ev.as_ref()).await {
+                if !send_frame(&mut socket, ev.as_ref()).await {
                     return;
                 }
                 last_sent = ev.seq;
@@ -126,7 +133,7 @@ async fn run(ctx: Arc<ApiContext>, dev: AuthDevice, q: EventsQuery, mut socket: 
                 }
             }
             _ = dev.peer.cancel.cancelled() => {
-                let code = if ctx.registry.device_by_fingerprint(&dev.peer.fingerprint).is_none() {
+                let code = if !ctx.registry.is_active_fingerprint(&dev.peer.fingerprint) {
                     CLOSE_REVOKED
                 } else {
                     1001
@@ -143,7 +150,7 @@ async fn run(ctx: Arc<ApiContext>, dev: AuthDevice, q: EventsQuery, mut socket: 
                     if ev.seq <= last_sent || !ev.visible_to(&device_id) {
                         continue;
                     }
-                    if !send_json(&mut socket, ev.as_ref()).await {
+                    if !send_frame(&mut socket, ev.as_ref()).await {
                         return;
                     }
                     last_sent = ev.seq;
@@ -199,11 +206,7 @@ async fn run(ctx: Arc<ApiContext>, dev: AuthDevice, q: EventsQuery, mut socket: 
         }
         // Defense in depth: a revoked device must not keep receiving events
         // even if the cancellation signal was missed.
-        if ctx
-            .registry
-            .device_by_fingerprint(&dev.peer.fingerprint)
-            .is_none()
-        {
+        if !ctx.registry.is_active_fingerprint(&dev.peer.fingerprint) {
             close(&mut socket, CLOSE_REVOKED, "device revoked").await;
             return;
         }

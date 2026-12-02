@@ -73,9 +73,10 @@ pub async fn remote_forget_device(
     device_id: String,
 ) -> Result<bool, String> {
     let rt = state.get()?;
-    rt.ctx
-        .registry
-        .forget_device(&device_id)
+    let reg = rt.ctx.registry.clone();
+    tokio::task::spawn_blocking(move || reg.forget_device(&device_id))
+        .await
+        .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())
 }
 
@@ -91,9 +92,11 @@ pub async fn remote_kill_terminal(
 ) -> Result<bool, String> {
     let rt = state.get()?;
     let ok = rt.ctx.terminals.remove(&id);
-    rt.ctx
-        .registry
-        .audit(None, "terminal.kill", Some(&id), "ok", Some("by desktop"));
+    let reg = rt.ctx.registry.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        reg.audit(None, "terminal.kill", Some(&id), "ok", Some("by desktop"));
+    })
+    .await;
     Ok(ok)
 }
 
@@ -112,13 +115,17 @@ pub async fn remote_stop_forward(
     let Some(lease) = rt.ctx.forwards.remove(None, &id) else {
         return Ok(false);
     };
-    rt.ctx.registry.audit(
-        Some(&lease.device_id),
-        "forward.stop",
-        Some(&lease.port.to_string()),
-        "ok",
-        Some("by desktop"),
-    );
+    let reg = rt.ctx.registry.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        reg.audit(
+            Some(&lease.device_id),
+            "forward.stop",
+            Some(&lease.port.to_string()),
+            "ok",
+            Some("by desktop"),
+        );
+    })
+    .await;
     Ok(true)
 }
 
@@ -129,10 +136,11 @@ pub async fn remote_audit_log(
     before_id: Option<i64>,
 ) -> Result<Value, String> {
     let rt = state.get()?;
-    let entries = rt
-        .ctx
-        .registry
-        .audit_entries(limit.unwrap_or(100).min(500), before_id)
+    let reg = rt.ctx.registry.clone();
+    let cap = limit.unwrap_or(100).min(500);
+    let entries = tokio::task::spawn_blocking(move || reg.audit_entries(cap, before_id))
+        .await
+        .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())?;
     Ok(json!(entries))
 }

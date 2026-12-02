@@ -11,8 +11,8 @@ use crate::session_manager::{SessionMessage, SessionMeta};
 use super::pi_blocks::PiTranscript;
 use super::utils::for_each_jsonl_value;
 use super::utils::{
-    extract_text, parse_timestamp_to_ms, path_basename, truncate_summary, ScanStatus,
-    TITLE_MAX_CHARS,
+    extract_text, parse_timestamp_to_ms, path_basename, truncate_summary, FileParseCache,
+    ScanStatus, TITLE_MAX_CHARS,
 };
 use crate::session_manager::terminal::shell_escape;
 
@@ -263,13 +263,25 @@ pub(crate) fn scan_sessions_for(d: &Dialect) -> Vec<SessionMeta> {
     scan_sessions_for_with_status(d, &mut ScanStatus::default())
 }
 
+// SwitchTether: cache parsed Pi / Oh My Pi session metadata across scans (re-applying
+// dialect resume_command after cache hits so env/profile changes stay fresh). docs/UPSTREAM_SYNC.md
+static PI_PARSE_CACHE: std::sync::LazyLock<FileParseCache> =
+    std::sync::LazyLock::new(FileParseCache::new);
+static OMP_PARSE_CACHE: std::sync::LazyLock<FileParseCache> =
+    std::sync::LazyLock::new(FileParseCache::new);
+
 pub(crate) fn scan_sessions_for_with_status(
     d: &Dialect,
     status: &mut ScanStatus,
 ) -> Vec<SessionMeta> {
+    let cache = if d.provider_id == PROVIDER_ID {
+        &PI_PARSE_CACHE
+    } else {
+        &OMP_PARSE_CACHE
+    };
     match (d.resolve_root)() {
         SessionRootResolution::Available { root, layout, .. } => {
-            scan_sessions_in_root_with_status(d, &root, layout, status)
+            scan_sessions_in_root_cached(d, &root, layout, status, cache)
         }
         SessionRootResolution::RequiresProjectContext {
             configured_path, ..
@@ -291,28 +303,60 @@ pub(crate) fn scan_sessions_for_with_status(
 
 #[cfg(test)]
 fn scan_sessions_in_root(d: &Dialect, root: &Path, layout: SessionLayout) -> Vec<SessionMeta> {
-    scan_sessions_in_root_with_status(d, root, layout, &mut ScanStatus::default())
+    scan_sessions_in_root_cached(
+        d,
+        root,
+        layout,
+        &mut ScanStatus::default(),
+        &FileParseCache::new(),
+    )
 }
 
-fn scan_sessions_in_root_with_status(
+fn scan_sessions_in_root_cached(
     d: &Dialect,
     root: &Path,
     layout: SessionLayout,
     status: &mut ScanStatus,
+    cache: &FileParseCache,
 ) -> Vec<SessionMeta> {
     let mut files = Vec::new();
     collect_jsonl_files_with_status(root, layout, &mut files, true, status);
-    files
+    let sessions = cache.scan_with_status(
+        files,
+        |path| {
+            let mut parse_status = ScanStatus::default();
+            match parse_session_without_resume_cmd(d, path, &mut parse_status) {
+                Ok(session) => Ok(Some(session)),
+                Err(error) if parse_status.incomplete => Err(std::io::Error::other(error)),
+                Err(error) => {
+                    log::debug!(
+                        "Skipping invalid {} session {}: {error}",
+                        d.label,
+                        path.display()
+                    );
+                    Ok(None)
+                }
+            }
+        },
+        status,
+    );
+    sessions
         .into_iter()
-        .filter_map(|path| match parse_session_with_status(d, &path, status) {
-            Ok(session) => Some(session),
-            Err(error) => {
-                log::debug!(
-                    "Skipping invalid {} session {}: {error}",
-                    d.label,
-                    path.display()
-                );
-                None
+        .filter_map(|mut session| {
+            let source_path = session.source_path.as_deref()?;
+            match (d.resume_command)(source_path) {
+                Ok(cmd) => {
+                    session.resume_command = Some(cmd);
+                    Some(session)
+                }
+                Err(error) => {
+                    log::debug!(
+                        "Skipping invalid {} session {}: {error}",
+                        d.label,
+                        source_path
+                    );
+                    None
+                }
             }
         })
         .collect()
@@ -410,10 +454,14 @@ fn layout_for_current_root(d: &Dialect, root: &Path) -> Result<SessionLayout, St
 
 #[cfg(test)]
 fn parse_session(d: &Dialect, path: &Path) -> Result<SessionMeta, String> {
-    parse_session_with_status(d, path, &mut ScanStatus::default())
+    let mut meta = parse_session_without_resume_cmd(d, path, &mut ScanStatus::default())?;
+    if let Some(source_path) = meta.source_path.as_deref() {
+        meta.resume_command = Some((d.resume_command)(source_path)?);
+    }
+    Ok(meta)
 }
 
-fn parse_session_with_status(
+fn parse_session_without_resume_cmd(
     d: &Dialect,
     path: &Path,
     status: &mut ScanStatus,
@@ -456,7 +504,7 @@ fn parse_session_with_status(
         project_dir: (!header.cwd.trim().is_empty()).then(|| header.cwd.clone()),
         created_at: header.timestamp,
         last_active_at: summary.last_active_at.or(header.timestamp),
-        resume_command: Some((d.resume_command)(&source_path)?),
+        resume_command: None,
         source_path: Some(source_path),
     })
 }

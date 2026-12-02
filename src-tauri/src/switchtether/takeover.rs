@@ -130,8 +130,14 @@ pub fn install_shim() -> Result<PathBuf, String> {
     })?;
     let dst = installed_shim();
     std::fs::create_dir_all(bin_dir()).map_err(|e| e.to_string())?;
-    if dst.is_file() && file_hash(&dst) == file_hash(&src) {
-        return Ok(dst);
+    if dst.is_file() {
+        let same_len = std::fs::metadata(&dst)
+            .ok()
+            .zip(std::fs::metadata(&src).ok())
+            .is_some_and(|(a, b)| a.len() == b.len());
+        if same_len && file_hash(&dst) == file_hash(&src) {
+            return Ok(dst);
+        }
     }
     if dst.is_file() && std::fs::remove_file(&dst).is_err() {
         let old = dst.with_extension(format!("old-{}", chrono::Local::now().timestamp()));
@@ -189,17 +195,23 @@ fn editor_settings_files() -> Vec<(String, PathBuf)> {
 }
 
 /// Any value of the wrapper key (detection).
-fn key_regex() -> regex::Regex {
-    regex::Regex::new(r#""claudeCode\.claudeProcessWrapper"\s*:\s*("(?:[^"\\]|\\.)*"|null)"#)
-        .unwrap()
+fn key_regex() -> &'static regex::Regex {
+    static RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#""claudeCode\.claudeProcessWrapper"\s*:\s*("(?:[^"\\]|\\.)*"|null)"#)
+            .unwrap()
+    });
+    &RE
 }
 
 /// The exact line SwitchTether inserts, including its leading newline (removal).
-fn own_line_regex() -> regex::Regex {
-    regex::Regex::new(
-        r#"\r?\n[ \t]*"claudeCode\.claudeProcessWrapper"[ \t]*:[ \t]*"(?:[^"\\]|\\.)*"[ \t]*,?"#,
-    )
-    .unwrap()
+fn own_line_regex() -> &'static regex::Regex {
+    static RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r#"\r?\n[ \t]*"claudeCode\.claudeProcessWrapper"[ \t]*:[ \t]*"(?:[^"\\]|\\.)*"[ \t]*,?"#,
+        )
+        .unwrap()
+    });
+    &RE
 }
 
 /// Current wrapper value in a settings.json text (None = not set).
