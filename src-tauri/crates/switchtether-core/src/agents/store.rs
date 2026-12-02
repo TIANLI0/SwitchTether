@@ -95,6 +95,7 @@ impl SessionLog {
         }
         if d.kind == "user_message" {
             split_attachment_block(&mut d);
+            super::delegation::split_user_message(&mut d);
         }
         if let Some(p) = d.payload.clone() {
             self.store_payload(&d.id, p);
@@ -295,11 +296,49 @@ impl SessionLog {
     pub fn iter(&self) -> impl Iterator<Item = &AgentEvent> {
         self.events.iter()
     }
+
+    /// Insert a new event at its place in time: before the first event with a later `ts`
+    /// (instants, any offset), or last. Only for a log that was just built and that no client has
+    /// read yet (the `seq` of every later event moves up by one); nothing is published.
+    pub fn insert_by_ts(&mut self, d: EventDraft) {
+        if self.index.contains_key(&d.id) {
+            self.upsert(d, false);
+            return;
+        }
+        let at = |ts: &str| chrono::DateTime::parse_from_rfc3339(ts).ok();
+        let pos = at(&d.ts)
+            .and_then(|t| {
+                self.events
+                    .iter()
+                    .position(|e| at(&e.ts).is_some_and(|et| et > t))
+            })
+            .unwrap_or(self.events.len());
+        let ev = AgentEvent {
+            id: d.id,
+            seq: 0,
+            session_id: self.session_id.clone(),
+            turn_id: d.turn_id,
+            ts: d.ts,
+            kind: d.kind.to_string(),
+            parent_id: d.parent_id,
+            streaming: d.streaming,
+            data: d.data,
+        };
+        self.events.insert(pos, ev);
+        for i in pos..self.events.len() {
+            self.events[i].seq = if i == 0 {
+                1
+            } else {
+                self.events[i - 1].seq + 1
+            };
+            self.index.insert(self.events[i].id.clone(), i);
+        }
+    }
 }
 
 /// A message sent with phone attachments carries a block of paths (see `attachments::compose`);
 /// the timeline shows the user's own text and the files as `data.attachments` instead.
-fn split_attachment_block(d: &mut EventDraft) {
+pub(crate) fn split_attachment_block(d: &mut EventDraft) {
     let Some(text) = d.data.get("text").and_then(|t| t.as_str()) else {
         return;
     };

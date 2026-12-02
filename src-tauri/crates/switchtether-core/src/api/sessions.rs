@@ -58,6 +58,12 @@ pub fn routes() -> Router<Arc<ApiContext>> {
         .route("/v1/agents/:agent/models", get(models))
         .route("/v1/sessions/:id/stop", post(stop))
         .route("/v1/sessions/:id/approvals/:request_id", post(approve))
+        .route(
+            "/v1/sessions/:id/delegations",
+            get(delegations).post(delegate),
+        )
+        .route("/v1/delegations/:id/return", post(return_delegation))
+        .route("/v1/delegations/:id/cancel", post(cancel_delegation))
         .route("/v1/sessions/:id/answers/:request_id", post(answer))
 }
 
@@ -280,6 +286,133 @@ async fn create(
             c.stats.task_started(dev.id(), &s.id, prompt);
             Ok(json!(s))
         },
+    )
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DelegateBody {
+    command_id: Option<String>,
+    #[serde(flatten)]
+    req: crate::agents::delegation::DelegateRequest,
+}
+
+/// Hand a task to another agent from session `id` (docs/PROTOCOL.md §7.16).
+async fn delegate(
+    State(ctx): State<Arc<ApiContext>>,
+    dev: AuthDevice,
+    Path(id): Path<String>,
+    Json(body): Json<DelegateBody>,
+) -> Response {
+    if let Some(r) = full_access_check(&ctx, &dev, body.req.permission_mode.as_deref()) {
+        return r;
+    }
+    // A client disconnect must not leave the command pending while the agent starts.
+    tokio::spawn(async move {
+        let c = ctx.clone();
+        let req = body.req;
+        idempotent(
+            &ctx,
+            dev.id().to_string(),
+            body.command_id,
+            "session.delegate",
+            || async move {
+                let agent = req.agent.clone();
+                let v = c.agents.delegate(&id, req, dev.id()).await?;
+                let child = v["childSessionId"].as_str().unwrap_or_default().to_string();
+                c.registry.audit(
+                    Some(dev.id()),
+                    "session.delegate",
+                    Some(&id),
+                    "ok",
+                    Some(&format!("{agent} -> {child}")),
+                );
+                c.stats.task_started(dev.id(), &child, true);
+                Ok(v)
+            },
+        )
+        .await
+    })
+    .await
+    .unwrap_or_else(|e| {
+        axum::response::IntoResponse::into_response(crate::error::ApiError::internal(
+            "delegate task",
+            e,
+        ))
+    })
+}
+
+async fn delegations(
+    State(ctx): State<Arc<ApiContext>>,
+    _d: AuthDevice,
+    Path(id): Path<String>,
+) -> Json<Value> {
+    Json(ctx.agents.delegations_of(&id))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CommandBody {
+    command_id: Option<String>,
+}
+
+/// Send a delegated task's answer to the session it came from.
+async fn return_delegation(
+    State(ctx): State<Arc<ApiContext>>,
+    dev: AuthDevice,
+    Path(id): Path<String>,
+    Json(body): Json<CommandBody>,
+) -> Response {
+    tokio::spawn(async move {
+        let c = ctx.clone();
+        idempotent(
+            &ctx,
+            dev.id().to_string(),
+            body.command_id,
+            "delegation.return",
+            || async move {
+                let r = c.agents.return_delegation(&id, dev.id()).await?;
+                let parent = r
+                    .pointer("/delegation/parentSessionId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                c.registry.audit(
+                    Some(dev.id()),
+                    "delegation.return",
+                    Some(&parent),
+                    "ok",
+                    Some(&id),
+                );
+                c.stats.message_sent(dev.id(), &parent);
+                Ok(r)
+            },
+        )
+        .await
+    })
+    .await
+    .unwrap_or_else(|e| {
+        axum::response::IntoResponse::into_response(crate::error::ApiError::internal(
+            "return delegation",
+            e,
+        ))
+    })
+}
+
+async fn cancel_delegation(
+    State(ctx): State<Arc<ApiContext>>,
+    dev: AuthDevice,
+    Path(id): Path<String>,
+    Json(body): Json<CommandBody>,
+) -> Response {
+    let c = ctx.clone();
+    idempotent(
+        &ctx,
+        dev.id().to_string(),
+        body.command_id,
+        "delegation.cancel",
+        || async move { c.agents.cancel_delegation(&id).await },
     )
     .await
 }

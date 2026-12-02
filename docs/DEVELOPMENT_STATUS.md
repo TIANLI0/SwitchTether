@@ -1086,3 +1086,20 @@ reading this repository's releases.
 The local opencode was upgraded from 1.2.24 to 1.19.6 (`bun add -g opencode-ai@latest`): 1.2.24's GitHub Copilot
 provider no longer worked. In 1.19.6 the existing Copilot login is not loaded (needs `opencode auth login` again);
 the live runs used OpenCode Zen's free `deepseek-v4.1-flash-free`.
+
+## Delegation: "@agent" hands a task to another agent (2026-12-03)
+
+From inside a session the user writes "@Codex review this turn"; the desktop starts an ordinary managed
+session of that agent in the same folder with the chosen model / effort / permission mode and context files,
+follows it, and returns its answer to the original session on request (PROTOCOL.md §7.16, feature
+`delegation`).
+
+| Item | Status | Evidence |
+|---|---|---|
+| Core: `agents/delegation.rs` — `POST/GET /v1/sessions/{id}/delegations`, `POST /v1/delegations/{id}/return`, `…/cancel`; context files (`conversation.md`, `turn.diff`, `uncommitted.diff`) under the attachments directory; marked task line and result header split into `user_message.data.delegation` / `delegationResult`; `delegation` rows overlaid on the parent's log (persisted in `delegations.json`, placed by time in a rebuilt log); watcher on child status + 2 s; `SessionSummary.delegatedFrom`; at most 4 running | DONE | 9 unit tests (`agents::delegation::tests`, fake child sessions; shared fixture `protocol/fixtures/delegation.json`) |
+| Live: OpenCode → OpenCode and Claude Code (haiku) → OpenCode, `returnMode: auto`, recent turns + uncommitted diff as context | DONE | `examples/delegation_smoke.rs`: child answered from the context files ("PERSIMMON; timeout = 90"), the answer was returned, the parent replied |
+| Codex, Antigravity, DeepSeek Harness as child; manual return and cancel against a real agent; a parent log rebuilt after a desktop restart | UNTESTED | same code path as `POST /v1/sessions` (start) and `…/messages` (return) |
+| Android: "@" panel, delegate chip and sheet, `delegation` card, returned answer, origin line / capsule | DONE (unit, Robolectric) / UNTESTED on a device | SwitchTether-Android `DelegationTest`, `DelegationScreenshotTest`, `DelegationModelsTest` (ANDROID_UI.md §45) |
+
+Not done yet (planned): presets (`@审查` = agent + settings), several "@" in one message with answers side
+by side, delegating from a read-only (observed) session, an agent delegating by itself.

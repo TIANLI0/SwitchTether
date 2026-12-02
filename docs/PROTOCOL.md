@@ -631,6 +631,61 @@ the audit log, task and foreground time per hour start at zero.
   than 35 days, more than 5 minutes in the future, longer than 24 h or overlapping another interval
   of the same report are dropped. The phone keeps unsent intervals and reports them when connected.
 
+### 7.16 Delegation (feature `delegation`)
+
+From inside one session (the **parent**) the user hands a task to another agent ("@Codex review this
+turn"). The desktop starts an ordinary managed session of that agent (the **child**, `origin: "managed"`)
+in the parent's folder, with the model, effort and permission mode chosen on the phone. The child is a
+normal conversation: it is listed, can be opened, asks for approvals and can be continued. Nothing is
+sent to the parent's agent until the user returns the answer. Live smoke run:
+`examples/delegation_smoke.rs` (OpenCode → OpenCode, Claude Code → OpenCode).
+
+- `POST /v1/sessions/{parentId}/delegations` `{commandId, agent, task, model?, effort?, permissionMode?,
+  context?: {recentTurns?: 0..10, turnDiff?: bool, uncommitted?: bool}, attachments?: [attachmentId],
+  returnMode?: "manual"|"auto"}` → `DelegationView` (fixture `protocol/fixtures/delegation.json`
+  `request` / `view`). Idempotent per `commandId` (§5).
+  - `agent`: `claude_code`, `codex`, `opencode`, `agy`, `dsh`; `model` / `effort` / `permissionMode` as for
+    `POST /v1/sessions` (the lists come from `GET /v1/agents/{agent}/models`; DeepSeek Harness takes
+    neither model nor effort). `bypassPermissions` needs the terminal step-up (§4), as for a new session.
+  - `task`: 1–20000 characters. `attachments`: ids uploaded for the **parent** (§7.5 attachments).
+  - `context`: files written for the child under the desktop's attachments directory (never into the
+    project; readable by the agents SwitchTether starts without a prompt): `conversation.md` — the
+    parent's last `recentTurns` turns (user and agent messages, tool calls by name); `turn.diff` — the
+    file changes of the parent's last turn (from its `file_change` events); `uncommitted.diff` — `git diff
+    --cached` + `git diff` of the folder. A file that would be empty is left out; `view.context` names the
+    files written.
+  - The parent needs a folder (`cwd`); a session still `starting:` is refused (409). At most 4 delegations
+    run at the same time on one desktop (409 beyond that).
+  - The child's first message is the task, then one line `[SwitchTether delegated task <delegationId>
+    from <parentId>] …` (what the files are and that a self-contained final answer is expected), then the
+    files as an attachment block. The timeline turns that line into `user_message.data.delegation`
+    `{delegationId, fromSessionId}` (§10.2) and the files into `attachments`.
+- `GET /v1/sessions/{parentId}/delegations` → `{ items: [DelegationView] }`, oldest first.
+- `DelegationView` `{ delegationId, parentSessionId, childSessionId, agent, model, effort, permissionMode,
+  task, context: [fileName], returnMode, status, result, resultTruncated, error, createdAtMs, finishedAtMs,
+  returnedAtMs, returnError }`. `status`: `starting` (the child has not begun its turn) → `running` /
+  `waiting` (approval or question open in the child) → `completed` (the child's turn ended with an answer:
+  `result` is its last top-level `assistant_message`, at most 64 KiB, `resultTruncated`), `failed` (`error`:
+  the agent reported an error, ended without an answer, or its process ended) or `interrupted` (stopped, or
+  SwitchTether was closed while it ran). The desktop follows the child on every status change and every 2 s.
+- The parent's timeline has one `delegation` event per delegation (§10.2, fixture `event`): id
+  `dlg:<delegationId>`, `ts` = when it was created, `data` = the `DelegationView`, updated in place as the
+  child progresses (`session.event`). These rows are not part of any agent transcript: the desktop keeps
+  them in `<data dir>/delegations.json` (the last 300) and lays them back into the parent's log whenever
+  that log is rebuilt, at their place in time.
+- `POST /v1/delegations/{delegationId}/return` `{commandId}` → `{ returned: true, messageUuid,
+  delegation: DelegationView }`: sends the child's **latest** answer (it may have been asked more since)
+  to the parent's agent as a user message, through the normal send path (a parent that is not running is
+  resumed; one the phone cannot send to answers 422 `BLOCKED`, recorded as `returnError`). The message
+  starts with `[SwitchTether delegation result <delegationId> agent=<agent> model=<m> effort=<e>]`, quotes
+  the task and ends with the answer; the timeline turns it into `user_message.data.delegationResult`
+  `{delegationId, agent, model?, effort?, task, result}` and drops the header line from `text` (fixture
+  `returnedText` / `returnedData`). It is part of the parent's own transcript. With `returnMode: "auto"` the
+  desktop returns the answer itself when the child completes. Returning again sends the answer again.
+- `POST /v1/delegations/{delegationId}/cancel` `{commandId}` → `DelegationView`: interrupts the child's turn
+  and ends the delegation as `interrupted`; the child session stays and can be continued.
+- A child's `SessionSummary.delegatedFrom` is `{sessionId, delegationId}` (§10.1).
+
 ## 8. Capability negotiation
 
 `GET /v1/capabilities`:
@@ -646,7 +701,7 @@ the audit log, task and foreground time per hour start at zero.
 
 Further features: `push_wake` (§7.12), `session_search` (§7.13), `dsh_web` (§7.14), `managed_agy` (the desktop starts
 and continues Google Antigravity sessions, `POST /v1/sessions {agent: "agy"}`; the phone offers Antigravity in its launcher
-only when this is listed), `remote_stats` (§7.15).
+only when this is listed), `remote_stats` (§7.15), `delegation` (§7.16).
 
 Session-level `capabilities` override the agent defaults (e.g. a managed session has
 `sendMessage: "VERIFIED"`).
@@ -676,6 +731,7 @@ Session-level `capabilities` override the agent defaults (e.g. a managed session
 | `status` | `busy`, `idle`, `waiting`, `completed`, `error`, `unknown` |
 | `waitingFor` | `permission prompt`, `input needed`, … (as reported by the agent), or `null` |
 | `control` | `full` (SwitchTether can send/approve/interrupt), `observe` (read-only live view), `history` (ended / transcript only) |
+| `delegatedFrom` | optional `{sessionId, delegationId}`: the session was started to do a task delegated from session `sessionId` (§7.16). Absent otherwise and from older desktops |
 | `activeTasks` | optional integer; sub-agents and background tasks (background shells, background agents) still running in a **live** session. A session whose turn ended (`idle` / `completed`) with `activeTasks > 0` is still working: clients list and label it as running ("2 background tasks running"), not idle. Counted from the session log (`subagent` rows and `background` tool calls still `running`; for a Claude Code process SwitchTether runs, at least the stream-json `backgroundTasks` count). Present for every live managed / attached session (also `0`) and for a live observed Claude Code session whose log the desktop already follows (opened, or its Agent map read); absent otherwise and from older desktops — clients then fall back to their own Agent map poll, else treat the session as idle. A change of the count publishes `session.upserted` (managed / attached at once, observed within the 4 s live refresh). Fixture `protocol/fixtures/session_summary.json` |
 
 `GET /v1/sessions/{id}` adds `"capabilities": { "sendMessage": "VERIFIED|PARTIAL|BLOCKED|UNTESTED", "approve": …, "interrupt": …, "answerQuestion": …, "liveEvents": …, "readHistory": … }`
@@ -820,7 +876,7 @@ this change used `managed:<random>` ids that disappeared with the process.
 
 | kind | data |
 |---|---|
-| `user_message` | `{ text, images, imageItems?, attachments?: [{name, path}], context?: [{kind: "file"|"selection", path, lines?}], source: "desktop"|"phone"|"unknown", clientId? }` — `attachments` lists files sent from the phone; the path block is removed from `text` — `text` never contains harness/IDE blocks (`<system-reminder>`, `<ide_opened_file>`, `<ide_selection>`, `<browser_instruction>`) or Claude Code's slash command wrappers (`<command-name>` … become `/name args`; `<local-command-stdout>` / `<local-command-stderr>` are `system` events, never user messages); what the IDE blocks said is in `context`. Background-task reports (`<task-notification>`) are never user messages — `clientId` echoes the `commandId` of the phone's `POST …/messages` that produced it (optimistic UI: replace the local bubble exactly) |
+| `user_message` | `{ text, images, imageItems?, attachments?: [{name, path}], context?: [{kind: "file"|"selection", path, lines?}], source: "desktop"|"phone"|"unknown", clientId? }` — `attachments` lists files sent from the phone; the path block is removed from `text` — `text` never contains harness/IDE blocks (`<system-reminder>`, `<ide_opened_file>`, `<ide_selection>`, `<browser_instruction>`) or Claude Code's slash command wrappers (`<command-name>` … become `/name args`; `<local-command-stdout>` / `<local-command-stderr>` are `system` events, never user messages); what the IDE blocks said is in `context`. Background-task reports (`<task-notification>`) are never user messages — `clientId` echoes the `commandId` of the phone's `POST …/messages` that produced it (optimistic UI: replace the local bubble exactly). `delegation` `{delegationId, fromSessionId}`: the first message of a delegated session (its marked line is removed from `text`); `delegationResult` `{delegationId, agent, model?, effort?, task, result}`: an answer returned from a delegated session (its header line is removed from `text`) (§7.16) |
 | `assistant_message` | `{ text (Markdown), model? }` |
 | `reasoning` | `{ text, summary: bool }` — only when the agent actually exposes it |
 | `tool_call` | `{ callId, name, title, category, input, status, server?, tool?, files?, background?, taskId?, backgroundSummary?, exitCode?, finishedAt? }` — `files`: `[{ path, offset?, limit? }]`, the files the step is about when `input` does not name them the Claude Code way (`input.file_path`): a Codex shell command that reads files (from Codex's `commandActions` / `parsed_cmd`, its `unknown` entries — most PowerShell — parsed again by the core) is `category: "read"` titled by the file, one that only lists or searches is `search`, anything else stays `shell` and still lists the files it clearly read; a Codex patch (`fileChange`, `apply_patch`) lists the files it changes. `offset` is 1-based, `limit` a line count, as in Claude Code's Read. Plan steps (`plan` items) use Claude Code's `pending` / `in_progress` / `completed` for every agent. — `category`: `shell`,`edit`,`write`,`read`,`search`,`web`,`mcp`,`task`,`todo`,`question`,`plan`,`other`; `status`: `pending`,`running`,`completed`,`failed`,`denied`,`interrupted`. A background shell (Claude Code `Bash` with `run_in_background`; `background: true`, `taskId` = its `backgroundTaskId`) stays `running` after its "started" `tool_result` and is updated in place by its task notification (`completed`, or `failed` for a non-zero exit code, with `backgroundSummary`/`exitCode`), or set `interrupted` when a `TaskStop`/`KillShell` result names it |
@@ -831,6 +887,7 @@ this change used `managed:<random>` ids that disappeared with the process.
 | `approval_resolved` | `{ requestId, decision, by: "phone"|"desktop"|"other" }` |
 | `question` | `{ requestId, cancellable?, questions: [{ id, header, question, multiSelect, required?, allowOther?, isSecret?, options: [{ label, description, value? }] }], resolved, decision?, by?, answers? }` — once answered, `answers` maps question id → the chosen value(s) (secrets masked) wherever it was answered: on the phone, in the VS Code panel (its `updatedInput.answers`), in Codex Desktop (its reply to the request), or — read from a Claude Code transcript — the AskUserQuestion result (`toolUseResult.answers`; id `q:<tool use id>`, `decision: "answer"`, next to the tool row). Approvals answered in Codex Desktop carry its decision (`allow`, `allow_session`, `deny`, `abort`) with `by: "desktop"` |
 | `subagent` | `{ agentId, description, agentType?, model?, background, status: "running"|"completed"|"failed"|"interrupted", callId, summary?, result?, resultTruncated?, tokens?, toolUses?, durationMs?, activity?, agentPath?, finishedAt? }` — id `sa:<callId>` (Claude Code; Codex: `cx-sa-<child thread id>`), `parentId` = the Agent/Task (spawn) call. Claude Code 2.1.332+ ends a sub-agent with a `SubagentHandback` call `{message}`: in the sub-agent's own steps it is an `assistant_message` with that text (its acknowledging `tool_result` is dropped); the parent's Agent result then only says where the report went, so `result` is the hand-back report (`toolUseResult.handbackReport`, or the `<agent-message from="<agentId>">[Subagent hand-back] …` the parent transcript receives as a `queued_command` / peer user turn, which ends a running row). Agent messages (`origin.kind: "peer"`, `<agent-message …>`) are never `user_message`s. `result` never carries the `<usage>` block or the `agentId: … (use SendMessage …)` line (their counters go to `tokens` / `toolUses` / `durationMs`). A sub-agent row exists from the moment the agent starts and is updated in place: live counters and `activity` from stream-json `task_progress`, the end from its task notification (transcript `<task-notification>` or stream-json `system` `task_notification`) or its result. Codex multi-agent v2 rows come from `SubAgentActivity` (rollout `item_completed` / legacy `sub_agent_activity`, app-server `subAgentActivity` items) and take the child's `FINAL_ANSWER` mail as `result`; a child rollout skips the parent history it inherited as a fork. A notification for anything else (unknown task, monitor) is a `system` event with `subtype: "task_notification"`, `{status?, text}`. Task notifications and messages the user typed while the agent was busy are read both from `user` records and from mid-turn `attachment` records (`queued_command`, `commandMode` `task-notification` / `prompt`; the latter becomes a normal `user_message`) |
+| `delegation` | `DelegationView` (§7.16) — id `dlg:<delegationId>`, a task this session handed to another agent; updated in place |
 | `status` | `{ state: "idle"|"running"|"waiting_approval"|"waiting_input"|"completed"|"error"|"interrupted", detail?, backgroundTasks? }` — `backgroundTasks` (managed Claude Code): background agents / shells still running; a session can be `idle` with work still going on (the summary's `activeTasks`, §10.1) |
 | `error` | `{ message }` |
 | `system` | `{ subtype, text }` (compaction, retries, informational) |

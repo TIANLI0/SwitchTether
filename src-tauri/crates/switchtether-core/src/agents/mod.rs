@@ -14,6 +14,7 @@ pub mod attached_tty;
 pub mod attachments;
 pub mod claude;
 pub mod codex;
+pub mod delegation;
 pub mod dsh;
 pub mod managed;
 pub mod model;
@@ -375,6 +376,8 @@ pub struct AgentHub {
     ttys: RwLock<HashMap<String, Arc<attached_tty::AttachedTty>>>,
     /// Files attached from the phone (set by the server with its data directory).
     attachments: RwLock<Option<Arc<attachments::AttachmentStore>>>,
+    /// Tasks handed from one session to another agent (`delegation`).
+    delegations: delegation::DelegationStore,
 }
 
 fn origin_of(name: &str) -> Origin {
@@ -440,6 +443,7 @@ impl AgentHub {
             title_cache: Mutex::new(HashMap::new()),
             ttys: RwLock::new(HashMap::new()),
             attachments: RwLock::new(None),
+            delegations: delegation::DelegationStore::default(),
         })
     }
 
@@ -806,6 +810,7 @@ impl AgentHub {
                 managed: false,
                 terminal_id: terminal.then(String::new),
                 active_tasks: None,
+                delegated_from: None,
                 source_path: None,
             };
             attached_caps(&s)
@@ -965,6 +970,7 @@ impl AgentHub {
             terminal_id: m.terminal_id(),
             active_tasks: (m.liveness() == Liveness::Live)
                 .then(|| active_task_count(&m.log().lock())),
+            delegated_from: self.delegated_from(id),
             source_path: None,
         }
     }
@@ -1042,6 +1048,7 @@ impl AgentHub {
             managed: false,
             terminal_id: None,
             active_tasks,
+            delegated_from: None,
             source_path: transcript.map(|p| p.to_string_lossy().into_owned()),
         })
     }
@@ -1088,6 +1095,7 @@ impl AgentHub {
             managed: false,
             terminal_id: None,
             active_tasks,
+            delegated_from: None,
             source_path: transcript.map(|p| p.to_string_lossy().into_owned()),
         })
     }
@@ -1178,6 +1186,7 @@ impl AgentHub {
             managed: false,
             terminal_id: None,
             active_tasks,
+            delegated_from: None,
             source_path: Some(Self::oc_source(db, &r.id)),
         }
     }
@@ -1341,8 +1350,12 @@ impl AgentHub {
                 managed: false,
                 terminal_id: None,
                 active_tasks: None,
+                delegated_from: None,
                 source_path: s.source_path.clone(),
             });
+        }
+        for s in out.iter_mut().filter(|s| s.delegated_from.is_none()) {
+            s.delegated_from = self.delegated_from(&s.id);
         }
         // Filters
         let needle =
@@ -1588,6 +1601,7 @@ impl AgentHub {
             managed: false,
             terminal_id: None,
             active_tasks: None,
+            delegated_from: None,
             source_path: Some(path.to_string_lossy().into_owned()),
         })
     }
@@ -1623,6 +1637,7 @@ impl AgentHub {
                 managed: false,
                 terminal_id: None,
                 active_tasks: None,
+                delegated_from: None,
                 source_path: r
                     .transcript_path()
                     .map(|p| p.to_string_lossy().into_owned()),
@@ -1670,6 +1685,7 @@ impl AgentHub {
             managed: false,
             terminal_id: None,
             active_tasks: None,
+            delegated_from: None,
             source_path: Some(path.to_string_lossy().into_owned()),
         })
     }
@@ -1792,7 +1808,9 @@ impl AgentHub {
     /// Ensure the session log is loaded (parsing its transcript if needed).
     async fn ensure_loaded(&self, s: &SessionSummary) -> ApiResult<Arc<Mutex<SessionLog>>> {
         if let Some((_, m)) = self.find_managed(&s.id) {
-            return Ok(m.log());
+            let log = m.log();
+            self.overlay_delegations(&s.id, &log, false);
+            return Ok(log);
         }
         if let Some(l) = self.loaded.lock().get_mut(&s.id) {
             l.last_access = Instant::now();
@@ -1879,6 +1897,8 @@ impl AgentHub {
                 }
             }
         }
+        // Rows of tasks this conversation delegated (not part of any transcript).
+        self.overlay_delegations(&s.id, &log, true);
         // Ended transcripts are followed too: a conversation can be resumed on the computer at any
         // time (`claude --resume`, `/resume`, `codex resume`), and a log opened as history must then
         // show the new turns at once. A tail of an unchanged file costs one `stat` per tick.
@@ -3421,6 +3441,7 @@ impl AgentHub {
                 );
             }
         }
+        self.overlay_delegations(&id, &log, true);
         let session: Arc<dyn ManagedSession> = match req.agent.as_str() {
             "claude_code" => {
                 let bin = self.claude.claude_bin.clone().ok_or_else(|| {
@@ -4576,6 +4597,7 @@ impl AgentHub {
     /// Tail live transcripts in the background and periodically reap idle managed processes.
     pub fn start_tailer(self: &Arc<Self>, cancel: CancellationToken) {
         self.start_status_relay(cancel.clone());
+        self.start_delegation_watch(cancel.clone());
         let hub = Arc::downgrade(self);
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(TAIL_INTERVAL);
@@ -5547,6 +5569,7 @@ fn dsh_summary_from_log(id: &str) -> Option<SessionSummary> {
         managed: false,
         terminal_id: None,
         active_tasks: None,
+        delegated_from: None,
         source_path: Some(path.to_string_lossy().into_owned()),
     })
 }
@@ -7211,6 +7234,7 @@ mod tests {
             title_cache: Mutex::new(HashMap::new()),
             ttys: RwLock::new(HashMap::new()),
             attachments: RwLock::new(None),
+            delegations: delegation::DelegationStore::default(),
         });
 
         let (items, _) = hub

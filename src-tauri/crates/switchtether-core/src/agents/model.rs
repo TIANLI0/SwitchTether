@@ -62,8 +62,19 @@ pub struct SessionSummary {
     /// lists. Absent when unknown (ended sessions, observed sessions whose log is not loaded).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_tasks: Option<u32>,
+    /// The session was started to do a task delegated from another session (§7.16).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegated_from: Option<DelegatedFrom>,
     #[serde(skip)]
     pub source_path: Option<String>,
+}
+
+/// Where a delegated session's task came from (docs/PROTOCOL.md §7.16).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DelegatedFrom {
+    pub session_id: String,
+    pub delegation_id: String,
 }
 
 impl SessionSummary {
