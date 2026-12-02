@@ -656,6 +656,9 @@ sent to the parent's agent until the user returns the answer. Live smoke run:
     files written.
   - The parent needs a folder (`cwd`); a session still `starting:` is refused (409). At most 4 delegations
     run at the same time on one desktop (409 beyond that).
+  - The same request again (same parent, `agent` and `task`, e.g. a second tap under a new `commandId`) answers
+    with the delegation it started while that one runs or for 60 s after it was created, instead of starting the
+    agent twice; while the first one's agent is still starting, the second answers 409.
   - The child's first message is the task, then one line `[SwitchTether delegated task <delegationId>
     from <parentId>] …` (what the files are and that a self-contained final answer is expected), then the
     files as an attachment block. The timeline turns that line into `user_message.data.delegation`

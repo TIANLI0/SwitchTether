@@ -174,6 +174,27 @@ impl Delegation {
 pub struct DelegationStore {
     items: Mutex<Vec<Delegation>>,
     path: RwLock<Option<PathBuf>>,
+    /// Requests whose agent is being started (parent, agent, task), see [`Self::claim`].
+    starting: Mutex<HashSet<String>>,
+}
+
+/// The same request again within this time answers with the delegation it started.
+pub const DUPLICATE_WINDOW_MS: i64 = 60_000;
+
+fn request_key(parent: &str, agent: &str, task: &str) -> String {
+    format!("{parent}\u{1f}{agent}\u{1f}{}", task.trim())
+}
+
+/// Held while a request's agent starts; a second identical request meanwhile is refused.
+pub struct StartClaim<'a> {
+    store: &'a DelegationStore,
+    key: String,
+}
+
+impl Drop for StartClaim<'_> {
+    fn drop(&mut self) {
+        self.store.starting.lock().remove(&self.key);
+    }
 }
 
 impl DelegationStore {
@@ -226,6 +247,36 @@ impl DelegationStore {
             }
         }
         self.save();
+    }
+
+    /// A delegation of the same task to the same agent from the same session that is still
+    /// running or was created less than [`DUPLICATE_WINDOW_MS`] ago (a second tap, or a retry under
+    /// a new command id).
+    pub fn recent_duplicate(
+        &self,
+        parent: &str,
+        agent: &str,
+        task: &str,
+        now_ms: i64,
+    ) -> Option<Delegation> {
+        let key = request_key(parent, agent, task);
+        self.items
+            .lock()
+            .iter()
+            .rev()
+            .find(|d| {
+                request_key(&d.parent_session_id, &d.agent, &d.task) == key
+                    && (!is_terminal(&d.status) || now_ms - d.created_at_ms < DUPLICATE_WINDOW_MS)
+            })
+            .cloned()
+    }
+
+    /// Marks the request as starting; `None` when the same request is already starting.
+    pub fn claim(&self, parent: &str, agent: &str, task: &str) -> Option<StartClaim<'_>> {
+        let key = request_key(parent, agent, task);
+        // The lock is released before a claim exists (its drop takes the lock again).
+        let inserted = self.starting.lock().insert(key.clone());
+        inserted.then(|| StartClaim { store: self, key })
     }
 
     pub fn get(&self, id: &str) -> Option<Delegation> {
@@ -577,6 +628,19 @@ impl AgentHub {
                 "The session is still starting; delegate once it has begun.",
             ));
         }
+        // The same request again (a second tap while the first was still on its way, a retry under
+        // a new command id): the task it started, not a second one.
+        if let Some(d) =
+            self.delegations
+                .recent_duplicate(parent_id, &req.agent, &task, crate::util::now_ms())
+        {
+            return Ok(d.view());
+        }
+        let Some(_claim) = self.delegations.claim(parent_id, &req.agent, &task) else {
+            return Err(ApiError::conflict(
+                "This task is already being handed to that agent.",
+            ));
+        };
         if self.delegations.active().len() >= MAX_RUNNING {
             return Err(ApiError::conflict(format!(
                 "At most {MAX_RUNNING} delegated tasks can run at the same time."
@@ -1125,6 +1189,65 @@ mod tests {
         let diff = last_turn_diff(&lg);
         assert!(diff.contains("+++ b/src/a.rs") && diff.contains("# delete: gone.txt"));
         assert!(!diff.contains("old.rs"), "only the last turn");
+    }
+
+    #[test]
+    fn the_same_request_again_is_the_same_delegation() {
+        let store = DelegationStore::default();
+        let mut d = record();
+        d.status = "completed".into();
+        store.insert(d.clone());
+        let t = d.created_at_ms;
+        let task = "Review the change.\nFocus on errors.";
+        assert_eq!(
+            store
+                .recent_duplicate("claude:p", "codex", task, t + 1_000)
+                .map(|d| d.id),
+            Some("d1".into())
+        );
+        assert_eq!(
+            store
+                .recent_duplicate("claude:p", "codex", &format!("  {task} "), t + 1_000)
+                .map(|d| d.id),
+            Some("d1".into())
+        );
+        assert!(
+            store
+                .recent_duplicate("claude:p", "opencode", task, t + 1_000)
+                .is_none(),
+            "another agent"
+        );
+        assert!(
+            store
+                .recent_duplicate("claude:q", "codex", task, t + 1_000)
+                .is_none(),
+            "another session"
+        );
+        assert!(
+            store
+                .recent_duplicate("claude:p", "codex", task, t + DUPLICATE_WINDOW_MS + 1)
+                .is_none(),
+            "done long ago: may run again"
+        );
+        store.update("d1", |d| d.status = "running".into());
+        assert!(
+            store
+                .recent_duplicate("claude:p", "codex", task, t + 10 * DUPLICATE_WINDOW_MS)
+                .is_some(),
+            "still running"
+        );
+
+        let first = store.claim("claude:p", "codex", "x").expect("first");
+        assert!(
+            store.claim("claude:p", "codex", "x").is_none(),
+            "starting already"
+        );
+        assert!(store.claim("claude:p", "codex", "y").is_some());
+        drop(first);
+        assert!(
+            store.claim("claude:p", "codex", "x").is_some(),
+            "free again"
+        );
     }
 
     #[test]
