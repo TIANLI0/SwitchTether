@@ -466,7 +466,15 @@ impl CcSwitchBackend for CcSwitchBridge {
         // signed-in account's quota directly (falling back to the CLI path inside `agy_quota`);
         // the CLI path is only used when the account manager is not available.
         let q = match self.app.try_state::<crate::commands::AgyAccountState>() {
-            Some(agy) if tool == "agy" => crate::commands::agy_quota(&agy.0, None).await?,
+            Some(agy) if tool == "agy" => {
+                crate::commands::agy_quota(
+                    &agy.0,
+                    None,
+                    // Same reuse window as the desktop's interactive quota query.
+                    std::time::Duration::from_secs(20),
+                )
+                .await?
+            }
             _ => crate::services::subscription::get_subscription_quota(tool).await?,
         };
         to_json(q)
