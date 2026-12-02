@@ -17,9 +17,11 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use axum::body::{Body, HttpBody as _};
 use axum::extract::{FromRequestParts, Request};
+use axum::http::header::{ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, VARY};
 use axum::http::request::Parts;
-use axum::http::{HeaderName, HeaderValue};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json, Router};
@@ -374,6 +376,139 @@ async fn request_id_layer(req: Request, next: Next) -> Response {
     resp
 }
 
+const MIN_GZIP_BYTES: u64 = 1024;
+const MAX_GZIP_BYTES: u64 = 16 * 1024 * 1024;
+const GZIP_OFFLOAD_BYTES: usize = 64 * 1024;
+
+/// True when the request's `Accept-Encoding` allows `gzip` (q > 0).
+fn accepts_gzip(headers: &HeaderMap) -> bool {
+    let mut allowed = false;
+    for raw in headers.get_all(ACCEPT_ENCODING) {
+        let Ok(val) = raw.to_str() else { continue };
+        for item in val.split(',') {
+            let mut parts = item.split(';');
+            let coding = parts.next().unwrap_or("").trim();
+            if !(coding.eq_ignore_ascii_case("gzip") || coding.eq_ignore_ascii_case("x-gzip")) {
+                continue;
+            }
+            let mut q = 1.0_f32;
+            for param in parts {
+                if let Some((k, v)) = param.split_once('=') {
+                    if k.trim().eq_ignore_ascii_case("q") {
+                        q = v.trim().parse::<f32>().unwrap_or(0.0);
+                    }
+                }
+            }
+            if q <= 0.0 {
+                return false;
+            }
+            allowed = true;
+        }
+    }
+    allowed
+}
+
+fn is_compressible_content_type(headers: &HeaderMap) -> bool {
+    let Some(raw) = headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let mime = raw
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    matches!(
+        mime.as_str(),
+        "application/json" | "application/javascript" | "image/svg+xml"
+    ) || mime.starts_with("text/")
+        || mime.ends_with("+json")
+        || mime.ends_with("+xml")
+}
+
+fn append_vary_accept_encoding(headers: &mut HeaderMap) {
+    let already = headers
+        .get_all(VARY)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|s| s.split(','))
+        .any(|t| {
+            let t = t.trim();
+            t == "*" || t.eq_ignore_ascii_case("accept-encoding")
+        });
+    if !already {
+        headers.append(VARY, HeaderValue::from_static("Accept-Encoding"));
+    }
+}
+
+fn gzip_compress(raw: &[u8]) -> std::io::Result<Vec<u8>> {
+    use std::io::Write as _;
+    let mut enc = flate2::write::GzEncoder::new(
+        Vec::with_capacity(raw.len() / 2),
+        flate2::Compression::fast(),
+    );
+    enc.write_all(raw)?;
+    enc.finish()
+}
+
+/// Compress finite JSON/text REST responses when the client advertises `gzip`.
+///
+/// Streaming bodies (e.g. file downloads), WebSocket upgrades (`101`), partial
+/// content (`206`) and small payloads (< 1 KiB) pass through untouched.
+async fn gzip_layer(req: Request, next: Next) -> Response {
+    let want_gzip = req.method() != Method::HEAD && accepts_gzip(req.headers());
+    let resp = next.run(req).await;
+    if !want_gzip {
+        return resp;
+    }
+    let status = resp.status();
+    if status.is_informational()
+        || matches!(
+            status,
+            StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED | StatusCode::PARTIAL_CONTENT
+        )
+        || resp.headers().contains_key(CONTENT_ENCODING)
+        || !is_compressible_content_type(resp.headers())
+    {
+        return resp;
+    }
+    let Some(exact_len) = resp.body().size_hint().exact() else {
+        return resp;
+    };
+    if !(MIN_GZIP_BYTES..=MAX_GZIP_BYTES).contains(&exact_len) {
+        return resp;
+    }
+
+    let (mut parts, body) = resp.into_parts();
+    let Ok(raw) = axum::body::to_bytes(body, MAX_GZIP_BYTES as usize).await else {
+        return Response::from_parts(parts, Body::empty());
+    };
+    let compressed = if raw.len() >= GZIP_OFFLOAD_BYTES {
+        let raw_clone = raw.clone();
+        tokio::task::spawn_blocking(move || gzip_compress(&raw_clone))
+            .await
+            .ok()
+            .and_then(Result::ok)
+    } else {
+        gzip_compress(&raw).ok()
+    };
+    match compressed {
+        Some(gz) if gz.len() < raw.len() => {
+            parts
+                .headers
+                .insert(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+            if let Ok(len) = HeaderValue::from_str(&gz.len().to_string()) {
+                parts.headers.insert(CONTENT_LENGTH, len);
+            } else {
+                parts.headers.remove(CONTENT_LENGTH);
+            }
+            append_vary_accept_encoding(&mut parts.headers);
+            Response::from_parts(parts, Body::from(gz))
+        }
+        _ => Response::from_parts(parts, Body::from(raw)),
+    }
+}
+
 pub fn router(ctx: Arc<ApiContext>) -> Router {
     Router::new()
         .merge(core_routes::routes())
@@ -387,6 +522,7 @@ pub fn router(ctx: Arc<ApiContext>) -> Router {
         .merge(push::routes())
         .merge(stats::routes())
         .layer(axum::extract::DefaultBodyLimit::max(MAX_JSON_BODY))
+        .layer(axum::middleware::from_fn(gzip_layer))
         .layer(axum::middleware::from_fn(request_id_layer))
         .fallback(|| async { ApiError::not_found("no such endpoint") })
         .with_state(ctx)
@@ -394,3 +530,49 @@ pub fn router(ctx: Arc<ApiContext>) -> Router {
 
 /// Peer identity for endpoints that are allowed before pairing.
 pub type Peer = Extension<PeerInfo>;
+
+#[cfg(test)]
+mod gzip_tests {
+    use super::*;
+
+    #[test]
+    fn accepts_gzip_respects_q_values() {
+        let mut h = HeaderMap::new();
+        assert!(!accepts_gzip(&h));
+
+        h.insert(
+            ACCEPT_ENCODING,
+            HeaderValue::from_static("gzip, deflate, br"),
+        );
+        assert!(accepts_gzip(&h));
+
+        h.insert(ACCEPT_ENCODING, HeaderValue::from_static("GZIP;q=0.5"));
+        assert!(accepts_gzip(&h));
+
+        h.insert(ACCEPT_ENCODING, HeaderValue::from_static("br, gzip;q=0"));
+        assert!(!accepts_gzip(&h));
+
+        h.insert(ACCEPT_ENCODING, HeaderValue::from_static("deflate, br"));
+        assert!(!accepts_gzip(&h));
+    }
+
+    #[test]
+    fn compressible_content_types_exclude_binary() {
+        let mut h = HeaderMap::new();
+        assert!(!is_compressible_content_type(&h));
+
+        for ct in [
+            "application/json",
+            "application/json; charset=utf-8",
+            "text/plain; charset=utf-8",
+            "application/problem+json",
+        ] {
+            h.insert(CONTENT_TYPE, HeaderValue::from_static(ct));
+            assert!(is_compressible_content_type(&h), "{ct}");
+        }
+        for ct in ["application/octet-stream", "image/png", "application/zip"] {
+            h.insert(CONTENT_TYPE, HeaderValue::from_static(ct));
+            assert!(!is_compressible_content_type(&h), "{ct}");
+        }
+    }
+}

@@ -7,7 +7,7 @@
 
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use futures::{SinkExt, StreamExt};
@@ -111,6 +111,26 @@ pub type BoxStream = Pin<Box<dyn ByteStream>>;
 /// Called with each accepted tunnel (raw TLS bytes from a phone).
 pub type OnTunnel = Arc<dyn Fn(BoxStream, SocketAddr) + Send + Sync>;
 
+/// Shared rustls client config for outbound `wss://` relay connections.
+///
+/// Reusing one `ClientConfig` avoids rebuilding the root store on every tunnel
+/// accept and enables rustls's in-memory session cache for outer TLS resumption.
+fn ws_tls_config() -> Arc<rustls::ClientConfig> {
+    static CFG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+    CFG.get_or_init(|| {
+        let roots =
+            rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let mut cfg = rustls::ClientConfig::builder_with_provider(crate::tls::provider())
+            .with_safe_default_protocol_versions()
+            .expect("ring supports the default TLS versions")
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        Arc::new(cfg)
+    })
+    .clone()
+}
+
 async fn open(url: &RelayUrl) -> anyhow::Result<(BoxStream, SocketAddr)> {
     match url {
         RelayUrl::Tcp { host, port } => {
@@ -119,19 +139,32 @@ async fn open(url: &RelayUrl) -> anyhow::Result<(BoxStream, SocketAddr)> {
                 tokio::net::TcpStream::connect((host.as_str(), *port)),
             )
             .await??;
-            let _ = s.set_nodelay(true);
+            crate::server::configure_tcp_stream(&s, Duration::from_secs(30));
             let addr = s.peer_addr()?;
             Ok((Box::pin(s), addr))
         }
         RelayUrl::Ws(u) => {
+            let connector = tokio_tungstenite::Connector::Rustls(ws_tls_config());
             let (ws, _) = tokio::time::timeout(
                 HANDSHAKE_TIMEOUT,
-                tokio_tungstenite::connect_async(u.as_str()),
+                tokio_tungstenite::connect_async_tls_with_config(
+                    u.as_str(),
+                    None,
+                    true,
+                    Some(connector),
+                ),
             )
             .await??;
             let addr = match ws.get_ref() {
-                tokio_tungstenite::MaybeTlsStream::Plain(s) => s.peer_addr().ok(),
-                tokio_tungstenite::MaybeTlsStream::Rustls(s) => s.get_ref().0.peer_addr().ok(),
+                tokio_tungstenite::MaybeTlsStream::Plain(s) => {
+                    crate::server::configure_tcp_stream(s, Duration::from_secs(30));
+                    s.peer_addr().ok()
+                }
+                tokio_tungstenite::MaybeTlsStream::Rustls(s) => {
+                    let tcp = s.get_ref().0;
+                    crate::server::configure_tcp_stream(tcp, Duration::from_secs(30));
+                    tcp.peer_addr().ok()
+                }
                 _ => None,
             }
             .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0)));
@@ -146,11 +179,12 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     use tokio_tungstenite::tungstenite::Message;
-    let (ours, theirs) = tokio::io::duplex(64 * 1024);
+    let (ours, theirs) = tokio::io::duplex(128 * 1024);
     let (mut sink, mut stream) = ws.split();
     let (mut rd, mut wr) = tokio::io::split(theirs);
     tokio::spawn(async move {
-        let mut buf = vec![0u8; 16 * 1024];
+        // Keep binary frames well within the 64 KiB relay protocol cap (docs/RELAY.md §1).
+        let mut buf = vec![0u8; 32 * 1024];
         loop {
             match rd.read(&mut buf).await {
                 Ok(0) | Err(_) => break,
@@ -559,6 +593,14 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(pings >= 2, "{pings}");
+    }
+
+    #[test]
+    fn ws_tls_config_is_reused_for_session_resumption() {
+        let a = ws_tls_config();
+        let b = ws_tls_config();
+        assert!(Arc::ptr_eq(&a, &b));
+        assert_eq!(a.alpn_protocols, vec![b"http/1.1".to_vec()]);
     }
 
     /// Extract the uncompressed P-256 point from a certificate (test helper):

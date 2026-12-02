@@ -1222,3 +1222,114 @@ async fn phone_statistics_count_foreground_time_once_and_list_devices() {
     let (_, v) = c.get("/v1/stats/remote").await;
     assert_eq!(v["totals"]["messages"], 0);
 }
+
+#[tokio::test]
+async fn http2_multiplexing_and_gzip_compression_work_alongside_http1() {
+    use flate2::read::GzDecoder;
+    use std::io::Read as _;
+
+    let f = start().await;
+    let c = Client::new(&f);
+    pair(&f, &c, None).await;
+
+    // 1. Negotiate HTTP/2 (ALPN "h2") with the same paired client identity.
+    let h2_cfg = switchtether_core::tls::client::client_config_with_alpn(
+        &c._id,
+        &f.server_fp,
+        vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+    )
+    .unwrap();
+    let tcp = tokio::net::TcpStream::connect(f.addr).await.unwrap();
+    let name = rustls::pki_types::ServerName::try_from("switchtether.local").unwrap();
+    let tls = TlsConnector::from(h2_cfg).connect(name, tcp).await.unwrap();
+    assert_eq!(
+        tls.get_ref().1.alpn_protocol(),
+        Some(b"h2".as_slice()),
+        "server should prefer h2 when offered"
+    );
+
+    let (sender, conn) = hyper::client::conn::http2::handshake(
+        hyper_util::rt::TokioExecutor::new(),
+        TokioIo::new(tls),
+    )
+    .await
+    .unwrap();
+    let conn_task = tokio::spawn(conn);
+
+    // 2. Fire 6 concurrent requests over the single HTTP/2 connection, requesting gzip.
+    let mut futs = Vec::new();
+    for _ in 0..6 {
+        let mut s = sender.clone();
+        futs.push(tokio::spawn(async move {
+            let req = Request::builder()
+                .method("GET")
+                .uri("https://switchtether.local/v1/capabilities")
+                .header("accept-encoding", "gzip")
+                .body(Full::new(Bytes::new()))
+                .unwrap();
+            let resp = s.send_request(req).await.unwrap();
+            assert_eq!(resp.version(), hyper::Version::HTTP_2);
+            assert_eq!(resp.status(), 200);
+            let headers = resp.headers().clone();
+            let raw = resp.into_body().collect().await.unwrap().to_bytes();
+            (headers, raw)
+        }));
+    }
+    for fut in futs {
+        let (headers, raw) = fut.await.unwrap();
+        assert_eq!(
+            headers
+                .get("content-encoding")
+                .and_then(|v| v.to_str().ok()),
+            Some("gzip"),
+            "large JSON /v1/capabilities response should be gzipped"
+        );
+        assert!(headers
+            .get_all("vary")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .any(|v| v.eq_ignore_ascii_case("accept-encoding")));
+        let mut decoded = String::new();
+        GzDecoder::new(&raw[..])
+            .read_to_string(&mut decoded)
+            .unwrap();
+        let json: Value = serde_json::from_str(&decoded).unwrap();
+        assert!(json["features"].is_array());
+        assert!(raw.len() < decoded.len());
+    }
+
+    // 3. Explicit gzip;q=0 returns uncompressed JSON on the same HTTP/2 connection.
+    let mut s = sender.clone();
+    let req = Request::builder()
+        .method("GET")
+        .uri("https://switchtether.local/v1/capabilities")
+        .header("accept-encoding", "gzip;q=0")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let resp = s.send_request(req).await.unwrap();
+    assert_eq!(resp.status(), 200);
+    assert!(resp.headers().get("content-encoding").is_none());
+    let raw = resp.into_body().collect().await.unwrap().to_bytes();
+    let json: Value = serde_json::from_slice(&raw).unwrap();
+    assert!(json["features"].is_array());
+
+    // 4. Small JSON responses (< 1 KiB) are left uncompressed even when gzip is requested.
+    let req = Request::builder()
+        .method("GET")
+        .uri("https://switchtether.local/v1/health")
+        .header("accept-encoding", "gzip")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let resp = s.send_request(req).await.unwrap();
+    assert_eq!(resp.status(), 200);
+    assert!(resp.headers().get("content-encoding").is_none());
+
+    // 5. HTTP/1.1 clients (and WebSocket upgrades) still work concurrently on the same server.
+    let (status, _) = c.get("/v1/health").await;
+    assert_eq!(status, 200);
+
+    drop(s);
+    drop(sender);
+    let _ = tokio::time::timeout(Duration::from_secs(2), conn_task).await;
+    f.handle.shutdown().await;
+}

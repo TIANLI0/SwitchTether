@@ -110,7 +110,7 @@ pub fn server_config(
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_client_cert_verifier(verifier)
         .with_single_cert(vec![identity.certificate()], identity.private_key())?;
-    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     // No session resumption tickets: every connection re-proves the client key.
     cfg.send_tls13_tickets = 0;
     cfg.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
@@ -185,6 +185,19 @@ pub mod client {
         client_identity: &ServerIdentity,
         server_fingerprint: &str,
     ) -> anyhow::Result<Arc<rustls::ClientConfig>> {
+        client_config_with_alpn(
+            client_identity,
+            server_fingerprint,
+            vec![b"http/1.1".to_vec()],
+        )
+    }
+
+    /// Build a TLS 1.3 client config with custom ALPN protocols (e.g. `h2`).
+    pub fn client_config_with_alpn(
+        client_identity: &ServerIdentity,
+        server_fingerprint: &str,
+        alpn_protocols: Vec<Vec<u8>>,
+    ) -> anyhow::Result<Arc<rustls::ClientConfig>> {
         let mut cfg = rustls::ClientConfig::builder_with_provider(provider())
             .with_protocol_versions(&[&rustls::version::TLS13])?
             .dangerous()
@@ -195,7 +208,7 @@ pub mod client {
                 vec![client_identity.certificate()],
                 client_identity.private_key(),
             )?;
-        cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        cfg.alpn_protocols = alpn_protocols;
         Ok(Arc::new(cfg))
     }
 }

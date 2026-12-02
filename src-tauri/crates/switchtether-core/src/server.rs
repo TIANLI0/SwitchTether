@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use hyper_util::rt::{TokioIo, TokioTimer};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use parking_lot::Mutex;
 use serde::Serialize;
 use tokio::net::TcpListener;
@@ -286,6 +286,17 @@ impl RemoteServer {
     }
 }
 
+/// Tune a TCP connection for low latency and timely dead-peer detection.
+pub(crate) fn configure_tcp_stream(stream: &tokio::net::TcpStream, keepalive_idle: Duration) {
+    let _ = stream.set_nodelay(true);
+    let ka = socket2::TcpKeepalive::new()
+        .with_time(keepalive_idle)
+        .with_interval(Duration::from_secs(15));
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let ka = ka.with_retries(3);
+    let _ = socket2::SockRef::from(stream).set_tcp_keepalive(&ka);
+}
+
 fn bind_v6_only(port: u16) -> std::io::Result<TcpListener> {
     use socket2::{Domain, Protocol, Socket, Type};
     let sock = Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::TCP))?;
@@ -342,7 +353,7 @@ async fn accept_loop(
             drop(tcp);
             continue;
         }
-        let _ = tcp.set_nodelay(true);
+        configure_tcp_stream(&tcp, Duration::from_secs(45));
         let ctx = ctx.clone();
         let acceptor = acceptor.clone();
         let router = router.clone();
@@ -400,12 +411,20 @@ async fn serve_connection<S>(
 
     let svc = router.layer(axum::Extension(peer));
     let hyper_svc = hyper_util::service::TowerToHyperService::new(svc);
-    let conn = hyper::server::conn::http1::Builder::new()
+    let mut builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
+    builder
+        .http1()
         .timer(TokioTimer::new())
         .header_read_timeout(Duration::from_secs(30))
-        .keep_alive(true)
-        .serve_connection(TokioIo::new(tls), hyper_svc)
-        .with_upgrades();
+        .keep_alive(true);
+    builder
+        .http2()
+        .timer(TokioTimer::new())
+        .keep_alive_interval(Some(Duration::from_secs(60)))
+        .keep_alive_timeout(Duration::from_secs(20))
+        .adaptive_window(true)
+        .max_concurrent_streams(64);
+    let conn = builder.serve_connection_with_upgrades(TokioIo::new(tls), hyper_svc);
     tokio::pin!(conn);
     tokio::select! {
         res = conn.as_mut() => {

@@ -32,11 +32,12 @@ encoding_rs = "0.8"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "sync", "time", "io-util", "process", "fs", "signal"] }
 tokio-util = { version = "0.7", features = ["rt", "io"] }
 axum = { version = "0.7", features = ["ws", "macros"] }
-hyper = { version = "1", features = ["server", "client", "http1"] }
-hyper-util = { version = "0.1", features = ["tokio", "server", "http1", "service"] }
+hyper = { version = "1", features = ["server", "client", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["tokio", "server", "server-auto", "http1", "http2", "service"] }
 tower = { version = "0.4", features = ["util"] }
 http = "1"
 http-body-util = "0.1"
+flate2 = "1"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
@@ -75,4 +76,4 @@ keyring = { version = "3.6", features = ["async-secret-service", "tokio", "crypt
 [dev-dependencies]
 tempfile = "3"
 tokio = { version = "1", features = ["test-util"] }
-hyper = { version = "1", features = ["client", "http1"] }
+hyper = { version = "1", features = ["client", "http1", "http2"] }
