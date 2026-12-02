@@ -1,8 +1,6 @@
 <div align="center">
 
-<img src="src/assets/icons/logo.svg" width="76" alt="SwitchTether desktop icon" />
-&nbsp;&nbsp;&nbsp;&nbsp;
-<img src="docs/images/brand/android-icon.svg" width="84" alt="SwitchTether Android icon" />
+<img src="docs/images/brand/icon.svg" width="88" alt="SwitchTether icon" />
 
 # SwitchTether
 
