@@ -9,7 +9,7 @@
 //! from the `session/update` notifications ([`super::AcpMapper`]); the conversation itself is
 //! stored by agy in its usual data directory, so it stays in agy's own history.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -58,6 +58,8 @@ enum PendingKind {
     PermissionQuestion,
     /// Direct question / user-input RPC (`session/ask_question`, `session/request_user_input`, etc.).
     DirectQuestion,
+    /// agy settles the turn and receives the answer as the next prompt.
+    PromptQuestion,
 }
 
 struct PendingPermission {
@@ -104,11 +106,10 @@ struct Core {
     pending: Mutex<HashMap<String, PendingPermission>>,
     resolved: Mutex<HashMap<String, String>>,
     state: Arc<Mutex<State>>,
-    /// A `session/prompt` is in flight (ACP allows one per session).
-    prompting: Arc<AtomicBool>,
-    /// Messages sent from the phone while a prompt is already in flight; drained FIFO once each
-    /// turn finishes so mid-turn messages never fail with 409 Conflict.
-    queued: Mutex<VecDeque<(String, Vec<ImageAttachment>)>>,
+    /// The newest prompt owns the update stream after steering.
+    prompts: Mutex<Vec<u64>>,
+    send_gate: tokio::sync::Mutex<()>,
+    respond_gate: tokio::sync::Mutex<()>,
     mapper: Arc<Mutex<AcpMapper>>,
 }
 
@@ -153,9 +154,22 @@ impl Core {
         let rd = self.clone();
         tokio::spawn(async move {
             let mut lines = BufReader::new(reader).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                if let Ok(v) = serde_json::from_str::<Value>(&line) {
-                    rd.on_message(v).await;
+            let mut refresh = tokio::time::interval(Duration::from_secs(1));
+            refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    line = lines.next_line() => {
+                        let Ok(Some(line)) = line else { break };
+                        if let Ok(value) = serde_json::from_str::<Value>(&line) {
+                            rd.on_message(value).await;
+                        }
+                    }
+                    _ = refresh.tick() => {
+                        if let Ok(sid) = rd.sid() {
+                            let mut mapper = rd.mapper.lock();
+                            mapper.recover_task_updates(&sid, &mut rd.log.lock(), false);
+                        }
+                    }
                 }
             }
             rd.on_exit();
@@ -213,10 +227,9 @@ impl Core {
                 .and_then(Value::as_str)
                 .map(str::to_string)
                 .or_else(|| super::option_current(&st.config, "mode"));
-            self.mapper
-                .lock()
-                .set_model(super::option_current(&st.config, "model"));
         }
+        let model = super::option_current(&self.state.lock().config, "model");
+        self.mapper.lock().set_model(model);
         if let Some(model) = options.model.as_deref().filter(|m| *m != "default") {
             self.apply_model(model, options.effort.as_deref())
                 .await
@@ -229,7 +242,7 @@ impl Core {
         if let Some(mode) = options
             .permission_mode
             .as_deref()
-            .filter(|m| *m != "default" && *m != FULL_ACCESS)
+            .filter(|m| *m != FULL_ACCESS)
         {
             self.apply_acp_mode(mode)
                 .await
@@ -376,7 +389,8 @@ impl Core {
         }
 
         // Toggling `--dangerously-skip-permissions`: requires restarting `agy acp` while idle.
-        if self.prompting.load(Ordering::SeqCst) {
+        let _send = self.send_gate.lock().await;
+        if !self.prompts.lock().is_empty() {
             return Err(ApiError::conflict(
                 "Wait for the current turn to finish (or interrupt it) before toggling Bypass permissions.",
             ));
@@ -456,6 +470,8 @@ impl Core {
                             None => Ok(v.get("result").cloned().unwrap_or(Value::Null)),
                         };
                         let _ = tx.send(r);
+                    } else {
+                        self.finish_prompt(n, &v);
                     }
                 }
             }
@@ -522,11 +538,62 @@ impl Core {
                     }
                     _ => {
                         let mut mapper = self.mapper.lock();
+                        self.track_tool_question(update, &mapper);
                         mapper.apply(update, &mut self.log.lock(), true);
                     }
                 }
             }
             _ => {}
+        }
+    }
+
+    fn track_tool_question(&self, update: &Value, mapper: &AcpMapper) {
+        let Some(id) = update.get("toolCallId").and_then(Value::as_str) else {
+            return;
+        };
+        let status = update.get("status").and_then(Value::as_str);
+        let mut pending = self.pending.lock();
+        if matches!(status, Some("completed" | "failed")) {
+            if pending
+                .get(id)
+                .is_some_and(|p| p.kind == PendingKind::PromptQuestion)
+            {
+                pending.remove(id);
+                self.resolved
+                    .lock()
+                    .entry(id.into())
+                    .or_insert_with(|| "agent".into());
+            }
+        } else if status == Some("pending") && !self.resolved.lock().contains_key(id) {
+            let previous = mapper.tools.get(id).unwrap_or(&Value::Null);
+            if update
+                .get("name")
+                .or_else(|| previous.get("name"))
+                .and_then(Value::as_str)
+                != Some("ask_question")
+            {
+                return;
+            }
+            let input = update
+                .get("rawInput")
+                .or_else(|| update.get("args"))
+                .or_else(|| previous.get("rawInput"))
+                .or_else(|| previous.get("args"))
+                .unwrap_or(&Value::Null);
+            if let Some(question) = super::transcript::build_question_event(
+                id,
+                input,
+                false,
+                None,
+                &crate::util::now_rfc3339(),
+            ) {
+                pending.entry(id.into()).or_insert(PendingPermission {
+                    rpc_id: Value::Null,
+                    options: Vec::new(),
+                    event_id: question.id,
+                    kind: PendingKind::PromptQuestion,
+                });
+            }
         }
     }
 
@@ -555,10 +622,6 @@ impl Core {
             .or_else(|| tool.get("args"))
             .cloned()
             .unwrap_or(Value::Null);
-        let command = input
-            .get("CommandLine")
-            .or_else(|| input.get("command"))
-            .cloned();
         let title = tool
             .get("title")
             .and_then(Value::as_str)
@@ -577,7 +640,6 @@ impl Core {
             ) {
                 let q_event_id = q.id.clone();
                 q.parent_id = call_id.map(|c| format!("tc:{c}"));
-                self.log.lock().upsert(q, true);
                 self.pending.lock().insert(
                     rid,
                     PendingPermission {
@@ -587,7 +649,7 @@ impl Core {
                         kind: PendingKind::PermissionQuestion,
                     },
                 );
-                self.state.lock().status = "waiting";
+                self.log.lock().upsert(q, true);
                 return;
             }
         }
@@ -599,15 +661,14 @@ impl Core {
             crate::util::now_rfc3339(),
             json!({
                 "requestId": rid, "kind": kind, "title": title,
-                "detail": input.get("toolSummary"),
-                "toolName": tool.get("name"), "command": command,
+                "detail": redacted_input.get("toolSummary"),
+                "toolName": tool.get("name"), "command": redacted_input.get("CommandLine").or_else(|| redacted_input.get("command")),
                 "cwd": self.cwd.to_string_lossy(), "input": redacted_input,
                 "options": approval_options(&options), "resolved": false,
                 "toolUseId": call_id,
             }),
         );
         d.parent_id = call_id.map(|c| format!("tc:{c}"));
-        self.log.lock().upsert(d, true);
         self.pending.lock().insert(
             rid,
             PendingPermission {
@@ -617,7 +678,7 @@ impl Core {
                 kind: PendingKind::Permission,
             },
         );
-        self.state.lock().status = "waiting";
+        self.log.lock().upsert(d, true);
     }
 
     fn on_question_rpc(&self, rpc_id: Value, p: Value) {
@@ -653,7 +714,6 @@ impl Core {
                 )
             });
         let event_id = draft.id.clone();
-        self.log.lock().upsert(draft, true);
         self.pending.lock().insert(
             rid,
             PendingPermission {
@@ -663,7 +723,7 @@ impl Core {
                 kind: PendingKind::DirectQuestion,
             },
         );
-        self.state.lock().status = "waiting";
+        self.log.lock().upsert(draft, true);
     }
 
     fn on_exit(&self) {
@@ -675,8 +735,12 @@ impl Core {
             st.liveness = Liveness::Ended;
             st.status = "completed";
         }
-        self.prompting.store(false, Ordering::SeqCst);
-        self.queued.lock().clear();
+        if !self.prompts.lock().is_empty() {
+            self.mapper
+                .lock()
+                .end_turn("error", None, &mut self.log.lock(), true);
+        }
+        self.prompts.lock().clear();
         for (_, tx) in self.replies.lock().drain() {
             let _ = tx.send(Err(json!({ "message": "process exited" })));
         }
@@ -694,7 +758,9 @@ impl Core {
                 e.data["decision"] = json!("cancelled");
                 e.data["by"] = json!(by);
             });
-            rpc_ids.push(p.rpc_id);
+            if p.kind != PendingKind::PromptQuestion {
+                rpc_ids.push(p.rpc_id);
+            }
         }
         rpc_ids
     }
@@ -740,17 +806,16 @@ impl Core {
         Ok(json!({ "title": clean }))
     }
 
-    /// Sends one `session/prompt` request on stdio and returns the oneshot receiver for its reply.
-    async fn start_one_prompt(
+    async fn send_prompt(
         &self,
         text: &str,
         images: &[ImageAttachment],
-    ) -> ApiResult<oneshot::Receiver<Result<Value, Value>>> {
+        display_text: &str,
+    ) -> ApiResult<()> {
+        let _send = self.send_gate.lock().await;
         let sid = self.sid()?;
-        {
-            let mut st = self.state.lock();
-            st.status = "busy";
-            st.last_active_at_ms = crate::util::now_ms();
+        if self.state.lock().liveness != Liveness::Live {
+            return Err(ApiError::conflict("the agy process has exited"));
         }
         let mut prompt = vec![json!({ "type": "text", "text": text })];
         for img in images {
@@ -758,101 +823,134 @@ impl Core {
                 json!({ "type": "image", "mimeType": img.media_type, "data": img.data_base64 }),
             );
         }
-        self.mapper
-            .lock()
-            .start_turn_with_user(text, images, &mut self.log.lock(), true);
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
-        let (tx, rx) = oneshot::channel();
-        self.replies.lock().insert(id, tx);
-        self.write_line(&json!({
-            "jsonrpc": "2.0", "id": id, "method": "session/prompt",
-            "params": { "sessionId": sid, "prompt": prompt },
-        }))
-        .await
-        .inspect_err(|_| {
-            self.replies.lock().remove(&id);
-        })?;
-        Ok(rx)
+        {
+            let mut prompts = self.prompts.lock();
+            if prompts.len() >= 16 {
+                return Err(ApiError::conflict(
+                    "Too many outstanding Antigravity messages",
+                ));
+            }
+            prompts.push(id);
+            self.state.lock().last_active_at_ms = crate::util::now_ms();
+            self.mapper.lock().start_turn_with_user(
+                display_text,
+                images,
+                &mut self.log.lock(),
+                true,
+            );
+        }
+        if let Err(error) = self
+            .write_line(&json!({
+                "jsonrpc": "2.0", "id": id, "method": "session/prompt",
+                "params": { "sessionId": sid, "prompt": prompt },
+            }))
+            .await
+        {
+            self.finish_prompt(id, &json!({ "error": { "message": error.message } }));
+            return Err(error);
+        }
+        Ok(())
     }
 
-    /// Dispatches one `session/prompt` (`self.prompting` must already be `true`) and spawns a
-    /// watcher that settles the turn and drains any queued messages in FIFO order.
-    async fn dispatch_prompt(
-        self: &Arc<Self>,
-        text: &str,
-        images: &[ImageAttachment],
-    ) -> ApiResult<()> {
-        let mut rx = match self.start_one_prompt(text, images).await {
-            Ok(rx) => rx,
-            Err(e) => {
-                self.prompting.store(false, Ordering::SeqCst);
-                return Err(e);
-            }
+    // Handle settlements in the reader to preserve their order relative to updates.
+    fn finish_prompt(&self, id: u64, reply: &Value) {
+        let mut prompts = self.prompts.lock();
+        let Some(index) = prompts.iter().position(|&pending| pending == id) else {
+            return;
         };
-        let core = Arc::clone(self);
-        tokio::spawn(async move {
-            loop {
-                let r = rx.await;
-                {
-                    let mut m = core.mapper.lock();
-                    let mut lg = core.log.lock();
-                    match &r {
-                        Ok(Ok(v)) => {
-                            let reason = v
-                                .get("stopReason")
-                                .and_then(Value::as_str)
-                                .unwrap_or("end_turn");
-                            m.end_turn(reason, v.get("usage"), &mut lg, true);
-                        }
-                        Ok(Err(e)) => {
-                            m.end_turn("error", None, &mut lg, true);
-                            lg.upsert(
-                                EventDraft::new(
-                                    format!("agy-error:{}", crate::util::now_ms()),
-                                    "error",
-                                    crate::util::now_rfc3339(),
-                                    json!({ "message": rpc_message(e) }),
-                                ),
-                                true,
-                            );
-                        }
-                        Err(_) => m.end_turn("cancelled", None, &mut lg, true),
-                    }
-                }
-                let next = {
-                    let mut q = core.queued.lock();
-                    if core.state.lock().liveness == Liveness::Live {
-                        q.pop_front()
-                    } else {
-                        q.clear();
-                        None
-                    }
-                };
-                if let Some((next_text, next_images)) = next {
-                    match core.start_one_prompt(&next_text, &next_images).await {
-                        Ok(next_rx) => {
-                            rx = next_rx;
-                            continue;
-                        }
-                        Err(e) => {
-                            log::warn!("[agy] failed to dispatch queued prompt: {}", e.message);
-                        }
-                    }
-                }
-                core.prompting.store(false, Ordering::SeqCst);
-                let mut st = core.state.lock();
-                if st.liveness == Liveness::Live {
-                    st.status = "idle";
-                }
-                st.last_active_at_ms = crate::util::now_ms();
-                break;
+        let latest = index + 1 == prompts.len();
+        prompts.remove(index);
+        let error = reply.get("error");
+        let mut mapper = self.mapper.lock();
+        let mut lg = self.log.lock();
+        if let Some(error) = error {
+            lg.upsert(
+                EventDraft::new(
+                    format!("agy-error:{id}"),
+                    "error",
+                    crate::util::now_rfc3339(),
+                    json!({ "message": rpc_message(error) }),
+                ),
+                true,
+            );
+        }
+        if latest && (error.is_none() || prompts.is_empty()) {
+            prompts.clear();
+            let reason = if error.is_some() {
+                "error"
+            } else {
+                reply
+                    .pointer("/result/stopReason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("end_turn")
+            };
+            if let Ok(sid) = self.sid() {
+                mapper.recover_task_updates(&sid, &mut lg, true);
             }
-        });
-        Ok(())
+            mapper.end_turn(reason, reply.pointer("/result/usage"), &mut lg, true);
+        }
+    }
+
+    fn answer_prompt(
+        &self,
+        pending: &PendingPermission,
+        answers: Option<&Value>,
+    ) -> ApiResult<(String, String)> {
+        let lg = self.log.lock();
+        let questions = lg
+            .get(&pending.event_id)
+            .and_then(|e| e.data["questions"].as_array())
+            .ok_or_else(|| ApiError::not_found("question is no longer available"))?;
+        let mut replies = Vec::new();
+        for q in questions {
+            let question = q["question"].as_str().unwrap_or_default();
+            let value = answers
+                .and_then(|a| a.get(question))
+                .and_then(Value::as_str)
+                .filter(|a| !a.trim().is_empty())
+                .ok_or_else(|| ApiError::validation("Please answer every Antigravity question"))?;
+            if questions.len() == 1 {
+                if let Some(index) = q["options"]
+                    .as_array()
+                    .and_then(|options| options.iter().position(|opt| opt["label"] == value))
+                {
+                    return Ok(((index + 1).to_string(), value.to_string()));
+                }
+                return Ok((value.to_string(), value.to_string()));
+            }
+            replies.push(format!("{question}: {value}"));
+        }
+        let reply = replies.join("\n");
+        Ok((reply.clone(), reply))
     }
 }
 
 impl ManagedAgy {
+    fn resolve_request(
+        &self,
+        request_id: &str,
+        event_id: &str,
+        decision: &str,
+        answers: Option<Value>,
+        by: &str,
+    ) -> Value {
+        self.core
+            .resolved
+            .lock()
+            .insert(request_id.into(), by.into());
+        let ev = self.core.log.lock().update(event_id, true, |e| {
+            e.data["resolved"] = json!(true);
+            e.data["decision"] = json!(decision);
+            e.data["by"] = json!(by);
+            if let Some(mut ans) = answers {
+                crate::redact::redact_json(&mut ans);
+                e.data["answers"] = ans;
+            }
+        });
+        json!({ "resolved": true, "event": ev })
+    }
+
     /// Starts `agy acp` in `options.cwd` and opens (or resumes) the conversation.
     pub async fn spawn(
         id: String,
@@ -912,8 +1010,9 @@ impl ManagedAgy {
                 context: None,
                 images: false,
             })),
-            prompting: Arc::new(AtomicBool::new(false)),
-            queued: Mutex::new(VecDeque::new()),
+            prompts: Mutex::new(Vec::new()),
+            send_gate: tokio::sync::Mutex::new(()),
+            respond_gate: tokio::sync::Mutex::new(()),
             mapper: Arc::new(Mutex::new(AcpMapper::new(run))),
         });
         core.spawn_reader(reader);
@@ -953,7 +1052,7 @@ impl ManagedSession for ManagedAgy {
         }
         if !self.core.pending.lock().is_empty() {
             "waiting"
-        } else if self.core.prompting.load(Ordering::SeqCst) {
+        } else if !self.core.prompts.lock().is_empty() {
             "busy"
         } else {
             "idle"
@@ -980,6 +1079,18 @@ impl ManagedSession for ManagedAgy {
     fn has_pending_requests(&self) -> bool {
         !self.core.pending.lock().is_empty()
     }
+    fn waiting_for(&self) -> Option<&'static str> {
+        let pending = self.core.pending.lock();
+        if pending
+            .values()
+            .any(|request| request.kind == PendingKind::Permission)
+        {
+            Some("permission prompt")
+        } else {
+            (!pending.is_empty()).then_some("question")
+        }
+    }
+
     fn supports_images(&self) -> bool {
         self.core.state.lock().images
     }
@@ -1002,26 +1113,11 @@ impl ManagedSession for ManagedAgy {
                 "This Antigravity session does not accept images.",
             ));
         }
-        // ACP allows one `session/prompt` in flight at a time. Queue mid-turn messages FIFO
-        // under the queue lock so sending while Antigravity is busy (or right after cancel)
-        // succeeds and runs automatically as soon as the current turn settles.
-        {
-            let mut q = self.core.queued.lock();
-            if self.core.prompting.swap(true, Ordering::SeqCst) {
-                if q.len() >= 16 {
-                    return Err(ApiError::conflict(
-                        "Too many messages queued for Antigravity; wait for the current turn to finish",
-                    ));
-                }
-                q.push_back((text.to_string(), images.to_vec()));
-                return Ok(());
-            }
-        }
-        self.core.dispatch_prompt(text, images).await
+        self.core.send_prompt(text, images, text).await
     }
 
     async fn interrupt(&self) -> ApiResult<()> {
-        self.core.queued.lock().clear();
+        let _send = self.core.send_gate.lock().await;
         let sid = self.core.sid()?;
         self.core
             .write_line(
@@ -1047,6 +1143,7 @@ impl ManagedSession for ManagedAgy {
         answers: Option<Value>,
         by: &str,
     ) -> ApiResult<Value> {
+        let _answer = self.core.respond_gate.lock().await;
         let pending = {
             let mut p = self.core.pending.lock();
             match p.remove(request_id) {
@@ -1061,7 +1158,29 @@ impl ManagedSession for ManagedAgy {
                 }
             }
         };
+        if pending.kind == PendingKind::PromptQuestion {
+            let result = if matches!(decision, "abort" | "cancel" | "decline") {
+                self.interrupt().await
+            } else {
+                match self.core.answer_prompt(&pending, answers.as_ref()) {
+                    Ok((text, display)) => {
+                        self.core
+                            .send_prompt(&text, &[], &crate::redact::redact_text(&display))
+                            .await
+                    }
+                    Err(error) => Err(error),
+                }
+            };
+            if let Err(error) = result {
+                if self.liveness() == Liveness::Live {
+                    self.core.pending.lock().insert(request_id.into(), pending);
+                }
+                return Err(error);
+            }
+            return Ok(self.resolve_request(request_id, &pending.event_id, decision, answers, by));
+        }
         let rpc_result = match pending.kind {
+            PendingKind::PromptQuestion => unreachable!("prompt questions handled above"),
             PendingKind::DirectQuestion => match decision {
                 "abort" | "cancel" | "decline" => json!({ "outcome": "cancelled" }),
                 _ => json!({ "answers": answers.clone().unwrap_or_else(|| json!({})) }),
@@ -1105,29 +1224,21 @@ impl ManagedSession for ManagedAgy {
                 json!({ "outcome": outcome })
             }
         };
-        self.core
+        if let Err(error) = self
+            .core
             .write_line(&json!({ "jsonrpc": "2.0", "id": pending.rpc_id, "result": rpc_result }))
-            .await?;
-        self.core
-            .resolved
-            .lock()
-            .insert(request_id.to_string(), by.to_string());
-        let ev = self.core.log.lock().update(&pending.event_id, true, |e| {
-            e.data["resolved"] = json!(true);
-            e.data["decision"] = json!(decision);
-            e.data["by"] = json!(by);
-            if let Some(mut ans) = answers.clone() {
-                crate::redact::redact_json(&mut ans);
-                e.data["answers"] = ans;
+            .await
+        {
+            if self.liveness() == Liveness::Live {
+                self.core.pending.lock().insert(request_id.into(), pending);
             }
-        });
-        if self.core.pending.lock().is_empty() {
-            self.core.state.lock().status = "busy";
+            return Err(error);
         }
+        let resolved = self.resolve_request(request_id, &pending.event_id, decision, answers, by);
         if decision == "abort" {
             let _ = self.interrupt().await;
         }
-        Ok(json!({ "resolved": true, "event": ev }))
+        Ok(resolved)
     }
 
     fn kill(&self) {
@@ -1214,7 +1325,8 @@ impl ManagedSession for ManagedAgy {
                 if !crate::agents::valid_agent_id(&task) {
                     return Err(ApiError::validation("invalid task id"));
                 }
-                super::task_output(&self.core.log.lock(), &task)
+                let sid = self.core.sid()?;
+                super::task_output(&self.core.log.lock(), &task, &sid)
             }
             "plan" => {
                 let brain = self.native_session_id().and_then(|sid| {
@@ -1547,5 +1659,85 @@ mod tests {
             .iter()
             .any(|e| e.kind == "assistant_message" && e.data["text"] == "done"));
         s.kill();
+    }
+    #[tokio::test]
+    async fn pending_tool_question_is_answered_by_the_next_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let (client, server) = tokio::io::duplex(1 << 20);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let mut rec = recording(&["new"]);
+        let settled = |id| json!({"dir":"in","msg":{"id":id,"result":{"stopReason":"end_turn"}}});
+        let request = |id| json!({"dir":"out","msg":{"id":id,"method":"session/prompt"}});
+        let update = |update: Value| json!({"dir":"in","msg":{"method":"session/update","params":{"update":update}}});
+        rec.extend([
+            request(100),
+            update(json!({
+                "sessionUpdate":"tool_call", "toolCallId":"bird", "name":"ask_question",
+                "status":"in_progress",
+                "rawInput":{"questions":[{"question":"Bird?", "options":["PELICAN","ALBATROSS"]}]}
+            })),
+            update(json!({"sessionUpdate":"tool_call_update","toolCallId":"bird","status":"pending"})),
+            settled(100),
+            request(101),
+            update(json!({
+                "sessionUpdate":"tool_call_update","toolCallId":"bird","name":"ask_question",
+                "status":"completed",
+                "rawInput":{"questions":[{"question":"Bird?", "options":["PELICAN","ALBATROSS"]}]}
+            })),
+            update(json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ALBATROSS"}})),
+            settled(101),
+        ]);
+        tokio::spawn(fake_agy(rec, server, seen.clone(), None));
+        let (rd, wr) = tokio::io::split(client);
+        let log = Arc::new(Mutex::new(SessionLog::new("agy:test", None)));
+        let s = ManagedAgy::start(
+            "test".into(),
+            options(dir.path()),
+            log.clone(),
+            rd,
+            Box::new(wr),
+            None,
+        )
+        .await
+        .unwrap();
+        s.send_message("Ask me which bird.").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if log.lock().get("q:bird").is_some() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(s.status(), "waiting");
+        assert_eq!(s.waiting_for(), Some("question"));
+        assert!(s
+            .respond("bird", "submit", None, None, None, "phone")
+            .await
+            .is_err());
+        let answers = json!({"Bird?":"ALBATROSS"});
+        s.respond("bird", "submit", None, None, Some(answers.clone()), "phone")
+            .await
+            .unwrap();
+        let error = s
+            .respond("bird", "submit", None, None, Some(answers.clone()), "other")
+            .await
+            .unwrap_err();
+        assert_eq!(error.details.unwrap()["resolvedBy"], "phone");
+        wait_idle(&s).await;
+        assert!(seen
+            .lock()
+            .iter()
+            .any(|msg| msg.pointer("/params/prompt/0/text") == Some(&json!("2"))));
+        let lg = log.lock();
+        assert_eq!(lg.get("q:bird").unwrap().data["answers"], answers);
+        assert!(lg
+            .iter()
+            .any(|event| event.kind == "user_message" && event.data["text"] == "ALBATROSS"));
+        assert!(lg
+            .iter()
+            .any(|event| event.kind == "assistant_message" && event.data["text"] == "ALBATROSS"));
     }
 }

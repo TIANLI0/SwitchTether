@@ -1103,3 +1103,24 @@ follows it, and returns its answer to the original session on request (PROTOCOL.
 
 Not done yet (planned): presets (`@审查` = agent + settings), several "@" in one message with answers side
 by side, delegating from a read-only (observed) session, an agent delegating by itself.
+
+## Antigravity background task rendering (2026-12-03)
+
+- `manage_task` list/status/kill/send_input now have descriptive titles in transcript
+  and ACP events. Status queries update the original background command without
+  treating the word "completed" in a RUNNING task log as completion. Generated task
+  logs use the existing outputFile payload path; traversal is rejected.
+- Android (SwitchTether-Android): localized actions/status, task ids/input, task list
+  and status/log fields; unfamiliar output retains its text rendering. No wire
+  schema change.
+- Verified: `cargo test -p switchtether-core` (323 unit tests + 27 integration tests
+  passed, 2 ignored), core all-targets Clippy, Android `:core:remote:test` (231 passed,
+  1 skipped), including new transcript/ACP and Android parser regressions; Android
+  app unit tests (598 passed), assembleDebug, app/core-ui/core-security lint and detekt.
+  Lint initially crashed with ZipException; the serial rerun passed.
+- Follow-up on agy 1.5.23 (Windows): the live smoke exercised Remote Core steering,
+  structured answers with a duplicate response rejected, image input, permission approval,
+  and background command list/status/log/input/cancellation. A real subagent
+  returned its answer. The Android emulator sent a steering message, submitted
+  a live Antigravity answer, and opened a task log after server restart.
+  See [AGY_REMOTE.md](AGY_REMOTE.md) for the verification scope.

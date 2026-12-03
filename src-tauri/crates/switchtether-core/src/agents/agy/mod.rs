@@ -11,7 +11,7 @@ pub mod live;
 pub mod managed;
 pub mod transcript;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use serde_json::{json, Value};
@@ -346,6 +346,8 @@ pub struct AcpMapper {
     subagent_calls: HashMap<String, String>,
     /// Background shell task id (full or short) -> spawning `toolCallId`.
     bg_tasks: HashMap<String, String>,
+    task_steps: HashSet<u64>,
+    last_task_scan: Option<std::time::Instant>,
     model: Option<String>,
 }
 
@@ -486,6 +488,113 @@ impl AcpMapper {
         }
     }
 
+    // Recent agy builds omit some tool results from ACP, notably manage_task.
+    // Read their generated transcript from this conversation and keep the ACP IDs
+    // so the timeline updates the existing cards.
+    pub(super) fn recover_task_updates(
+        &mut self,
+        session_id: &str,
+        log: &mut SessionLog,
+        settled: bool,
+    ) {
+        if !settled
+            && self
+                .last_task_scan
+                .is_some_and(|last| last.elapsed() < std::time::Duration::from_millis(500))
+        {
+            return;
+        }
+        let mut calls: Vec<_> = self
+            .tools
+            .iter()
+            .filter_map(|(id, call)| {
+                let name = call["name"].as_str()?;
+                let args = call.get("rawInput").or_else(|| call.get("args"))?;
+                let needs_result = transcript::is_background_control_tool(name)
+                    && tool_output(call).is_none()
+                    && matches!(call["status"].as_str(), Some("completed" | "failed"));
+                let needs_task_id = name == "run_command"
+                    && log
+                        .get(&format!("tc:{id}"))
+                        .is_some_and(|e| e.data.get("taskId").is_none())
+                    && args["WaitMsBeforeAsync"].as_u64().is_some_and(|ms| ms > 0);
+                if !needs_result && !needs_task_id {
+                    return None;
+                }
+                let event = log.get(&format!("tc:{id}"))?;
+                Some((
+                    event.seq,
+                    id.clone(),
+                    name.to_string(),
+                    args.clone(),
+                    event.ts.clone(),
+                ))
+            })
+            .collect();
+        if calls.is_empty() {
+            return;
+        }
+        self.last_task_scan = Some(std::time::Instant::now());
+        calls.sort_by_key(|c| c.0);
+        for (step, name, args, ts, result) in transcript::recent_task_results(session_id) {
+            if self.task_steps.contains(&step) {
+                continue;
+            }
+            let Some(timestamp) = chrono::DateTime::parse_from_rfc3339(&ts)
+                .ok()
+                .map(|ts| ts.timestamp_millis())
+            else {
+                continue;
+            };
+            let Some(index) = calls.iter().position(|(_, _, n, a, created)| {
+                n == &name
+                    && a == &args
+                    && chrono::DateTime::parse_from_rfc3339(created)
+                        .ok()
+                        .map(|ts| ts.timestamp_millis())
+                        .is_some_and(|ms| timestamp >= ms - 2_000)
+            }) else {
+                continue;
+            };
+            let id = &calls[index].1;
+            if name == "run_command" {
+                let Some((full, short)) = transcript::parse_background_task_id(&result) else {
+                    continue;
+                };
+                self.bg_tasks.insert(full, id.clone());
+                self.bg_tasks.insert(short.clone(), id.clone());
+                let path = transcript::parse_task_log_file(&result);
+                log.update(&format!("tc:{id}"), true, |e| {
+                    e.data["background"] = json!(true);
+                    e.data["taskId"] = json!(short);
+                    if matches!(e.data["status"].as_str(), Some("running" | "pending")) {
+                        e.data["status"] = json!("running");
+                    }
+                    if let Some(path) = path {
+                        e.data["outputFile"] = json!(path);
+                    }
+                });
+                if let Some(call) = self.tools.get_mut(id) {
+                    call["background"] = json!(true);
+                }
+            } else {
+                let cleaned = transcript::strip_timestamps_header(&result);
+                let failed = cleaned.starts_with("Encountered error in tool execution:");
+                self.tool(
+                    &json!({
+                        "toolCallId": id,
+                        "status": if failed { "failed" } else { "completed" },
+                        "rawOutput": { "output": cleaned },
+                    }),
+                    log,
+                    true,
+                );
+            }
+            self.task_steps.insert(step);
+            calls.remove(index);
+        }
+    }
+
     fn tool(&mut self, update: &Value, log: &mut SessionLog, publish: bool) {
         let Some(call_id) = update
             .get("toolCallId")
@@ -511,7 +620,16 @@ impl AcpMapper {
         };
         let name = merged.get("name").and_then(Value::as_str);
         let kind = merged.get("kind").and_then(Value::as_str);
-        let status = tool_status(merged.get("status").and_then(Value::as_str));
+        let out_text = tool_output(&merged);
+        let status = if name == Some("run_command")
+            && out_text
+                .as_deref()
+                .is_some_and(transcript::is_cancelled_command)
+        {
+            "interrupted"
+        } else {
+            tool_status(merged.get("status").and_then(Value::as_str))
+        };
         let input = merged
             .get("rawInput")
             .or_else(|| merged.get("args"))
@@ -525,13 +643,26 @@ impl AcpMapper {
             .filter_map(|l| l.get("path").and_then(Value::as_str))
             .map(|p| json!({ "path": normalize_acp_path(p) }))
             .collect();
-        let title = normalize_acp_title(
-            merged
-                .get("title")
-                .and_then(Value::as_str)
-                .or(name)
-                .unwrap_or("Tool"),
-        );
+        let raw_title = merged
+            .get("title")
+            .and_then(Value::as_str)
+            .or(name)
+            .unwrap_or("Tool");
+        let title = if name == Some("manage_task")
+            && matches!(
+                raw_title.trim().to_ascii_lowercase().as_str(),
+                "" | "manage_task"
+                    | "run manage_task"
+                    | "tool"
+                    | "list"
+                    | "status"
+                    | "kill"
+                    | "send_input"
+            ) {
+            transcript::manage_task_title(&input)
+        } else {
+            normalize_acp_title(raw_title)
+        };
         let mut data = json!({
             "callId": call_id,
             "name": name.unwrap_or("tool"),
@@ -572,7 +703,19 @@ impl AcpMapper {
             data["exitCode"] = json!(code);
         }
 
-        let out_text = tool_output(&merged);
+        let tc_event_id = format!("tc:{call_id}");
+        let existing = log.get(&tc_event_id);
+        if let Some(prev) = existing {
+            for key in ["background", "taskId", "outputFile", "finishedAt"] {
+                if let Some(value) = prev.data.get(key) {
+                    data[key] = value.clone();
+                }
+            }
+        }
+        let tool_started_at = existing.map_or_else(crate::util::now_rfc3339, |e| e.ts.clone());
+        let tool_turn = existing
+            .and_then(|e| e.turn_id.clone())
+            .unwrap_or_else(|| self.turn_id());
         if let Some(raw_out) = &out_text {
             if let Some((full_id, short_id)) = transcript::parse_background_task_id(raw_out) {
                 data["background"] = json!(true);
@@ -584,19 +727,15 @@ impl AcpMapper {
                     o.insert("background".into(), json!(true));
                 }
             }
-            if let Some(out_file) = transcript::parse_step_output_file(raw_out) {
+            if let Some(out_file) = transcript::parse_step_output_file(raw_out)
+                .or_else(|| transcript::parse_task_log_file(raw_out))
+            {
                 data["outputFile"] = json!(out_file);
             }
         }
 
-        let tc_event_id = format!("tc:{call_id}");
-        let mut d = EventDraft::new(
-            tc_event_id.clone(),
-            "tool_call",
-            crate::util::now_rfc3339(),
-            data,
-        );
-        d.turn_id = Some(self.turn_id());
+        let mut d = EventDraft::new(tc_event_id.clone(), "tool_call", tool_started_at, data);
+        d.turn_id = Some(tool_turn.clone());
         log.upsert(d, publish);
 
         if matches!(name, Some("update_steps" | "task_boundary")) {
@@ -608,7 +747,7 @@ impl AcpMapper {
                 log.upsert(plan, publish);
             }
         }
-        if name == Some("ask_question") {
+        if name == Some("ask_question") && matches!(status, "pending" | "completed" | "failed") {
             let resolved = matches!(status, "completed" | "failed");
             let answer_text = resolved.then_some(out_text.as_deref()).flatten();
             if let Some(mut q) = transcript::build_question_event(
@@ -619,11 +758,16 @@ impl AcpMapper {
                 &crate::util::now_rfc3339(),
             ) {
                 q.turn_id = Some(self.turn_id());
-                log.upsert(q, publish);
+                if !log
+                    .get(&q.id)
+                    .is_some_and(|existing| existing.data["resolved"] == true)
+                {
+                    log.upsert(q, publish);
+                }
             }
         }
 
-        if !matches!(status, "completed" | "failed") {
+        if !matches!(status, "completed" | "failed" | "interrupted") {
             return;
         }
         let mut emitted_diff = false;
@@ -753,34 +897,51 @@ impl AcpMapper {
                     });
                 }
             } else if name == Some("manage_task") && status == "completed" {
-                let action = input.get("Action").and_then(Value::as_str).unwrap_or("");
-                if let Some(tid) = input.get("TaskId").and_then(Value::as_str) {
-                    let target = self.bg_tasks.get(tid).cloned();
-                    if let Some(target_call) = target {
-                        let low = out.to_ascii_lowercase();
+                let action = transcript::task_arg(&input, "Action")
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                if let Some(tid) = transcript::task_arg(&input, "TaskId") {
+                    let short_tid = transcript::short_task_id(&tid);
+                    let target = self
+                        .bg_tasks
+                        .get(&tid)
+                        .or_else(|| self.bg_tasks.get(short_tid))
+                        .map(|id| format!("tc:{id}"))
+                        .or_else(|| {
+                            log.iter()
+                                .find(|event| {
+                                    event.kind == "tool_call" && event.data["taskId"] == short_tid
+                                })
+                                .map(|event| event.id.clone())
+                        });
+                    if let Some(target_event) = target {
                         let new_status = if action == "kill" {
                             Some("interrupted")
-                        } else if action == "status"
-                            && (low.contains("exited with code 0")
-                                || low.contains("status: done")
-                                || low.contains("completed"))
-                        {
-                            Some("completed")
-                        } else if action == "status"
-                            && (low.contains("exited with code ")
-                                || low.contains("status: failed")
-                                || low.contains("status: error"))
-                        {
-                            Some("failed")
+                        } else if action == "status" {
+                            transcript::parse_manage_task_status(&out)
                         } else {
                             None
                         };
-                        if let Some(st) = new_status {
+                        let task_log = transcript::parse_task_log_file(&out);
+                        if new_status.is_some() || task_log.is_some() {
                             let now = crate::util::now_rfc3339();
-                            log.update(&format!("tc:{target_call}"), publish, |e| {
-                                if e.data.get("status").and_then(Value::as_str) == Some("running") {
-                                    e.data["status"] = json!(st);
-                                    e.data["finishedAt"] = json!(now);
+                            let code = transcript::parse_exit_code(&out);
+                            log.update(&target_event, publish, |e| {
+                                if let Some(path) = &task_log {
+                                    if e.data.get("outputFile").is_none() {
+                                        e.data["outputFile"] = json!(path);
+                                    }
+                                }
+                                if let Some(st) = new_status {
+                                    if e.data.get("status").and_then(Value::as_str)
+                                        == Some("running")
+                                    {
+                                        e.data["status"] = json!(st);
+                                        e.data["finishedAt"] = json!(now);
+                                        if let Some(c) = code {
+                                            e.data["exitCode"] = json!(c);
+                                        }
+                                    }
                                 }
                             });
                         }
@@ -803,7 +964,7 @@ impl AcpMapper {
             let out = crate::redact::redact_text(&out);
             let (p, truncated) = clip(&out, 8 * 1024);
             let mut data = json!({
-                "callId": call_id, "isError": status == "failed", "text": p,
+                "callId": call_id, "isError": matches!(status, "failed" | "interrupted"), "text": p,
                 "truncated": truncated, "bytes": out.len(),
             });
             if let Some(code) = merged
@@ -822,7 +983,7 @@ impl AcpMapper {
                 r.payload = Some(out);
             }
             r.parent_id = Some(format!("tc:{call_id}"));
-            r.turn_id = Some(self.turn_id());
+            r.turn_id = Some(tool_turn);
             log.upsert(r, publish);
         }
     }
@@ -845,6 +1006,9 @@ impl AcpMapper {
             .iter()
             .filter(|(_, t)| {
                 t.get("background").and_then(Value::as_bool) != Some(true)
+                    && !(stop_reason == "end_turn"
+                        && t["name"] == "ask_question"
+                        && t["status"] == "pending")
                     && !matches!(
                         t.get("status").and_then(Value::as_str),
                         Some("completed" | "failed")
@@ -858,7 +1022,13 @@ impl AcpMapper {
                 e.data["status"] = json!(if cancelled { "interrupted" } else { "failed" });
             });
         }
-        self.tools.clear();
+        self.tools.retain(|_, call| {
+            (call["background"] == true
+                && !matches!(call["status"].as_str(), Some("completed" | "failed")))
+                || (stop_reason == "end_turn"
+                    && call["name"] == "ask_question"
+                    && call["status"] == "pending")
+        });
         if let Some(u) = usage.filter(|u| u.is_object()) {
             let n = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
             let mut d = EventDraft::new(
@@ -1037,16 +1207,21 @@ pub fn plan_view(brain_dir: Option<&std::path::Path>, lg: &SessionLog) -> Value 
 
 /// Reads the output of a background task in an Antigravity session (`outputFile` on a whitelisted
 /// `.system_generated/steps/<N>/output.txt`, else the tool result stored in `lg`).
-pub fn task_output(lg: &SessionLog, task_id: &str) -> crate::error::ApiResult<Value> {
+pub fn task_output(
+    lg: &SessionLog,
+    task_id: &str,
+    session_id: &str,
+) -> crate::error::ApiResult<Value> {
     let call = lg.iter().find(|e| {
         e.kind == "tool_call"
-            && (e.data.get("taskId").and_then(Value::as_str) == Some(task_id)
+            && (e.data.get("taskId").and_then(Value::as_str)
+                == Some(transcript::short_task_id(task_id))
                 || e.data.get("callId").and_then(Value::as_str) == Some(task_id))
     });
     if let Some(path) = call
         .and_then(|e| e.data.get("outputFile").and_then(Value::as_str))
         .map(std::path::PathBuf::from)
-        .filter(|p| transcript::is_valid_agy_step_output_path(p) && p.is_file())
+        .and_then(|p| transcript::task_output_in_conversation(&p, session_id))
     {
         return super::read_task_output(&path);
     }
@@ -1263,6 +1438,31 @@ mod tests {
         assert_eq!(users.len(), 1);
         assert_eq!(users[0].data["text"], "hello");
         assert_eq!(users[0].data["clientId"], "cmd-1");
+    }
+
+    #[test]
+    fn manage_task_acp_updates_the_original_background_call() {
+        let mut log = SessionLog::new("agy:tasks", None);
+        let mut mapper = AcpMapper::new("r1");
+        mapper.apply(
+            &json!({"sessionUpdate":"tool_call", "toolCallId":"build", "name":"run_command", "status":"completed", "rawInput":{"CommandLine":"cargo test"}, "content":[{"type":"content", "content":{"type":"text", "text":"Tool is running as a background task with task id: conv/task-1"}}]}),
+            &mut log, false,
+        );
+        assert_eq!(log.get("tc:build").unwrap().data["status"], "running");
+        for (id, task_status, expected) in [
+            ("check1", "RUNNING", "running"),
+            ("check2", "DONE", "completed"),
+        ] {
+            mapper.apply(
+                &json!({"sessionUpdate":"tool_call", "toolCallId":id, "name":"manage_task", "title":"status", "status":"completed", "rawInput":{"Action":"status", "TaskId":"conv/task-1"}, "content":[{"type":"content", "content":{"type":"text", "text":format!("Task: conv/task-1\nStatus: {task_status}\nLog output:\n1 completed")}}]}),
+                &mut log, false,
+            );
+            assert_eq!(log.get("tc:build").unwrap().data["status"], expected);
+            assert_eq!(
+                log.get(&format!("tc:{id}")).unwrap().data["title"],
+                "Task status: task-1"
+            );
+        }
     }
 
     #[test]

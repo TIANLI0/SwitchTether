@@ -1,8 +1,8 @@
 # Google Antigravity (`agy`) on the phone
 
 SwitchTether starts, continues and controls Antigravity conversations from the phone through
-agy's own **Agent Client Protocol server** (`agy acp`). This document records what agy offers
-(observed with agy 1.5.9 on Windows, 2026-11-27), the design, and what was verified.
+agy's own **Agent Client Protocol server** (`agy acp`). The initial protocol captures used
+agy 1.5.9 on Windows. The live tests in §5 use agy 1.5.23.
 
 ## 1. agy's control interfaces
 
@@ -11,7 +11,7 @@ agy's own **Agent Client Protocol server** (`agy acp`). This document records wh
 | Interface | What it is | Used? |
 |---|---|---|
 | `agy acp` | "Start the Agent Client Protocol (ACP) stdio server": JSON-RPC 2.0, one message per line on stdin/stdout. Flags: `--add-dir`, `--agent`, `--dangerously-skip-permissions`, `--sandbox`, `--gemini_dir`, `--app_data_dir`, `--process-per-session`, … | **Yes** |
-| `agy -p` / `--print` with `--output-format stream-json` and `--input-format stream-json` | One process per prompt or an NDJSON turn stream; `--conversation <id>` / `-c` to resume; `--model`, `--effort low\|medium\|high\|xhigh\|max`, `--mode accept-edits\|auto\|plan`. Print mode never asks for permission (upstream notes: a denied tool ends up in `denied_actions`) | No: no permission requests, and ACP covers everything |
+| `agy -p` / `--print` with `--output-format stream-json` and `--input-format stream-json` | One process per prompt or an NDJSON turn stream; `--conversation <id>` / `-c` to resume; `--model`, `--effort low\|medium\|high\|xhigh\|max`, `--mode accept-edits\|auto\|plan`. Print mode never asks for permission (upstream notes: a denied tool ends up in `denied_actions`) | No: print mode omits interactive approval requests |
 | `agy remote-control start\|status\|stop` | Registers a daemon for Google's own remote-control service | No: a third-party cloud relay, not a local interface |
 
 Everything else (`agy` TUI, `--prompt-interactive`) is interactive; no PTY scraping is used.
@@ -126,7 +126,60 @@ Real agy 1.5.9, signed in, scratch directories under `%TEMP%`, model Claude Sonn
   recordings: start options, one prompt at a time, `clientId`, cancel, approval once),
   `api::sessions` fixture `model_options_agy.json` (Rust and Kotlin).
 
-Not verified: a successful answer from a Gemini model (region-restricted on the test machine),
-image prompts, ACP `plan` and `agent_thought_chunk` updates (none were sent in these runs; mapped
-per the ACP schema), the phone UI on a device, macOS / Linux, conversations of CC Switch's API-key
-profiles (`--gemini_dir` of a private profile; resuming one fails with agy's error).
+Historical open cases included image prompts, ACP `plan` and `agent_thought_chunk` updates,
+mobile UI, macOS and Linux, and resuming an isolated CC Switch API-key profile.
+The newer results in §5 cover several of those paths.
+
+## 4. Background tasks and subagents
+
+`manage_task` is a background command operation, distinct from `manage_subagents`.
+Both transcript observation and ACP name its list/status/kill/send_input calls, link
+task log files to the original background command, and update that command when a
+status reply reports completion, failure or cancellation. A RUNNING/PENDING status
+header takes precedence over words such as "completed" in the log. Log payloads
+use the existing `outputFile` mechanism, restricted to generated task `.log` files
+under `brain/<conversation>/.system_generated/tasks/`; traversal is rejected.
+
+Android renders the actions and statuses in English/Chinese, task ids, input text,
+task lists and log output as labelled fields. Unknown replies retain the ordinary
+text output. This uses existing tool_call/tool_result fields; no wire schema change.
+Regression tests cover transcript and ACP status updates and Android argument/output
+parsing. For releases that send tool lifecycle events without the result payload, Remote Core reads
+the bounded tail of the current conversation's generated transcript. It matches background
+commands and management calls by tool name, arguments and time, and updates the existing
+ACP card. This also restores subagent IDs from `invoke_subagent` so the child can be linked to
+the existing Antigravity subagent tree. Task payloads open from the conversation's own
+generated directory.
+
+## 5. Live verification with agy 1.5.23 on Windows
+
+Run `cargo run -p switchtether-core --example agy_smoke` from `src-tauri`.
+The smoke test uses a temporary workspace, defaults to Gemini 4 Neon, and fails
+when the expected events or result markers are missing. An optional wrapper in
+`AGY_SMOKE_APPROVAL_BIN` selects an isolated `--gemini_dir` to exercise approval.
+
+- New session, streamed answer, model and thinking level changes, permission mode,
+  context usage and commands. A stopped session resumed under the same ID and
+  recalled the previous answer. Interrupt settled a streaming turn.
+- A message sent during a streaming response reached agy through a second
+  `session/prompt`. agy acknowledged the earlier request and eventually answered
+  the steering message. agy can continue emitting output from the earlier request
+  before it acts on the new one.
+- `ask_question` produced a pending tool update followed by `end_turn`. Remote Core
+  accepts the Android question action, sends the choice as the next prompt, and
+  records the answer in the card. The live smoke verified the second device's
+  conflict response. The Android emulator selected ALBATROSS and received a
+  subsequent answer recognizing the selection. A separate ACP probe answered
+  two questions in one card.
+- Real background commands appeared in the task list and reported status. The
+  smoke test read a log marker from `task_output`, sent input to an interactive
+  command, read back the input, and verified that cancelling the task marked it
+  as interrupted. The Android emulator also opened the task log after a server
+  restart. A live subagent card linked to its child ID, and the child's answer
+  reached the parent session.
+- A red PNG attached through Remote Core was correctly identified. In an isolated
+  permission profile, the first approval ran the command and a second answer was rejected.
+
+The mobile integration uses local ACP sessions. Google Remote Control, IDE-only
+features, and durable schedule execution across a desktop restart are outside the
+verified paths here. macOS, Linux, and physical Android devices still need live tests.

@@ -192,8 +192,8 @@ Details and evidence: [AGY_REMOTE.md](AGY_REMOTE.md). agy 1.5.9, Windows, signed
 | Continue a conversation (`resumeFrom`, or a message to history) | VERIFIED — stopped run resumed under the same `agy:<id>`, the answer used the earlier turn | `session/resume` in a new `agy acp`; rich history preloaded via `AgyParser` (refused while external session is `busy`); a `continued` row says that an Antigravity window still showing it does not see the new turns |
 | Approvals | VERIFIED — permission request (agy with default permission settings in an isolated `--gemini_dir`) approved from the phone path, second answer `409` | `session/request_permission` → `approval_request`; agy asks only where its own permission settings say so (`toolPermission: always-proceed` asks nothing) |
 | Model / thinking level / mode / session tools | VERIFIED — set at start and changed while running | `session/set_config_option` (`model`, `thought_level`), `session/set_mode` (`default`, `accept-edits`, `auto`, `plan`) plus `bypassPermissions` (`--dangerously-skip-permissions`, terminal step-up gated); session tools `commands`, `permission_mode`, `context_usage`, `task_output`, `plan`, `mcp_status`, `rename`, `export` |
-| Questions | BLOCKED | ACP has no question request; agy asks in its answer |
-| Images | UNTESTED | ACP `image` prompt blocks (agy advertises image prompts) |
+| Questions | VERIFIED on Windows with agy 1.5.23 and the Android emulator | Pending `ask_question` updates become a question card. Submitting a choice sends the next ACP prompt. The first answer wins. |
+| Images | VERIFIED through Remote Core on Windows with agy 1.5.23 | A Gemini model identified the color of an attached PNG via ACP `image` input. |
 | Answers of Gemini models | VERIFIED — `agy_smoke -- gemini-3.8-flash low` (new, change model/level, resume, interrupt) | Needs a region Google's API serves; otherwise agy answers with `User location is not supported`, shown as its answer text |
 
 ## 8. What would unblock in-place takeover

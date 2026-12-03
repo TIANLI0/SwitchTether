@@ -873,7 +873,11 @@ this change used `managed:<random>` ids that disappeared with the process.
     whitelisted `.system_generated/steps/<N>/output.txt` or stored tool output, `rename` sets the session title, and
     `export` formats the conversation as text. Observed/history Antigravity sessions also offer the read-only subset
     (`task_output`, `plan`, `mcp_status`, `export`) and full sub-agent trees (`GET …/subagents`, `GET …/subagents/{agentId}/events`).
-    Approvals are agy's `session/request_permission` (options `allow` / `deny`; first answer wins); ACP has no question request.
+    Approvals use agy's `session/request_permission` (options `allow` / `deny`). A pending
+    `ask_question` tool update produces a normal `question` event and `waitingFor: "question"`.
+    The existing response endpoint passes the answers to agy as the next `session/prompt`.
+    The first response wins. A message sent during a turn also sends `session/prompt`
+    immediately so agy can steer the running conversation.
   - **OpenCode session tools** (a session on SwitchTether's own `opencode serve`, or one started with `st-opencode`
     while its TUI's server is reachable; detail `sessionTools: ["commands", "permission_mode", "context_usage",
     "task_output", "plan", "mcp_status", "mcp_reconnect", "rename", "export"]`): `commands` lists the built-ins

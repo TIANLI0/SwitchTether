@@ -42,6 +42,9 @@ pub trait ManagedSession: Send + Sync {
     fn model(&self) -> Option<String>;
     fn title(&self) -> Option<String>;
     fn has_pending_requests(&self) -> bool;
+    fn waiting_for(&self) -> Option<&'static str> {
+        self.has_pending_requests().then_some("permission prompt")
+    }
     fn supports_images(&self) -> bool {
         false
     }

@@ -369,7 +369,8 @@ impl AgyParser {
             || raw_text.contains("\nEncountered error in tool execution:");
 
         let bg_task = parse_background_task_id(&raw_text);
-        let output_file = parse_step_output_file(&raw_text);
+        let output_file =
+            parse_step_output_file(&raw_text).or_else(|| parse_task_log_file(&raw_text));
         let subagent_id = parse_created_subagent_id(&raw_text);
 
         let cleaned = strip_timestamps_header(&raw_text);
@@ -392,6 +393,10 @@ impl AgyParser {
                 self.bg_tasks.insert(short_id.clone(), call_id.clone());
             } else if step_status == "RUNNING" {
                 tc.data["status"] = json!("running");
+            } else if matches!(step_status.as_str(), "CANCELED" | "CANCELLED")
+                || (tool_name == "run_command" && is_cancelled_command(&raw_text))
+            {
+                tc.data["status"] = json!("interrupted");
             } else if is_error {
                 tc.data["status"] = json!("failed");
             } else {
@@ -511,6 +516,57 @@ impl AgyParser {
                         d.turn_id = sa.turn_id.clone();
                         d.parent_id = Some(target_call);
                         out.push(d);
+                    }
+                }
+            }
+        } else if tool_name == "manage_task" && !is_error {
+            let action = task_arg(&tool_args, "Action")
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if let Some(tid) = task_arg(&tool_args, "TaskId") {
+                let short_tid = short_task_id(&tid);
+                let target = self
+                    .bg_tasks
+                    .get(&tid)
+                    .or_else(|| self.bg_tasks.get(short_tid))
+                    .cloned();
+                if let Some(target_call) = target {
+                    let new_status = if action == "kill" {
+                        Some("interrupted")
+                    } else if action == "status" {
+                        parse_manage_task_status(&cleaned)
+                    } else {
+                        None
+                    };
+                    let task_log = parse_task_log_file(&raw_text);
+                    if let Some(tc) = self.tools.get_mut(&target_call) {
+                        let mut changed = false;
+                        if let Some(path) = task_log {
+                            if tc.data.get("outputFile").is_none() {
+                                tc.data["outputFile"] = json!(path);
+                                changed = true;
+                            }
+                        }
+                        if let Some(st) = new_status {
+                            if tc.data.get("status").and_then(Value::as_str) == Some("running") {
+                                tc.data["status"] = json!(st);
+                                tc.data["finishedAt"] = json!(ts);
+                                if let Some(code) = parse_exit_code(&cleaned) {
+                                    tc.data["exitCode"] = json!(code);
+                                }
+                                changed = true;
+                            }
+                        }
+                        if changed {
+                            let mut d = EventDraft::new(
+                                tc.event_id.clone(),
+                                "tool_call",
+                                tc.ts.clone(),
+                                tc.data.clone(),
+                            );
+                            d.turn_id = tc.turn_id.clone();
+                            out.push(d);
+                        }
                     }
                 }
             }
@@ -999,7 +1055,8 @@ pub(crate) fn build_tool_call(
                 .unwrap_or_else(|| "Send message".into());
             ("task", label)
         }
-        "manage_task" | "manage_subagents" | "schedule" | "run_workflow" => {
+        "manage_task" => ("task", manage_task_title(args)),
+        "manage_subagents" | "schedule" | "run_workflow" => {
             let label = s(args, "Action")
                 .or_else(|| s(args, "Description"))
                 .or_else(|| s(args, "Recipient"))
@@ -1463,6 +1520,115 @@ pub(crate) fn parse_background_task_id(text: &str) -> Option<(String, String)> {
     None
 }
 
+/// Strips the leading `<conversationId>/` prefix from an Antigravity background task id.
+pub(crate) fn short_task_id(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    trimmed
+        .rsplit_once('/')
+        .map(|(_, tail)| tail)
+        .filter(|tail| !tail.is_empty())
+        .unwrap_or(trimmed)
+}
+
+/// Human-readable title for an Antigravity `manage_task` tool call.
+pub(crate) fn task_arg(args: &Value, key: &str) -> Option<String> {
+    s(args, key).map(|raw| serde_json::from_str::<String>(&raw).unwrap_or(raw))
+}
+
+pub(crate) fn manage_task_title(args: &Value) -> String {
+    let action = task_arg(args, "Action")
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let tid = task_arg(args, "TaskId")
+        .map(|t| short_task_id(&t).to_string())
+        .filter(|t| !t.is_empty());
+    match (action.as_str(), tid) {
+        ("list", _) => "List background tasks".into(),
+        ("status", Some(id)) => format!("Task status: {id}"),
+        ("status", None) => "Task status".into(),
+        ("kill", Some(id)) => format!("Stop task: {id}"),
+        ("kill", None) => "Stop background task".into(),
+        ("send_input", Some(id)) => format!("Send input: {id}"),
+        ("send_input", None) => "Send input to task".into(),
+        ("", Some(id)) => format!("Manage task: {id}"),
+        (other, Some(id)) if !other.is_empty() => format!("Manage task ({other}): {id}"),
+        (other, None) if !other.is_empty() => format!("Manage task: {other}"),
+        _ => "Manage background task".into(),
+    }
+}
+
+pub(super) fn is_cancelled_command(output: &str) -> bool {
+    strip_timestamps_header(output).starts_with("Command was terminated by signal or canceled.")
+}
+
+/// Parses the terminal status of a background task from `manage_task(Action="status")` output.
+/// Returns `None` while the task is still `RUNNING`/`PENDING` (even if its log mentions "completed").
+pub(crate) fn parse_manage_task_status(text: &str) -> Option<&'static str> {
+    for line in text.lines().take(12) {
+        let t = line.trim();
+        if t.eq_ignore_ascii_case("Log output:") {
+            break;
+        }
+        if let Some(rest) = t
+            .strip_prefix("Status:")
+            .or_else(|| t.strip_prefix("status:"))
+        {
+            let st = rest.trim().to_ascii_uppercase();
+            return match st.as_str() {
+                "RUNNING" | "PENDING" | "STARTING" => None,
+                "DONE" | "COMPLETED" | "FINISHED" | "SUCCESS" => {
+                    if parse_exit_code(text).is_some_and(|c| c != 0) {
+                        Some("failed")
+                    } else {
+                        Some("completed")
+                    }
+                }
+                "FAILED" | "ERROR" => Some("failed"),
+                "CANCELLED" | "CANCELED" | "KILLED" | "STOPPED" | "INTERRUPTED" => {
+                    Some("interrupted")
+                }
+                _ => None,
+            };
+        }
+    }
+    let low = text.to_ascii_lowercase();
+    if low.contains("cancelled") || low.contains("canceled") || low.contains("killed") {
+        Some("interrupted")
+    } else if low.contains("exited with code 0") {
+        Some("completed")
+    } else if low.contains("exited with code ")
+        || low.contains("status: failed")
+        || low.contains("status: error")
+    {
+        Some("failed")
+    } else {
+        None
+    }
+}
+
+/// Whitelisted background task log file written by Antigravity:
+/// `file:///.../brain/<conv>/.system_generated/tasks/<task-id>.log`.
+pub(crate) fn parse_task_log_file(text: &str) -> Option<String> {
+    const MARKERS: &[&str] = &["Task logs are available at: file://", "Log: file://"];
+    for marker in MARKERS {
+        if let Some(idx) = text.find(marker) {
+            let prefix_len = marker.len() - "file://".len();
+            let rest = &text[idx + prefix_len..];
+            let uri_end = rest
+                .find(|c: char| c.is_whitespace() || c == '>' || c == ')' || c == '"')
+                .unwrap_or(rest.len());
+            let uri = rest[..uri_end].trim_end_matches('.');
+            if let Some(path) = file_uri_to_path(uri) {
+                if is_valid_agy_step_output_path(std::path::Path::new(&path)) {
+                    return Some(path);
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Whitelisted step output overflow file written by Antigravity:
 /// `file:///.../brain/<conv>/.system_generated/steps/<N>/output.txt`.
 pub(crate) fn parse_step_output_file(text: &str) -> Option<String> {
@@ -1479,16 +1645,31 @@ pub(crate) fn parse_step_output_file(text: &str) -> Option<String> {
 
 pub(crate) fn is_valid_agy_step_output_path(path: &std::path::Path) -> bool {
     let norm = path.to_string_lossy().replace('\\', "/");
-    let Some((prefix, step_and_file)) = norm.rsplit_once("/.system_generated/steps/") else {
+    if norm.split('/').any(|part| part == "." || part == "..") {
         return false;
-    };
-    let Some(step_dir) = step_and_file.strip_suffix("/output.txt") else {
-        return false;
-    };
-    !prefix.is_empty()
-        && prefix.contains("/brain/")
-        && !step_dir.is_empty()
-        && step_dir.chars().all(|c| c.is_ascii_digit())
+    }
+    if let Some((prefix, step_and_file)) = norm.rsplit_once("/.system_generated/steps/") {
+        let Some(step_dir) = step_and_file.strip_suffix("/output.txt") else {
+            return false;
+        };
+        return !prefix.is_empty()
+            && prefix.contains("/brain/")
+            && !step_dir.is_empty()
+            && step_dir.chars().all(|c| c.is_ascii_digit());
+    }
+    if let Some((prefix, task_file)) = norm.rsplit_once("/.system_generated/tasks/") {
+        let Some(task_stem) = task_file.strip_suffix(".log") else {
+            return false;
+        };
+        return !prefix.is_empty()
+            && prefix.contains("/brain/")
+            && !task_stem.is_empty()
+            && !task_stem.contains('/')
+            && task_stem
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    }
+    false
 }
 
 pub(crate) fn file_uri_to_path(uri: &str) -> Option<String> {
@@ -1550,7 +1731,123 @@ fn looks_like_conversation_id(sender: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '-')
 }
 
-fn strip_timestamps_header(text: &str) -> String {
+pub(super) fn task_output_in_conversation(
+    path: &std::path::Path,
+    session_id: &str,
+) -> Option<std::path::PathBuf> {
+    if uuid::Uuid::parse_str(session_id).is_err() || !is_valid_agy_step_output_path(path) {
+        return None;
+    }
+    let canonical = path.canonicalize().ok()?;
+    if !canonical.is_file() || !is_valid_agy_step_output_path(&canonical) {
+        return None;
+    }
+    super::live::AgyObserver::default_roots()
+        .into_iter()
+        .find_map(|root| {
+            let parent = root.canonicalize().ok()?.join("brain").join(session_id);
+            canonical.starts_with(parent).then(|| canonical.clone())
+        })
+}
+
+pub(super) fn is_background_control_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "manage_task"
+            | "invoke_subagent"
+            | "manage_subagents"
+            | "send_message"
+            | "schedule"
+            | "run_workflow"
+    )
+}
+
+/// Recover results omitted by ACP from the tail of agy's own append-only transcript.
+pub(super) fn recent_task_results(session_id: &str) -> Vec<(u64, String, Value, String, String)> {
+    use std::io::{Read, Seek, SeekFrom};
+    if uuid::Uuid::parse_str(session_id).is_err() {
+        return Vec::new();
+    }
+    let Some(mut file) = super::live::AgyObserver::default_roots()
+        .iter()
+        .find_map(|root| {
+            let path = root
+                .join("brain")
+                .join(session_id)
+                .join(".system_generated/logs/transcript_full.jsonl");
+            let canonical = path.canonicalize().ok()?;
+            let expected = root
+                .canonicalize()
+                .ok()?
+                .join("brain")
+                .join(session_id)
+                .join(".system_generated/logs/transcript_full.jsonl");
+            (canonical == expected && canonical.is_file())
+                .then(|| std::fs::File::open(canonical).ok())
+                .flatten()
+        })
+    else {
+        return Vec::new();
+    };
+    const WINDOW: u64 = 512 * 1024;
+    let Ok(end) = file.seek(SeekFrom::End(0)) else {
+        return Vec::new();
+    };
+    let start = end.saturating_sub(WINDOW);
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return Vec::new();
+    }
+    let mut bytes = Vec::new();
+    if file.take(WINDOW).read_to_end(&mut bytes).is_err() {
+        return Vec::new();
+    }
+    let mut lines = bytes.split(|b| *b == b'\n');
+    if start > 0 {
+        lines.next();
+    }
+    let mut pending = std::collections::VecDeque::new();
+    let mut results = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for line in lines {
+        let Ok(record) = serde_json::from_slice::<Value>(line) else {
+            continue;
+        };
+        let Some(step) = record["step_index"].as_u64() else {
+            continue;
+        };
+        if !seen.insert(step) {
+            continue;
+        }
+        match record["type"].as_str() {
+            Some("USER_INPUT") => pending.clear(),
+            Some("PLANNER_RESPONSE") => {
+                if let Some(calls) = record["tool_calls"].as_array() {
+                    pending.extend(calls.iter().map(|call| {
+                        (
+                            call["name"].as_str().unwrap_or_default().to_string(),
+                            call["args"].clone(),
+                        )
+                    }));
+                }
+            }
+            Some("GENERIC") => {
+                if let Some((name, args)) = pending.pop_front() {
+                    if name == "run_command" || is_background_control_tool(&name) {
+                        if let (Some(ts), Some(result)) =
+                            (record["created_at"].as_str(), record["content"].as_str())
+                        {
+                            results.push((step, name, args, ts.into(), result.into()));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    results
+}
+
+pub(super) fn strip_timestamps_header(text: &str) -> String {
     let mut lines = text.lines().peekable();
     while let Some(l) = lines.peek() {
         let t = l.trim();
@@ -2015,5 +2312,180 @@ mod tests {
         assert_eq!(u.data["text"], "Fix this");
         assert_eq!(u.data["context"], json!([]));
         assert_eq!(u.data["attachments"][0]["name"], "shot.jpg");
+    }
+
+    #[test]
+    fn manage_task_updates_background_tasks_titles_and_log_paths() {
+        assert_eq!(short_task_id("864c3184/task-190"), "task-190");
+        assert_eq!(
+            manage_task_title(&json!({"Action": "list"})),
+            "List background tasks"
+        );
+        assert_eq!(
+            manage_task_title(&json!({"Action": "status", "TaskId": "conv-1/task-190"})),
+            "Task status: task-190"
+        );
+        assert_eq!(
+            manage_task_title(&json!({"Action": "kill", "TaskId": "conv-1/task-168"})),
+            "Stop task: task-168"
+        );
+        assert_eq!(
+            manage_task_title(&json!({"Action": "send_input", "TaskId": "conv-1/task-12"})),
+            "Send input: task-12"
+        );
+
+        // Status: RUNNING must not be misread as completed even if log text says "completed".
+        assert_eq!(
+            parse_manage_task_status(
+                "Task: conv-1/task-1\nStatus: RUNNING\nLog output:\n1 step completed so far"
+            ),
+            None
+        );
+        assert_eq!(
+            parse_manage_task_status("Task: conv-1/task-1\nStatus: DONE\nLog output:\nok"),
+            Some("completed")
+        );
+        assert_eq!(
+            parse_manage_task_status(
+                "Task: conv-1/task-1\nStatus: DONE\nLog output:\nCommand exited with code 1."
+            ),
+            Some("failed")
+        );
+        assert_eq!(
+            parse_manage_task_status("Task: conv-1/task-1\nStatus: CANCELLED\n"),
+            Some("interrupted")
+        );
+        assert!(is_valid_agy_step_output_path(std::path::Path::new(
+            "C:/Users/u/.gemini/antigravity-cli/brain/conv-1/.system_generated/tasks/task-190.log"
+        )));
+        assert!(!is_valid_agy_step_output_path(std::path::Path::new(
+            "C:/Users/u/.gemini/antigravity-cli/brain/conv-1/.system_generated/tasks/../secret.log"
+        )));
+
+        let mut p = AgyParser::new();
+        let mut log = SessionLog::new("agy:mt", None);
+        let mut feed = |log: &mut SessionLog, v: Value| {
+            for d in p.feed(&v) {
+                log.upsert(d, false);
+            }
+        };
+
+        feed(
+            &mut log,
+            json!({
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-12-03T11:00:01Z",
+                "tool_calls": [
+                    { "name": "run_command", "args": { "CommandLine": "cargo test", "toolSummary": "Run tests" } },
+                    { "name": "run_command", "args": { "CommandLine": "gradle build", "toolSummary": "Build APK" } }
+                ]
+            }),
+        );
+        feed(
+            &mut log,
+            json!({
+                "step_index": 2,
+                "type": "GENERIC",
+                "status": "RUNNING",
+                "created_at": "2026-12-03T11:00:02Z",
+                "content": "Tool is running as a background task with task id: conv-1/task-1\nTask logs are available at: file:///C:/Users/u/.gemini/antigravity-cli/brain/conv-1/.system_generated/tasks/task-1.log"
+            }),
+        );
+        feed(
+            &mut log,
+            json!({
+                "step_index": 3,
+                "type": "GENERIC",
+                "status": "RUNNING",
+                "created_at": "2026-12-03T11:00:03Z",
+                "content": "Tool is running as a background task with task id: conv-1/task-2"
+            }),
+        );
+        assert_eq!(log.get("step-1:call-0").unwrap().data["status"], "running");
+        assert_eq!(
+            log.get("step-1:call-0").unwrap().data["outputFile"],
+            "C:/Users/u/.gemini/antigravity-cli/brain/conv-1/.system_generated/tasks/task-1.log"
+        );
+        assert_eq!(log.get(STATUS_ID).unwrap().data["backgroundTasks"], 2);
+
+        // `manage_task` status while RUNNING keeps task-1 running.
+        feed(
+            &mut log,
+            json!({
+                "step_index": 4,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-12-03T11:00:04Z",
+                "tool_calls": [
+                    { "name": "manage_task", "args": { "Action": "\"status\"", "TaskId": "\"conv-1/task-1\"" } },
+                    { "name": "manage_task", "args": { "Action": "\"kill\"", "TaskId": "\"conv-1/task-2\"" } }
+                ]
+            }),
+        );
+        assert_eq!(
+            log.get("step-4:call-0").unwrap().data["title"],
+            "Task status: task-1"
+        );
+        assert_eq!(
+            log.get("step-4:call-1").unwrap().data["title"],
+            "Stop task: task-2"
+        );
+        feed(
+            &mut log,
+            json!({
+                "step_index": 5,
+                "type": "GENERIC",
+                "status": "DONE",
+                "created_at": "2026-12-03T11:00:05Z",
+                "content": "Task: conv-1/task-1\nStatus: RUNNING\nLog: file:///C:/Users/u/.gemini/antigravity-cli/brain/conv-1/.system_generated/tasks/task-1.log\nLog output:\ncompiling (1 completed)"
+            }),
+        );
+        feed(
+            &mut log,
+            json!({
+                "step_index": 6,
+                "type": "GENERIC",
+                "status": "DONE",
+                "created_at": "2026-12-03T11:00:06Z",
+                "content": "Task \"conv-1/task-2\" cancelled."
+            }),
+        );
+        assert_eq!(log.get("step-1:call-0").unwrap().data["status"], "running");
+        assert_eq!(
+            log.get("step-1:call-1").unwrap().data["status"],
+            "interrupted"
+        );
+        assert_eq!(log.get(STATUS_ID).unwrap().data["backgroundTasks"], 1);
+
+        // `manage_task` status reports DONE for task-1.
+        feed(
+            &mut log,
+            json!({
+                "step_index": 7,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-12-03T11:00:07Z",
+                "tool_calls": [
+                    { "name": "manage_task", "args": { "Action": "\"status\"", "TaskId": "\"conv-1/task-1\"" } }
+                ]
+            }),
+        );
+        feed(
+            &mut log,
+            json!({
+                "step_index": 8,
+                "type": "GENERIC",
+                "status": "DONE",
+                "created_at": "2026-12-03T11:00:08Z",
+                "content": "Task: conv-1/task-1\nStatus: DONE\nLog: file:///C:/Users/u/.gemini/antigravity-cli/brain/conv-1/.system_generated/tasks/task-1.log\nLog output:\nall green"
+            }),
+        );
+        assert_eq!(
+            log.get("step-1:call-0").unwrap().data["status"],
+            "completed"
+        );
+        assert_eq!(log.get(STATUS_ID).unwrap().data["backgroundTasks"], 0);
     }
 }

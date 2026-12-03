@@ -955,17 +955,13 @@ impl AgentHub {
             cwd: Some(cwd),
             liveness: m.liveness(),
             status: m.status().into(),
-            waiting_for: if m.has_pending_requests() {
-                Some(
-                    self.ttys
-                        .read()
-                        .get(id)
-                        .and_then(|t| t.waiting_for())
-                        .unwrap_or_else(|| "permission prompt".into()),
-                )
-            } else {
-                None
-            },
+            waiting_for: m.waiting_for().map(|reason| {
+                self.ttys
+                    .read()
+                    .get(id)
+                    .and_then(|t| t.waiting_for())
+                    .unwrap_or_else(|| reason.into())
+            }),
             control: if m.liveness() == Liveness::Live {
                 Control::Full
             } else {
@@ -2685,7 +2681,7 @@ impl AgentHub {
                         .ok_or_else(|| ApiError::validation("invalid task id"))?;
                     let log = self.ensure_loaded(&s).await?;
                     let lg = log.lock();
-                    agy::task_output(&lg, task)
+                    agy::task_output(&lg, task, &s.native_id)
                 }
                 "plan" => {
                     let log = self.ensure_loaded(&s).await?;
