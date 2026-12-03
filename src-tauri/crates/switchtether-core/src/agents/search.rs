@@ -48,13 +48,37 @@ pub fn fold(s: &str) -> String {
     s.chars().map(fold_char).collect()
 }
 
+/// True when every character in `s` has no distinct uppercase or lowercase variant
+/// (e.g. CJK ideographs, kana, hangul, digits, punctuation), so case-insensitive matching
+/// is identical to exact UTF-8 substring matching.
+fn is_case_invariant(s: &str) -> bool {
+    s.chars().all(|c| {
+        if c.is_ascii() {
+            !c.is_ascii_alphabetic()
+        } else {
+            let mut lo = c.to_lowercase();
+            let mut up = c.to_uppercase();
+            lo.next() == Some(c)
+                && lo.next().is_none()
+                && up.next() == Some(c)
+                && up.next().is_none()
+        }
+    })
+}
+
 /// Byte ranges (in `hay`) of every case-insensitive, non-overlapping occurrence of `needle`
 /// (already folded with [`fold`]).
 pub fn find_all(hay: &str, needle: &str) -> Vec<(usize, usize)> {
-    let n: Vec<char> = needle.chars().collect();
-    if n.is_empty() {
+    if needle.is_empty() {
         return Vec::new();
     }
+    if is_case_invariant(needle) {
+        return hay
+            .match_indices(needle)
+            .map(|(s, m)| (s, s + m.len()))
+            .collect();
+    }
+    let n: Vec<char> = needle.chars().collect();
     let h: Vec<(usize, char)> = hay.char_indices().map(|(i, c)| (i, fold_char(c))).collect();
     let mut out = Vec::new();
     let mut i = 0;
@@ -146,8 +170,41 @@ pub(crate) fn search_lines(
 ) -> Option<FileHit> {
     let raw = raw_needle(folded);
     let raw_ascii = raw.is_ascii();
+    let raw_case_invariant = !raw_ascii && is_case_invariant(&raw);
     let raw_bytes = raw.as_bytes();
+    // For mixed non-ASCII + ASCII queries (e.g. "修复 login"), extract the longest case-invariant
+    // slice as a zero-allocation pre-filter before falling back to per-line Unicode folding.
+    let cjk_anchor: Option<&str> = if !raw_ascii && !raw_case_invariant {
+        let mut best: Option<&str> = None;
+        let mut start: Option<usize> = None;
+        for (idx, c) in raw.char_indices() {
+            let inv = !c.is_ascii()
+                && c.to_lowercase().next() == Some(c)
+                && c.to_uppercase().next() == Some(c);
+            if inv {
+                if start.is_none() {
+                    start = Some(idx);
+                }
+            } else if let Some(s) = start.take() {
+                let slice = &raw[s..idx];
+                if best.is_none_or(|b| slice.len() > b.len()) {
+                    best = Some(slice);
+                }
+            }
+        }
+        if let Some(s) = start {
+            let slice = &raw[s..];
+            if best.is_none_or(|b| slice.len() > b.len()) {
+                best = Some(slice);
+            }
+        }
+        best.filter(|b| !b.is_empty())
+    } else {
+        None
+    };
     let mut hit = FileHit::default();
+    let mut matching_events = std::collections::HashMap::new();
+    let mut total_matches = 0usize;
     for (n, line) in lines.enumerate() {
         if n % 256 == 0 && Instant::now() > deadline {
             *timed_out = true;
@@ -155,6 +212,10 @@ pub(crate) fn search_lines(
         }
         let matched = if raw_ascii {
             contains_ascii_ignore_case(line.as_bytes(), raw_bytes)
+        } else if raw_case_invariant {
+            line.contains(raw.as_str())
+        } else if let Some(anchor) = cjk_anchor {
+            line.contains(anchor) && fold(&line).contains(&raw)
         } else {
             fold(&line).contains(&raw)
         };
@@ -173,7 +234,13 @@ pub(crate) fn search_lines(
             };
             let found = find_all(text, folded);
             if let Some(&(s, e)) = found.first() {
-                hit.count = (hit.count + found.len()).min(MAX_COUNT);
+                // Codex may record the same answer as both item_completed and response_item.
+                // Timeline updates keep their event id, so count the displayed message once.
+                let previous = matching_events
+                    .insert(d.id, found.len())
+                    .unwrap_or_default();
+                total_matches = total_matches - previous + found.len();
+                hit.count = total_matches.min(MAX_COUNT);
                 // The newest message wins: lines come oldest first.
                 hit.snippet = snippet(text, s, e);
             }
@@ -211,12 +278,17 @@ pub fn file_lines(path: &Path) -> std::io::Result<Box<dyn Iterator<Item = String
     let mut f = std::fs::File::open(path)?;
     let len = f.metadata()?.len();
     if super::is_zstd_file(path) {
-        let mut buf = Vec::new();
-        f.take(MAX_FILE_BYTES).read_to_end(&mut buf)?;
-        let (decoded, _) = super::dsh::decode_frames(&buf);
-        let text = String::from_utf8_lossy(&decoded).into_owned();
-        let lines: Vec<String> = text.lines().map(str::to_string).collect();
-        return Ok(Box::new(lines.into_iter()));
+        // Stream multi-frame zstd line-by-line instead of decompressing up to 64 MiB into RAM
+        // before searching line 1; stops cleanly if a live-written trailing frame is incomplete.
+        let dec =
+            zstd::stream::read::Decoder::new(std::io::BufReader::new(f.take(MAX_FILE_BYTES)))?;
+        let reader = std::io::BufReader::new(dec);
+        return Ok(Box::new(
+            reader
+                .split(b'\n')
+                .map_while(Result::ok)
+                .map(|l| String::from_utf8_lossy(&l).into_owned()),
+        ));
     }
     let start = len.saturating_sub(MAX_FILE_BYTES);
     if start > 0 {
@@ -307,7 +379,8 @@ mod tests {
         let lines = [
             r#"{"timestamp":"2026-11-14T00:00:01Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"refactor the Parser"}]}}"#,
             r#"{"timestamp":"2026-11-14T00:00:01Z","type":"event_msg","payload":{"type":"user_message","message":"refactor the Parser"}}"#,
-            r#"{"timestamp":"2026-11-14T00:00:02Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"The parser is split in two."}]}}"#,
+            r#"{"timestamp":"2026-11-14T00:00:02Z","type":"event_msg","payload":{"type":"item_completed","item":{"type":"AgentMessage","id":"answer","content":[{"type":"Text","text":"The parser is split in two."}]}}}"#,
+            r#"{"timestamp":"2026-11-14T00:00:02Z","type":"response_item","payload":{"type":"message","id":"answer","role":"assistant","content":[{"type":"output_text","text":"The parser is split in two."}]}}"#,
         ];
         std::fs::write(&codex, lines.join("\n")).unwrap();
         let hit = search_lines(

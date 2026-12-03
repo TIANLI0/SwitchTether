@@ -5,7 +5,7 @@
 //! the gap is still in the ring buffer they receive the missed events, otherwise
 //! a `resync` instruction tells them to refetch state over REST.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, OnceLock};
 
 use parking_lot::Mutex;
@@ -103,10 +103,24 @@ pub enum Replay {
     },
 }
 
+struct RingSlot {
+    seq: u64,
+    /// `None` when a `streaming: true` frame was superseded by a newer frame for the same
+    /// `(session_id, event_id)`. Clearing its payload immediately frees memory and keeps long
+    /// streaming replies from evicting other sessions' approvals/status events out of the replay ring.
+    entry: Option<(Arc<EventFrame>, usize)>,
+}
+
 struct Inner {
     next_seq: u64,
-    ring: VecDeque<(Arc<EventFrame>, usize)>,
+    /// Highest `seq` genuinely evicted by capacity or byte budget (never advanced by superseded
+    /// streaming frames, whose replacement lives at a higher `seq` in the ring).
+    evicted_through: u64,
+    ring: VecDeque<RingSlot>,
+    live_count: usize,
     ring_bytes: usize,
+    /// Latest `streaming: true` slot seq per `(session_id, event_id)`.
+    streaming_slots: HashMap<(String, String), u64>,
 }
 
 pub struct EventBus {
@@ -130,8 +144,11 @@ impl EventBus {
             max_bytes: max_bytes.max(64 * 1024),
             inner: Mutex::new(Inner {
                 next_seq: 1,
+                evicted_through: 0,
                 ring: VecDeque::new(),
+                live_count: 0,
                 ring_bytes: 0,
+                streaming_slots: HashMap::new(),
             }),
             tx,
         })
@@ -146,27 +163,40 @@ impl EventBus {
     }
 
     pub fn publish(&self, topic: impl Into<String>, data: Value) -> u64 {
-        self.publish_inner(topic.into(), data, None)
+        self.publish_inner(topic.into(), data, None, None)
     }
 
     pub fn publish_to(&self, device_id: &str, topic: impl Into<String>, data: Value) -> u64 {
-        self.publish_inner(topic.into(), data, Some(device_id.to_string()))
+        self.publish_inner(topic.into(), data, Some(device_id.to_string()), None)
     }
 
     /// Publish a `session.event` frame. Streaming updates go out at once, one frame per update:
     /// the phone renders the reply as it is written. Sockets that asked for text deltas
     /// (docs/PROTOCOL.md §6) receive only the appended text, so long replies stay cheap.
+    /// In the replay ring, a newer frame for the same streaming event supersedes the previous
+    /// intermediate snapshot so heavy streaming never evicts other sessions' events.
     pub fn publish_session_event(
         self: &Arc<Self>,
-        _session_id: &str,
-        _event_id: &str,
-        _streaming: bool,
+        session_id: &str,
+        event_id: &str,
+        streaming: bool,
         data: Value,
     ) {
-        self.publish("session.event", data);
+        self.publish_inner(
+            "session.event".into(),
+            data,
+            None,
+            Some((session_id, event_id, streaming)),
+        );
     }
 
-    fn publish_inner(&self, topic: String, data: Value, device_id: Option<String>) -> u64 {
+    fn publish_inner(
+        &self,
+        topic: String,
+        data: Value,
+        device_id: Option<String>,
+        stream_meta: Option<(&str, &str, bool)>,
+    ) -> u64 {
         // Sequence assignment and broadcast happen under the same lock so the
         // broadcast order always equals seq order.
         let approx = 128 + topic.len() + approx_value_bytes(&data);
@@ -183,14 +213,60 @@ impl EventBus {
             device_id,
             serialized: OnceLock::new(),
         });
-        inner.ring.push_back((frame.clone(), approx));
-        inner.ring_bytes += approx;
-        while inner.ring.len() > self.capacity
-            || (inner.ring_bytes > self.max_bytes && inner.ring.len() > MIN_RETAINED)
-        {
-            if let Some((_, bytes)) = inner.ring.pop_front() {
-                inner.ring_bytes = inner.ring_bytes.saturating_sub(bytes);
+
+        if let Some((sid, eid, streaming)) = stream_meta {
+            let key = (sid.to_string(), eid.to_string());
+            let prev_seq = if streaming {
+                inner.streaming_slots.insert(key, seq)
+            } else {
+                inner.streaming_slots.remove(&key)
+            };
+            if let Some(old_seq) = prev_seq {
+                let idx = inner.ring.partition_point(|s| s.seq < old_seq);
+                if let Some(slot) = inner.ring.get_mut(idx) {
+                    if slot.seq == old_seq {
+                        if let Some((_, old_bytes)) = slot.entry.take() {
+                            inner.ring_bytes = inner.ring_bytes.saturating_sub(old_bytes);
+                            inner.live_count = inner.live_count.saturating_sub(1);
+                        }
+                    }
+                }
             }
+        }
+
+        inner.ring.push_back(RingSlot {
+            seq,
+            entry: Some((frame.clone(), approx)),
+        });
+        inner.live_count += 1;
+        inner.ring_bytes += approx;
+
+        while inner.ring.front().is_some_and(|s| s.entry.is_none()) {
+            inner.ring.pop_front();
+        }
+        while inner.live_count > self.capacity
+            || (inner.ring_bytes > self.max_bytes && inner.live_count > MIN_RETAINED)
+        {
+            if let Some(slot) = inner.ring.pop_front() {
+                if let Some((_, bytes)) = slot.entry {
+                    inner.evicted_through = inner.evicted_through.max(slot.seq);
+                    inner.ring_bytes = inner.ring_bytes.saturating_sub(bytes);
+                    inner.live_count = inner.live_count.saturating_sub(1);
+                }
+            } else {
+                break;
+            }
+            while inner.ring.front().is_some_and(|s| s.entry.is_none()) {
+                inner.ring.pop_front();
+            }
+        }
+        // Keep tombstone overhead bounded when a long stream runs interleaved with other events.
+        if inner.ring.len() > self.capacity.saturating_mul(2) && inner.live_count <= self.capacity {
+            inner.ring.retain(|s| s.entry.is_some());
+        }
+        if inner.streaming_slots.len() > 256 {
+            let floor = inner.evicted_through;
+            inner.streaming_slots.retain(|_, s| *s > floor);
         }
         let _ = self.tx.send(frame);
         seq
@@ -220,20 +296,19 @@ impl EventBus {
         if since >= head {
             return Replay::Events(Vec::new());
         }
-        let oldest = inner.ring.front().map(|(f, _)| f.seq).unwrap_or(head + 1);
-        if since + 1 < oldest {
+        if since < inner.evicted_through {
             return Replay::Resync {
                 head_seq: head,
                 reason: "gap",
             };
         }
-        let start = inner.ring.partition_point(|(f, _)| f.seq <= since);
+        let start = inner.ring.partition_point(|s| s.seq <= since);
         Replay::Events(
             inner
                 .ring
                 .iter()
                 .skip(start)
-                .map(|(f, _)| f.clone())
+                .filter_map(|s| s.entry.as_ref().map(|(f, _)| f.clone()))
                 .collect(),
         )
     }
@@ -340,5 +415,39 @@ mod tests {
             assert_eq!(rx.try_recv().unwrap().data["n"], n);
         }
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn streaming_supersedes_old_snapshots_without_evicting_other_events() {
+        let bus = EventBus::with_limits(32, 64 * 1024);
+        let epoch = bus.epoch().to_string();
+        let approval_seq = bus.publish("session.event", json!({ "kind": "approval_request" }));
+        // Emit 100 growing snapshots totaling ~500 KiB (> 64 KiB budget) for one streaming event.
+        let mut text = String::new();
+        for n in 0..100 {
+            text.push_str(&format!("chunk-{n:03}-{}", "a".repeat(90)));
+            bus.publish_session_event(
+                "s1",
+                "msg1",
+                true,
+                json!({ "id": "msg1", "streaming": true, "data": { "text": text } }),
+            );
+        }
+        bus.publish_session_event(
+            "s1",
+            "msg1",
+            false,
+            json!({ "id": "msg1", "streaming": false, "data": { "text": text } }),
+        );
+        // Replay from seq 0 must still include the earlier approval AND only the final message.
+        match bus.replay(0, Some(&epoch)) {
+            Replay::Events(ev) => {
+                assert_eq!(ev.len(), 2);
+                assert_eq!(ev[0].seq, approval_seq);
+                assert_eq!(ev[1].data["streaming"], json!(false));
+                assert_eq!(ev[1].data["data"]["text"], json!(text));
+            }
+            Replay::Resync { reason, .. } => panic!("unexpected resync: {reason}"),
+        }
     }
 }

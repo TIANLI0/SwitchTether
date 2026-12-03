@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 
 use super::commands::{self, Classified};
 use crate::agents::model::{
-    diff_stats, is_encrypted_blob, preview, tool_category, tool_title, EventDraft, PREVIEW_LIMIT,
+    diff_stats, is_encrypted_blob, preview, tool_category, tool_title, EventDraft,
 };
 
 /// Tools that run a shell command (their `CommandExecution` items follow them).
@@ -37,6 +37,19 @@ struct PathAgent {
     turn: Option<String>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UserRecord {
+    Response,
+    Legacy,
+    Item,
+    Agent,
+}
+
+struct UserMessage {
+    records: Vec<UserRecord>,
+    draft: EventDraft,
+}
+
 #[derive(Default)]
 pub struct CodexParser {
     n: u64,
@@ -44,9 +57,10 @@ pub struct CodexParser {
     /// Shell calls still running, oldest first, and what their commands do so far.
     open_shell: Vec<String>,
     classified: HashMap<String, Classified>,
-    /// `sleep` calls: an idle wait has nothing to show (a managed thread hides it too).
+    /// Raw outputs already represented by a structured item, and idle `sleep` calls.
     hidden_calls: std::collections::HashSet<String>,
-    last_user_text: Option<String>,
+    last_user: Option<UserMessage>,
+    native_usage: Option<String>,
     subagents: HashMap<String, (String, Value)>,
     /// v2 children by agent path.
     path_agents: HashMap<String, PathAgent>,
@@ -59,6 +73,7 @@ pub struct CodexParser {
     /// is skipped until the child's own records begin.
     inherited: bool,
     current_turn: Option<String>,
+    turn_from_log: bool,
     pub thread_id: Option<String>,
     pub cwd: Option<String>,
     pub originator: Option<String>,
@@ -261,7 +276,7 @@ impl CodexParser {
             }
             return vec![];
         }
-        match ty {
+        let mut out = match ty {
             Some("session_meta") => {
                 let meta = payload.get("meta").cloned().unwrap_or(payload.clone());
                 let id = s(&meta, "id");
@@ -292,6 +307,7 @@ impl CodexParser {
             }
             Some("response_item") => self.response_item(&payload, &ts),
             Some("event_msg") => self.event_msg(&payload, &ts),
+            Some("token_usage_record") => self.record_usage(&payload, &ts),
             Some("compacted") => {
                 let id = self.next_id("cx-compact-");
                 vec![EventDraft::new(
@@ -302,7 +318,14 @@ impl CodexParser {
                 )]
             }
             _ => vec![],
+        };
+        for draft in &mut out {
+            if draft.turn_id.is_none() {
+                draft.turn_id = self.current_turn.clone();
+            }
+            super::redact_event(draft);
         }
+        out
     }
 
     /// First record that belongs to a forked child itself: Codex applies the child's thread
@@ -481,7 +504,7 @@ impl CodexParser {
         // A task (or follow-up) for this thread from its parent.
         match payload {
             Some(t) => {
-                let mut out = self.user_message(t, ts);
+                let mut out = self.user_message(t, vec![], 0, UserRecord::Agent, ts);
                 for d in &mut out {
                     d.data["source"] = json!("agent");
                     d.data["from"] = json!(author);
@@ -500,28 +523,95 @@ impl CodexParser {
         }
     }
 
-    fn user_message(&mut self, text: String, ts: &str) -> Vec<EventDraft> {
-        let Some(text) = user_display_text(&text) else {
-            return vec![];
-        };
-        if self.last_user_text.as_deref() == Some(text.as_str()) {
+    fn user_message(
+        &mut self,
+        text: String,
+        images: Vec<Value>,
+        image_count: usize,
+        record: UserRecord,
+        ts: &str,
+    ) -> Vec<EventDraft> {
+        let text = user_display_text(&text).unwrap_or_default();
+        if text.is_empty() && image_count == 0 {
             return vec![];
         }
-        if self.title.is_none() {
+        if self.title.is_none() && !text.is_empty() {
             self.title = Some(preview(text.lines().next().unwrap_or(""), 120).0);
         }
-        self.last_user_text = Some(text.clone());
-        let id = self.next_id("cx-u-");
-        self.current_turn = Some(id.clone());
         let (p, truncated) = preview(&text, 64 * 1024);
+        if let Some(last) = &mut self.last_user {
+            // A single prompt can be written twice, as model input and as a UI item. Pair
+            // adjacent representations only, so repeated prompts within a turn survive.
+            if !last.records.contains(&record)
+                && !last.records.contains(&UserRecord::Agent)
+                && record != UserRecord::Agent
+                && (last.draft.data["text"] == p
+                    || (self.turn_from_log
+                        && record == UserRecord::Item
+                        && last.records.contains(&UserRecord::Response)))
+            {
+                last.records.push(record);
+                let old_count = last.draft.data["images"].as_u64().unwrap_or_default();
+                let better_images = last.draft.data["imageItems"]
+                    .as_array()
+                    .is_none_or(|old| images.len() > old.len());
+                let canonical_text =
+                    record == UserRecord::Item && !p.is_empty() && last.draft.data["text"] != p;
+                let update_images =
+                    image_count as u64 > old_count || (!images.is_empty() && better_images);
+                let native_turn = self.turn_from_log && last.draft.turn_id != self.current_turn;
+                if canonical_text {
+                    last.draft.data["text"] = json!(p);
+                    last.draft.data["truncated"] = json!(truncated);
+                }
+                if update_images {
+                    last.draft.data["images"] = json!(image_count.max(old_count as usize));
+                    if !images.is_empty() {
+                        last.draft.data["imageItems"] = json!(images);
+                    }
+                }
+                if native_turn {
+                    last.draft.turn_id = self.current_turn.clone();
+                }
+                if canonical_text || update_images || native_turn {
+                    return vec![last.draft.clone()];
+                }
+                return vec![];
+            }
+        }
+        let id = self.next_id("cx-u-");
+        if !self.turn_from_log {
+            self.current_turn = Some(id.clone());
+        }
         let mut d = EventDraft::new(
-            id.clone(),
+            id,
             "user_message",
             ts,
-            json!({ "text": p, "images": 0, "source": "unknown", "truncated": truncated }),
+            json!({ "text": p, "images": image_count, "imageItems": images, "source": "unknown", "truncated": truncated }),
         );
-        d.turn_id = Some(id);
+        d.turn_id = self.current_turn.clone();
+        self.last_user = Some(UserMessage {
+            records: vec![record],
+            draft: d.clone(),
+        });
         vec![d]
+    }
+
+    fn assistant_message(&mut self, item: &Value, ts: &str) -> Vec<EventDraft> {
+        self.last_user = None;
+        let text = message_text(item.get("content").unwrap_or(&Value::Null));
+        if text.trim().is_empty() {
+            return vec![];
+        }
+        let id = s(item, "id")
+            .map(|id| format!("cx-a-{id}"))
+            .unwrap_or_else(|| self.next_id("cx-a-"));
+        vec![EventDraft::new(
+            id,
+            "assistant_message",
+            ts,
+            json!({ "text": text, "model": self.model, "phase": item.get("phase") }),
+        )]
     }
 
     fn response_item(&mut self, p: &Value, ts: &str) -> Vec<EventDraft> {
@@ -529,22 +619,10 @@ impl CodexParser {
         let mut out = match p.get("type").and_then(|t| t.as_str()) {
             Some("message") => match p.get("role").and_then(|r| r.as_str()) {
                 Some("user") => {
-                    return self
-                        .user_message(message_text(p.get("content").unwrap_or(&Value::Null)), ts)
+                    let (text, images, count) = super::user_content(&p["content"]);
+                    return self.user_message(text, images, count, UserRecord::Response, ts);
                 }
-                Some("assistant") => {
-                    let text = message_text(p.get("content").unwrap_or(&Value::Null));
-                    if text.trim().is_empty() {
-                        return vec![];
-                    }
-                    let id = self.next_id("cx-a-");
-                    vec![EventDraft::new(
-                        id,
-                        "assistant_message",
-                        ts,
-                        json!({ "text": text, "model": self.model }),
-                    )]
-                }
+                Some("assistant") => self.assistant_message(p, ts),
                 _ => vec![],
             },
             Some("reasoning") => {
@@ -581,22 +659,7 @@ impl CodexParser {
                 self.tool_output(p, ts)
             }
             Some("agent_message") => self.agent_message(p, ts),
-            Some("web_search_call") => {
-                let id = self.next_id("cx-w-");
-                let q = p
-                    .get("action")
-                    .and_then(|a| s(a, "query"))
-                    .unwrap_or_else(|| "web search".into());
-                vec![EventDraft::new(
-                    id,
-                    "tool_call",
-                    ts,
-                    json!({
-                        "callId": null, "name": "web_search", "title": q, "category": "web",
-                        "input": p.get("action"), "status": s(p, "status").unwrap_or_else(|| "completed".into()),
-                    }),
-                )]
-            }
+            Some("web_search_call") => self.web_search(p, ts),
             _ => vec![],
         };
         for d in &mut out {
@@ -608,6 +671,7 @@ impl CodexParser {
     }
 
     fn tool_call(&mut self, p: &Value, ts: &str) -> Vec<EventDraft> {
+        self.last_user = None;
         let ty = p.get("type").and_then(|t| t.as_str()).unwrap_or("");
         let call_id = s(p, "call_id")
             .or_else(|| s(p, "id"))
@@ -769,10 +833,7 @@ impl CodexParser {
 
     /// `event_msg/item_completed` with a `CommandExecution`: Codex's own parse of a command the
     /// running shell call made. Refines that call's step (category, files read).
-    fn command_execution(&mut self, item: &Value) -> Vec<EventDraft> {
-        let Some(call_id) = self.open_shell.last().cloned() else {
-            return vec![];
-        };
+    fn command_execution(&mut self, item: &Value, ts: &str) -> Vec<EventDraft> {
         let cwd = s(item, "cwd").map(|c| commands::file_url_to_path(&c));
         let argv: Vec<String> = match item.get("command") {
             Some(Value::Array(a)) => a
@@ -782,29 +843,58 @@ impl CodexParser {
             Some(Value::String(c)) => vec![c.clone()],
             _ => vec![],
         };
-        let Some(c) = commands::classify_argv(
+        let classified = commands::classify_argv(
             item.get("parsed_cmd"),
             &argv,
             cwd.as_deref().or(self.cwd.as_deref()),
-        ) else {
-            return vec![];
-        };
-        let Some(m) = self.classified.get_mut(&call_id) else {
-            return vec![];
-        };
-        let before = m.clone();
-        m.merge(c);
-        if *m == before {
-            return vec![];
+        );
+        if let Some(call_id) = self.open_shell.last() {
+            let (Some(m), Some((eid, data, cts)), Some(c)) = (
+                self.classified.get_mut(call_id),
+                self.calls.get_mut(call_id),
+                classified,
+            ) else {
+                return vec![];
+            };
+            let before = m.clone();
+            m.merge(c);
+            if *m == before {
+                return vec![];
+            }
+            m.apply(data);
+            return vec![EventDraft::new(
+                eid.as_str(),
+                "tool_call",
+                cts.as_str(),
+                data.clone(),
+            )];
         }
-        let merged = m.clone();
-        let Some((eid, data, cts)) = self.calls.get_mut(&call_id) else {
+
+        let Some(id) = s(item, "id") else {
             return vec![];
         };
-        merged.apply(data);
-        let mut d = EventDraft::new(eid.clone(), "tool_call", cts.clone(), data.clone());
-        d.turn_id = self.current_turn.clone();
-        vec![d]
+        let command = commands::argv_to_script(&argv);
+        let status = super::tool_status(item, true);
+        let mut data = json!({
+            "callId": id, "name": "shell", "category": "shell", "status": status,
+            "title": preview(command.lines().next().unwrap_or(""), 200).0,
+            "input": { "command": command, "cwd": cwd },
+        });
+        if let Some(c) = classified {
+            c.apply(&mut data);
+        }
+        let mut result = super::tool_result(
+            format!("cx-res-{id}"),
+            &id,
+            ts,
+            &s(item, "aggregated_output").unwrap_or_default(),
+            status == "failed",
+        );
+        result.data["exitCode"] = item["exit_code"].clone();
+        vec![
+            EventDraft::new(format!("cx-tc-{id}"), "tool_call", ts, data),
+            result,
+        ]
     }
 
     fn tool_output(&mut self, p: &Value, ts: &str) -> Vec<EventDraft> {
@@ -891,19 +981,8 @@ impl CodexParser {
             }
             out.push(EventDraft::new(eid, "tool_call", cts, data));
         }
-        let (pv, truncated) = preview(&text, PREVIEW_LIMIT);
-        let mut d = EventDraft::new(
-            format!("cx-res-{call_id}"),
-            "tool_result",
-            ts,
-            json!({
-                "callId": call_id, "isError": is_error, "text": pv, "truncated": truncated,
-                "bytes": text.len(), "exitCode": exit_code,
-            }),
-        );
-        if truncated {
-            d.payload = Some(text);
-        }
+        let mut d = super::tool_result(format!("cx-res-{call_id}"), &call_id, ts, &text, is_error);
+        d.data["exitCode"] = json!(exit_code);
         out.push(d);
         out
     }
@@ -923,31 +1002,222 @@ impl CodexParser {
         vec![draft]
     }
 
+    fn web_search(&mut self, item: &Value, ts: &str) -> Vec<EventDraft> {
+        let id = s(item, "id")
+            .map(|id| format!("cx-w-{id}"))
+            .unwrap_or_else(|| self.next_id("cx-w-"));
+        let query = s(item, "query")
+            .or_else(|| s(&item["action"], "query"))
+            .unwrap_or_else(|| "Web search".into());
+        vec![EventDraft::new(
+            &id,
+            "tool_call",
+            ts,
+            json!({
+                "callId": id, "name": "web_search", "title": query, "category": "web",
+                "input": { "action": item.get("action") },
+                "status": super::tool_status(item, true),
+            }),
+        )]
+    }
+
+    fn record_usage(&mut self, p: &Value, ts: &str) -> Vec<EventDraft> {
+        let Some(usage) = p
+            .get("turn_token_usage")
+            .or_else(|| p.get("usage"))
+            .filter(|v| v.is_object())
+        else {
+            return vec![];
+        };
+        let turn = s(p, "turn_id").or_else(|| self.current_turn.clone());
+        self.native_usage = turn.clone();
+        vec![Self::usage(
+            usage,
+            p.pointer("/thread_token_usage/total_tokens"),
+            turn,
+            ts,
+        )]
+    }
+
+    fn usage(usage: &Value, total: Option<&Value>, turn: Option<String>, ts: &str) -> EventDraft {
+        let mut draft = EventDraft::new(
+            format!("cx-usage-{}", turn.as_deref().unwrap_or_default()),
+            "usage",
+            ts,
+            json!({
+                "inputTokens": usage.get("input_tokens"),
+                "outputTokens": usage.get("output_tokens"),
+                "cacheReadTokens": usage.get("cached_input_tokens"),
+                "cacheWriteTokens": usage.get("cache_write_input_tokens"),
+                "totalTokens": total,
+            }),
+        );
+        draft.turn_id = turn;
+        draft
+    }
+
+    fn completed_item(&mut self, item: &Value, ts: &str) -> Vec<EventDraft> {
+        match item.get("type").and_then(Value::as_str) {
+            Some("UserMessage" | "userMessage") => {
+                let (text, images, count) = super::user_content(&item["content"]);
+                self.user_message(text, images, count, UserRecord::Item, ts)
+            }
+            Some("AgentMessage" | "agentMessage") => self.assistant_message(item, ts),
+            Some("CommandExecution") => self.command_execution(item, ts),
+            Some("SubAgentActivity") => self.subagent_activity(item, ts),
+            Some("WebSearch" | "webSearch") => self.web_search(item, ts),
+            Some("ImageGeneration" | "imageGeneration") => self.generated_image(item, ts),
+            Some("McpToolCall") => self.mcp_call(item, ts),
+            Some("FileChange") => self.file_change(item, ts),
+            Some("Plan" | "plan") => self.item_message(
+                item,
+                ts,
+                json!({
+                    "text": item.get("text"), "proposedPlan": true, "model": self.model,
+                }),
+            ),
+            Some("ImageView" | "imageView") => {
+                let Some(path) = s(item, "path") else {
+                    return vec![];
+                };
+                self.item_message(
+                    item,
+                    ts,
+                    json!({
+                        "text": format!("Viewed image: `{path}`"),
+                        "imageItems": [{ "kind": "local", "path": path }],
+                    }),
+                )
+            }
+            Some("EnteredReviewMode") => {
+                let id = s(item, "id").unwrap_or_else(|| self.next_id("cx-review-"));
+                let hint = s(item, "user_facing_hint").unwrap_or_default();
+                vec![EventDraft::new(
+                    format!("cx-item-{id}"),
+                    "system",
+                    ts,
+                    json!({ "subtype": "review", "text": format!("Review started: {hint}") }),
+                )]
+            }
+            Some("ExitedReviewMode") => {
+                let text = super::review_text(&item["review_output"]);
+                self.item_message(item, ts, json!({ "text": text, "model": self.model }))
+            }
+            Some("Extension") => match item.get("kind").and_then(Value::as_str) {
+                Some("image_gen.generation") => self.generated_image(item, ts),
+                Some("web.search") => self.web_search(item, ts),
+                _ => vec![],
+            },
+            _ => vec![],
+        }
+    }
+
+    fn item_message(&mut self, item: &Value, ts: &str, data: Value) -> Vec<EventDraft> {
+        let id = s(item, "id").unwrap_or_else(|| self.next_id("cx-item-"));
+        vec![EventDraft::new(
+            format!("cx-item-{id}"),
+            "assistant_message",
+            ts,
+            data,
+        )]
+    }
+
+    fn mcp_call(&mut self, item: &Value, ts: &str) -> Vec<EventDraft> {
+        let Some(id) = s(item, "id") else {
+            return vec![];
+        };
+        let original = self.calls.remove(&id);
+        if original.is_some() {
+            self.hidden_calls.insert(id.clone());
+        }
+        let call_ts = original.as_ref().map_or(ts, |(_, _, ts)| ts.as_str());
+        super::mcp_events(
+            format!("cx-tc-{id}"),
+            format!("cx-res-{id}"),
+            &id,
+            call_ts,
+            item,
+            true,
+        )
+    }
+
+    fn file_change(&mut self, item: &Value, ts: &str) -> Vec<EventDraft> {
+        let Some(id) = s(item, "id") else {
+            return vec![];
+        };
+        let Some(changes) = item.get("changes").and_then(Value::as_object) else {
+            return vec![];
+        };
+        if self
+            .calls
+            .get(&id)
+            .is_some_and(|(_, data, _)| data["name"] == "apply_patch")
+        {
+            return vec![];
+        }
+        let changes: Vec<Value> = changes.iter().map(|(path, change)| {
+            let (kind, diff) = match change.get("type").and_then(Value::as_str) {
+                Some("add") => ("add", change_content_diff(path, &change["content"], '+')),
+                Some("delete") => ("delete", change_content_diff(path, &change["content"], '-')),
+                _ => ("update", s(change, "unified_diff").unwrap_or_default()),
+            };
+            json!({ "path": path, "kind": { "type": kind }, "diff": diff, "movePath": change.get("move_path") })
+        }).collect();
+        let mut out = super::file_change_events(
+            format!("cx-tc-{id}"),
+            &id,
+            ts,
+            &changes,
+            super::tool_status(item, true),
+        );
+        if let Some((parent, _, _)) = self.open_shell.last().and_then(|call| self.calls.get(call)) {
+            if let Some(call) = out.first_mut() {
+                call.parent_id = Some(parent.clone());
+            }
+        }
+        out
+    }
+
     fn event_msg(&mut self, p: &Value, ts: &str) -> Vec<EventDraft> {
         match p.get("type").and_then(|t| t.as_str()) {
+            Some("task_started" | "turn_started") => {
+                self.current_turn = s(p, "turn_id");
+                self.turn_from_log = self.current_turn.is_some();
+                self.last_user = None;
+                vec![]
+            }
+            Some("task_complete" | "turn_completed") => {
+                self.last_user = None;
+                self.turn_from_log = false;
+                vec![]
+            }
             Some("image_generation_end") => self.generated_image(p, ts),
-            Some("item_completed")
+            Some("item_completed") => {
                 if matches!(
                     p.pointer("/item/type").and_then(Value::as_str),
-                    Some("ImageGeneration" | "imageGeneration")
-                ) || p.pointer("/item/kind").and_then(Value::as_str)
-                    == Some("image_gen.generation") =>
-            {
-                self.generated_image(&p["item"], ts)
+                    Some("UserMessage" | "userMessage")
+                ) && !self.turn_from_log
+                {
+                    if let Some(turn) = s(p, "turn_id") {
+                        self.current_turn = Some(turn);
+                        self.turn_from_log = true;
+                    }
+                }
+                let mut out = self.completed_item(&p["item"], ts);
+                for d in &mut out {
+                    if d.turn_id.is_none() {
+                        d.turn_id = s(p, "turn_id");
+                    }
+                }
+                out
             }
-            Some("user_message") => self.user_message(s(p, "message").unwrap_or_default(), ts),
-            Some("item_completed")
-                if p.pointer("/item/type").and_then(Value::as_str) == Some("CommandExecution") =>
-            {
-                let item = p.get("item").cloned().unwrap_or(Value::Null);
-                self.command_execution(&item)
-            }
-            Some("item_completed")
-                if p.pointer("/item/type").and_then(Value::as_str) == Some("SubAgentActivity") =>
-            {
-                let item = p.get("item").cloned().unwrap_or(Value::Null);
-                self.subagent_activity(&item, ts)
-            }
+            Some("user_message") => self.user_message(
+                s(p, "message").unwrap_or_default(),
+                vec![],
+                0,
+                UserRecord::Legacy,
+                ts,
+            ),
             // Legacy history mode writes started / interacted / interrupted this way (only
             // `completed` as an item); the spawn is then found by its task name.
             Some("sub_agent_activity") => {
@@ -965,20 +1235,21 @@ impl CodexParser {
                 self.subagent_activity(&item, ts)
             }
             Some("token_count") => {
+                if self
+                    .native_usage
+                    .as_ref()
+                    .is_some_and(|turn| Some(turn) == self.current_turn.as_ref())
+                {
+                    return vec![];
+                }
                 let Some(info) = p.get("info").filter(|i| !i.is_null()) else {
                     return vec![];
                 };
-                let last = info.get("last_token_usage").cloned().unwrap_or(Value::Null);
-                let id = format!("cx-usage-{}", self.current_turn.clone().unwrap_or_default());
-                vec![EventDraft::new(
-                    id,
-                    "usage",
+                vec![Self::usage(
+                    &info["last_token_usage"],
+                    info.pointer("/total_token_usage/total_tokens"),
+                    self.current_turn.clone(),
                     ts,
-                    json!({
-                        "inputTokens": last.get("input_tokens"), "outputTokens": last.get("output_tokens"),
-                        "cacheReadTokens": last.get("cached_input_tokens"), "cacheWriteTokens": null,
-                        "totalTokens": info.get("total_token_usage").and_then(|t| t.get("total_tokens")),
-                    }),
                 )]
             }
             Some("turn_aborted") => {
@@ -1004,9 +1275,173 @@ impl CodexParser {
     }
 }
 
+fn change_content_diff(path: &str, content: &Value, prefix: char) -> String {
+    let text = content.as_str().unwrap_or_default();
+    let lines = text.lines().count();
+    let (old, new, ranges) = if prefix == '+' {
+        (
+            "/dev/null".to_string(),
+            format!("b/{path}"),
+            format!("-0,0 +1,{lines}"),
+        )
+    } else {
+        (
+            format!("a/{path}"),
+            "/dev/null".to_string(),
+            format!("-1,{lines} +0,0"),
+        )
+    };
+    let mut diff = format!("--- {old}\n+++ {new}\n@@ {ranges} @@\n");
+    for line in text.lines() {
+        diff.push(prefix);
+        diff.push_str(line);
+        diff.push('\n');
+    }
+    diff
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_timeline_matches_the_shared_protocol_fixture() {
+        use crate::agents::model::AgentEvent;
+
+        let expected: Vec<AgentEvent> = serde_json::from_str(include_str!(
+            "../../../../../../protocol/fixtures/codex_timeline.json"
+        ))
+        .unwrap();
+        let mut parser = CodexParser::new();
+        let mut project = |item: Value| {
+            parser.feed(&json!({"timestamp":"2026-12-03T10:00:00Z","type":"event_msg","payload":{"type":"item_completed","turn_id":"turn-demo","item":item}}))
+        };
+        let user = project(json!({"type":"UserMessage","id":"u","content":[{"type":"local_image","path":"/workspace/example.png"}]})).remove(0);
+        let change = project(json!({"type":"FileChange","id":"patch","status":"completed","changes":{"/workspace/readme.md":{"type":"update","unified_diff":"","move_path":"/workspace/example.md"}}})).remove(1);
+        let answer = project(json!({"type":"AgentMessage","id":"answer","phase":"final_answer","content":[{"type":"Text","text":"Renamed the file."}]})).remove(0);
+        for (parsed, expected) in [user, change, answer].iter().zip(expected) {
+            assert_eq!(parsed.id, expected.id);
+            assert_eq!(parsed.kind, expected.kind);
+            assert_eq!(parsed.turn_id, expected.turn_id);
+            for (key, value) in expected.data.as_object().unwrap() {
+                assert_eq!(&parsed.data[key], value, "{key}");
+            }
+        }
+    }
+
+    #[test]
+    fn paginated_rollout_merges_duplicate_records_and_keeps_images_and_repeated_prompts() {
+        use crate::agents::store::SessionLog;
+
+        let mut parser = CodexParser::new();
+        let mut log = SessionLog::new("codex:thread", None);
+        let png = "data:image/png;base64,iVBORw0KGgo=";
+        let started = |turn: &str| json!({"type":"event_msg","payload":{"type":"task_started","turn_id":turn}});
+        let response = |text: &str| json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":text}]}});
+        let completed = |turn: &str, item: Value| json!({"type":"event_msg","payload":{"type":"item_completed","turn_id":turn,"item":item}});
+        let mut feed = |record: Value| {
+            for draft in parser.feed(&record) {
+                log.upsert(draft, false);
+            }
+        };
+        for turn in ["t1", "t2"] {
+            feed(started(turn));
+            feed(response("Look"));
+            feed(completed(
+                turn,
+                json!({"type":"UserMessage","id":format!("u-{turn}"),"content":[
+                    {"type":"text","text":"Look"}, {"type":"image","image_url":png}
+                ]}),
+            ));
+        }
+        feed(response("Look"));
+        feed(completed(
+            "t2",
+            json!({"type":"UserMessage","id":"steer","content":[
+                {"type":"text","text":"Look"}, {"type":"local_image","path":"/workspace/example.png"}
+            ]}),
+        ));
+        feed(completed(
+            "t2",
+            json!({"type":"UserMessage","id":"image-only","content":[
+                {"type":"local_image","path":"/workspace/another.png"}
+            ]}),
+        ));
+        let answer = json!({"type":"AgentMessage","id":"a1","phase":"final_answer","content":[{"type":"Text","text":"Done"}]});
+        feed(completed("t2", answer.clone()));
+        let mut answer = answer;
+        answer["type"] = json!("message");
+        answer["role"] = json!("assistant");
+        feed(json!({"type":"response_item","payload":answer}));
+        let users: Vec<_> = log.iter().filter(|e| e.kind == "user_message").collect();
+        assert_eq!(users.len(), 4);
+        assert_eq!(users[0].turn_id.as_deref(), Some("t1"));
+        assert_eq!(users[1].turn_id.as_deref(), Some("t2"));
+        assert_eq!(users[0].data["imageItems"][0]["url"], png);
+        assert_eq!(
+            users[2].data["imageItems"][0]["path"],
+            "/workspace/example.png"
+        );
+        assert_eq!(users[3].data["text"], "");
+        assert_eq!(users[3].data["images"], 1);
+        let answers: Vec<_> = log
+            .iter()
+            .filter(|e| e.kind == "assistant_message")
+            .collect();
+        assert_eq!(answers.len(), 1);
+        assert_eq!(answers[0].data["phase"], "final_answer");
+    }
+
+    #[test]
+    fn paginated_rollout_replays_structured_steps_and_native_turn_usage() {
+        use crate::agents::store::SessionLog;
+
+        let mut parser = CodexParser::new();
+        let mut log = SessionLog::new("codex:thread", None);
+        let item = |item: Value| json!({"type":"event_msg","payload":{"type":"item_completed","turn_id":"t","item":item}});
+        let records = [
+            json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"t"}}),
+            item(json!({"type":"Plan","id":"plan","text":"1. Inspect the source"})),
+            item(
+                json!({"type":"CommandExecution","id":"cmd","command":["echo","test"],"cwd":"/workspace","status":"completed","aggregated_output":"test","exit_code":0}),
+            ),
+            item(
+                json!({"type":"FileChange","id":"diff","changes":{"readme.md":{"type":"add","content":"test\n"}},"status":"completed"}),
+            ),
+            json!({"type":"response_item","payload":{"type":"function_call","call_id":"tool","name":"mcp__example__test","arguments":"{}"}}),
+            item(
+                json!({"type":"McpToolCall","id":"tool","server":"example","tool":"test","arguments":{"apiKey":"synthetic-secret-1234"},"status":"completed","result":{"isError":true,"content":[{"type":"text","text":"Failure"}]}}),
+            ),
+            json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"tool","output":"Failure"}}),
+            item(json!({"type":"Extension","id":"web","kind":"web.search","query":"example"})),
+            item(
+                json!({"type":"ExitedReviewMode","id":"review","review_output":{"overall_explanation":"Needs a fix","findings":[{"title":"Check input","body":"Handle empty input"}]}}),
+            ),
+            json!({"type":"token_usage_record","payload":{"turn_id":"t","turn_token_usage":{"input_tokens":30,"output_tokens":9,"cached_input_tokens":4,"cache_write_input_tokens":2},"thread_token_usage":{"total_tokens":99}}}),
+            json!({"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":2}}}}),
+        ];
+        for record in records {
+            for draft in parser.feed(&record) {
+                log.upsert(draft, false);
+            }
+        }
+        assert_eq!(log.get("cx-item-plan").unwrap().data["proposedPlan"], true);
+        assert_eq!(log.get("cx-res-cmd").unwrap().data["text"], "test");
+        assert_eq!(log.get("fc:diff:0").unwrap().data["additions"], 1);
+        assert_eq!(log.get("cx-res-tool").unwrap().data["isError"], true);
+        assert_eq!(
+            log.get("cx-tc-tool").unwrap().data["input"]["apiKey"]["redacted"],
+            true
+        );
+        assert_eq!(log.get("cx-w-web").unwrap().data["title"], "example");
+        assert!(log.get("cx-item-review").unwrap().data["text"]
+            .as_str()
+            .unwrap()
+            .contains("Handle empty input"));
+        assert_eq!(log.get("cx-usage-t").unwrap().data["inputTokens"], 30);
+        assert_eq!(log.get("cx-usage-t").unwrap().data["cacheWriteTokens"], 2);
+        assert!(log.iter().all(|e| e.turn_id.as_deref() == Some("t")));
+    }
 
     /// Shapes taken from real Codex / Codex Desktop rollouts (texts shortened).
     #[test]

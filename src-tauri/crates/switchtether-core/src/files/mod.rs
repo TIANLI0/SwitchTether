@@ -23,6 +23,15 @@ pub const MAX_READ_LIMIT: u64 = 16 * 1024 * 1024;
 pub const MAX_WRITE_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_UPLOAD_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 pub const MAX_LIST_ENTRIES: usize = 5000;
+pub const MAX_THUMB_SOURCE_BYTES: u64 = 32 * 1024 * 1024;
+pub const MIN_THUMB_DIM: u32 = 32;
+pub const MAX_THUMB_DIM: u32 = 512;
+pub const DEFAULT_THUMB_DIM: u32 = 160;
+const THUMB_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
+const THUMB_CACHE_MAX_ENTRIES: usize = 128;
+const DIR_COUNT_BUDGET: Duration = Duration::from_millis(120);
+const DIR_COUNT_CAP: u32 = 10_000;
+const UPLOAD_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -36,6 +45,9 @@ pub struct Entry {
     pub sensitive: bool,
     pub symlink: bool,
     pub readonly: bool,
+    /// Number of visible items directly inside a directory (best-effort, bounded by a short time budget).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub item_count: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -280,6 +292,20 @@ fn conflict_copy_name(path: &Path) -> String {
         .into_owned()
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PersistedUpload {
+    upload_id: String,
+    device_id: String,
+    final_path: PathBuf,
+    temp_path: PathBuf,
+    size: u64,
+    received: u64,
+    sha256: Option<String>,
+    overwrite: bool,
+    updated_at_ms: i64,
+}
+
 struct UploadSession {
     device_id: String,
     final_path: PathBuf,
@@ -288,7 +314,8 @@ struct UploadSession {
     received: u64,
     sha256: Option<String>,
     overwrite: bool,
-    created: Instant,
+    last_activity: Instant,
+    updated_at_ms: i64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -301,9 +328,78 @@ pub struct UploadView {
     pub complete: bool,
 }
 
+#[derive(Debug, Clone, Hash, PartialEq, Eq)]
+struct ThumbKey {
+    path: PathBuf,
+    size: u64,
+    mtime_ms: i64,
+    w: u32,
+    h: u32,
+}
+
+struct ThumbValue {
+    bytes: Vec<u8>,
+    mime: &'static str,
+    etag: String,
+    tick: u64,
+}
+
+#[derive(Default)]
+struct ThumbCache {
+    entries: HashMap<ThumbKey, ThumbValue>,
+    bytes: usize,
+    clock: u64,
+}
+
+impl ThumbCache {
+    fn get(&mut self, key: &ThumbKey) -> Option<(Vec<u8>, &'static str, String)> {
+        self.clock = self.clock.wrapping_add(1);
+        let tick = self.clock;
+        let entry = self.entries.get_mut(key)?;
+        entry.tick = tick;
+        Some((entry.bytes.clone(), entry.mime, entry.etag.clone()))
+    }
+
+    fn insert(&mut self, key: ThumbKey, bytes: Vec<u8>, mime: &'static str, etag: String) {
+        if bytes.len() > THUMB_CACHE_MAX_BYTES / 2 {
+            return;
+        }
+        self.clock = self.clock.wrapping_add(1);
+        let tick = self.clock;
+        if let Some(old) = self.entries.remove(&key) {
+            self.bytes = self.bytes.saturating_sub(old.bytes.len());
+        }
+        self.bytes += bytes.len();
+        self.entries.insert(
+            key,
+            ThumbValue {
+                bytes,
+                mime,
+                etag,
+                tick,
+            },
+        );
+        while self.entries.len() > THUMB_CACHE_MAX_ENTRIES || self.bytes > THUMB_CACHE_MAX_BYTES {
+            let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, v)| v.tick)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&oldest) {
+                self.bytes = self.bytes.saturating_sub(removed.bytes.len());
+            }
+        }
+    }
+}
+
 pub struct FileService {
     write_locks: Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>,
     uploads: Mutex<HashMap<String, Arc<Mutex<UploadSession>>>>,
+    uploads_file: parking_lot::RwLock<Option<PathBuf>>,
+    thumb_cache: Mutex<ThumbCache>,
 }
 
 impl Default for FileService {
@@ -317,6 +413,85 @@ impl FileService {
         Self {
             write_locks: Mutex::new(HashMap::new()),
             uploads: Mutex::new(HashMap::new()),
+            uploads_file: parking_lot::RwLock::new(None),
+            thumb_cache: Mutex::new(ThumbCache::default()),
+        }
+    }
+
+    /// Persist active upload sessions in `<data dir>/uploads.json` so large uploads can resume
+    /// even after a desktop restart.
+    pub fn set_uploads_file(&self, path: PathBuf) {
+        let now_ms = crate::util::now_ms();
+        let ttl_ms = UPLOAD_TTL.as_millis() as i64;
+        if let Some(items) = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|t| serde_json::from_str::<Vec<PersistedUpload>>(&t).ok())
+        {
+            let mut ups = self.uploads.lock();
+            for item in items {
+                if now_ms.saturating_sub(item.updated_at_ms) > ttl_ms {
+                    let _ = std::fs::remove_file(&item.temp_path);
+                    continue;
+                }
+                let Ok(meta) = std::fs::metadata(&item.temp_path) else {
+                    continue;
+                };
+                if !meta.is_file() {
+                    continue;
+                }
+                let received = item.received.min(meta.len()).min(item.size);
+                ups.insert(
+                    item.upload_id,
+                    Arc::new(Mutex::new(UploadSession {
+                        device_id: item.device_id,
+                        final_path: item.final_path,
+                        temp_path: item.temp_path,
+                        size: item.size,
+                        received,
+                        sha256: item.sha256,
+                        overwrite: item.overwrite,
+                        last_activity: Instant::now(),
+                        updated_at_ms: item.updated_at_ms,
+                    })),
+                );
+            }
+        }
+        *self.uploads_file.write() = Some(path);
+        self.persist_uploads();
+    }
+
+    fn persist_uploads(&self) {
+        let Some(path) = self.uploads_file.read().clone() else {
+            return;
+        };
+        let snapshot: Vec<PersistedUpload> = {
+            let ups = self.uploads.lock();
+            ups.iter()
+                .map(|(id, u)| {
+                    let g = u.lock();
+                    PersistedUpload {
+                        upload_id: id.clone(),
+                        device_id: g.device_id.clone(),
+                        final_path: g.final_path.clone(),
+                        temp_path: g.temp_path.clone(),
+                        size: g.size,
+                        received: g.received,
+                        sha256: g.sha256.clone(),
+                        overwrite: g.overwrite,
+                        updated_at_ms: g.updated_at_ms,
+                    }
+                })
+                .collect()
+        };
+        if snapshot.is_empty() {
+            let _ = std::fs::remove_file(&path);
+            return;
+        }
+        if let Ok(text) = serde_json::to_string(&snapshot) {
+            let tmp = path.with_extension("json.tmp");
+            if std::fs::write(&tmp, text).is_ok() {
+                let _ = std::fs::rename(&tmp, &path);
+            }
         }
     }
 
@@ -345,6 +520,7 @@ impl FileService {
                         sensitive: false,
                         symlink: false,
                         readonly: m.permissions().readonly(),
+                        item_count: None,
                     });
                 }
             }
@@ -436,11 +612,24 @@ impl FileService {
                 sensitive: class == Classification::Sensitive,
                 symlink,
                 readonly: meta.permissions().readonly(),
+                item_count: None,
                 name,
                 path: path.to_string_lossy().into_owned(),
             });
         }
         entries.sort_by_cached_key(|e| (e.kind != "dir", e.name.to_lowercase()));
+        // Best-effort item counts for visible folders, capped by a short total budget so huge
+        // directories or slow network mounts never stall folder listing.
+        let count_deadline = Instant::now() + DIR_COUNT_BUDGET;
+        for entry in &mut entries {
+            if entry.kind != "dir" || entry.symlink {
+                continue;
+            }
+            if Instant::now() >= count_deadline {
+                break;
+            }
+            entry.item_count = count_dir_items(Path::new(&entry.path), show_hidden, count_deadline);
+        }
         Ok(Listing {
             parent: dir.parent().map(|p| p.to_string_lossy().into_owned()),
             path: dir.to_string_lossy().into_owned(),
@@ -448,6 +637,72 @@ impl FileService {
             truncated,
             blocked,
         })
+    }
+
+    /// Generate (or serve from cache) a resized thumbnail of an image file.
+    /// Follows the exact same security policy as `download`: denied and sensitive files are refused.
+    pub fn thumbnail(
+        &self,
+        raw: &str,
+        max_w: u32,
+        max_h: u32,
+    ) -> Result<(Vec<u8>, &'static str, String), FsError> {
+        let (path, class) = policy::resolve_existing(raw)?;
+        if class == Classification::Sensitive {
+            return Err(FsError::Path(PathError::Io(
+                "sensitive files cannot be thumbnailed".into(),
+            )));
+        }
+        let meta = std::fs::metadata(&path)?;
+        if !meta.is_file() {
+            return Err(FsError::Invalid("not a regular file".into()));
+        }
+        if meta.len() > MAX_THUMB_SOURCE_BYTES {
+            return Err(FsError::TooLarge);
+        }
+        let bucket = |d: u32| {
+            let clamped = d.clamp(MIN_THUMB_DIM, MAX_THUMB_DIM);
+            clamped.div_ceil(32) * 32
+        };
+        let w = bucket(max_w);
+        let h = bucket(max_h);
+        let mtime = mtime_ms(&meta).unwrap_or(0);
+        let key = ThumbKey {
+            path: path.clone(),
+            size: meta.len(),
+            mtime_ms: mtime,
+            w,
+            h,
+        };
+        if let Some(hit) = self.thumb_cache.lock().get(&key) {
+            return Ok(hit);
+        }
+        let reader = image::ImageReader::open(&path)
+            .map_err(FsError::Io)?
+            .with_guessed_format()
+            .map_err(FsError::Io)?;
+        let img = reader
+            .decode()
+            .map_err(|e| FsError::Invalid(format!("unsupported image: {e}")))?;
+        let thumb = img.thumbnail(w, h);
+        let mut out = Vec::new();
+        let mime = if thumb.color().has_alpha() {
+            thumb
+                .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+                .map_err(|e| FsError::Invalid(format!("thumbnail encode failed: {e}")))?;
+            "image/png"
+        } else {
+            let rgb = thumb.to_rgb8();
+            let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 82);
+            enc.encode_image(&rgb)
+                .map_err(|e| FsError::Invalid(format!("thumbnail encode failed: {e}")))?;
+            "image/jpeg"
+        };
+        let etag = format!("\"{}-{}-{w}x{h}\"", meta.len(), mtime);
+        self.thumb_cache
+            .lock()
+            .insert(key, out.clone(), mime, etag.clone());
+        Ok((out, mime, etag))
     }
 
     pub fn read(
@@ -657,12 +912,13 @@ impl FileService {
             &id[..8]
         ));
         std::fs::File::create(&temp)?;
+        let now_ms = crate::util::now_ms();
         let expired_paths: Vec<PathBuf> = {
             let mut ups = self.uploads.lock();
             let mut stale = Vec::new();
             ups.retain(|_, u| {
                 let guard = u.lock();
-                let keep = guard.created.elapsed() < Duration::from_secs(3600);
+                let keep = guard.last_activity.elapsed() < UPLOAD_TTL;
                 if !keep {
                     stale.push(guard.temp_path.clone());
                 }
@@ -678,7 +934,8 @@ impl FileService {
                     received: 0,
                     sha256,
                     overwrite,
-                    created: Instant::now(),
+                    last_activity: Instant::now(),
+                    updated_at_ms: now_ms,
                 })),
             );
             stale
@@ -686,12 +943,33 @@ impl FileService {
         for p in expired_paths {
             let _ = std::fs::remove_file(p);
         }
+        self.persist_uploads();
         Ok(UploadView {
             upload_id: id,
             path: path.to_string_lossy().into_owned(),
             size,
             received: 0,
             complete: size == 0,
+        })
+    }
+
+    /// Current state of an in-progress upload (so a client can resume from `received` after a
+    /// disconnect or process restart).
+    pub fn upload_status(&self, device_id: &str, upload_id: &str) -> Option<UploadView> {
+        let entry = self.uploads.lock().get(upload_id).cloned()?;
+        let u = entry.lock();
+        if u.device_id != device_id || u.last_activity.elapsed() >= UPLOAD_TTL {
+            return None;
+        }
+        if !u.temp_path.is_file() {
+            return None;
+        }
+        Some(UploadView {
+            upload_id: upload_id.to_string(),
+            path: u.final_path.to_string_lossy().into_owned(),
+            size: u.size,
+            received: u.received,
+            complete: u.received == u.size,
         })
     }
 
@@ -724,6 +1002,8 @@ impl FileService {
             f.seek(SeekFrom::Start(offset))?;
             f.write_all(data)?;
             u.received += data.len() as u64;
+            u.last_activity = Instant::now();
+            u.updated_at_ms = crate::util::now_ms();
             let view = UploadView {
                 upload_id: upload_id.to_string(),
                 path: u.final_path.to_string_lossy().into_owned(),
@@ -746,6 +1026,7 @@ impl FileService {
         };
         if let Some((temp_path, final_path, sha256, overwrite)) = finalize {
             self.uploads.lock().remove(upload_id);
+            self.persist_uploads();
             if let Some(expected) = &sha256 {
                 let actual = hash_file(&temp_path)?;
                 if !actual.eq_ignore_ascii_case(expected) {
@@ -763,6 +1044,8 @@ impl FileService {
             }
             std::fs::rename(&temp_path, &final_path)?;
             view.complete = true;
+        } else {
+            self.persist_uploads();
         }
         Ok(view)
     }
@@ -782,8 +1065,45 @@ impl FileService {
         if let Some(u) = removed {
             let temp = u.lock().temp_path.clone();
             let _ = std::fs::remove_file(temp);
+            self.persist_uploads();
         }
     }
+}
+
+/// Count visible direct children of `dir`, stopping early on `deadline` or `DIR_COUNT_CAP`.
+fn count_dir_items(dir: &Path, show_hidden: bool, deadline: Instant) -> Option<u32> {
+    let rd = std::fs::read_dir(dir).ok()?;
+    let mut count = 0u32;
+    for (i, e) in rd.enumerate() {
+        if i % 64 == 0 && Instant::now() >= deadline {
+            return None;
+        }
+        let Ok(e) = e else { continue };
+        let path = e.path();
+        if policy::classify(&path) == Classification::Denied {
+            continue;
+        }
+        if !show_hidden {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') {
+                continue;
+            }
+            #[cfg(windows)]
+            {
+                if let Ok(m) = e.metadata() {
+                    use std::os::windows::fs::MetadataExt;
+                    if m.file_attributes() & 0x2 != 0 {
+                        continue;
+                    }
+                }
+            }
+        }
+        count += 1;
+        if count >= DIR_COUNT_CAP {
+            return Some(DIR_COUNT_CAP);
+        }
+    }
+    Some(count)
 }
 
 trait MaxWith {
@@ -1090,5 +1410,61 @@ mod tests {
         // node_modules skipped
         let r = fs.search(&root, "needle.js", false, 10).unwrap();
         assert!(r.is_empty());
+    }
+
+    #[test]
+    fn folder_item_counts_thumbnails_and_resumable_uploads() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sub = tmp.path().join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("a.txt"), "1").unwrap();
+        std::fs::write(sub.join("b.txt"), "2").unwrap();
+        std::fs::write(sub.join(".secret_hidden"), "3").unwrap();
+
+        let fs = FileService::new();
+        let l = fs.list(&p(tmp.path(), ""), false).unwrap();
+        let sub_entry = l.entries.iter().find(|e| e.name == "sub").unwrap();
+        assert_eq!(sub_entry.item_count, Some(2));
+        let l_hidden = fs.list(&p(tmp.path(), ""), true).unwrap();
+        let sub_entry_hidden = l_hidden.entries.iter().find(|e| e.name == "sub").unwrap();
+        assert_eq!(sub_entry_hidden.item_count, Some(3));
+
+        // Thumbnail generation + cache hit.
+        let img_path = tmp.path().join("pic.png");
+        let img = image::RgbImage::from_pixel(320, 160, image::Rgb([40, 120, 200]));
+        img.save(&img_path).unwrap();
+        let (bytes1, mime1, etag1) = fs.thumbnail(&p(tmp.path(), "pic.png"), 128, 128).unwrap();
+        assert_eq!(mime1, "image/jpeg");
+        assert!(!bytes1.is_empty());
+        let decoded = image::load_from_memory(&bytes1).unwrap();
+        assert!(decoded.width() <= 128 && decoded.height() <= 128);
+        let (bytes2, mime2, etag2) = fs.thumbnail(&p(tmp.path(), "pic.png"), 128, 128).unwrap();
+        assert_eq!((bytes1, mime1, etag1), (bytes2, mime2, etag2));
+
+        // Resumable upload persists across FileService reload.
+        let state_file = tmp.path().join("uploads.json");
+        fs.set_uploads_file(state_file.clone());
+        let target = p(tmp.path(), "resumed.bin");
+        let data = b"abcdefghij".repeat(50);
+        let u = fs
+            .begin_upload("dev1", &target, data.len() as u64, None, false)
+            .unwrap();
+        let v1 = fs
+            .upload_chunk("dev1", &u.upload_id, 0, &data[..200])
+            .unwrap();
+        assert_eq!(v1.received, 200);
+        assert!(!v1.complete);
+
+        let fs2 = FileService::new();
+        fs2.set_uploads_file(state_file);
+        let st = fs2.upload_status("dev1", &u.upload_id).unwrap();
+        assert_eq!(st.received, 200);
+        assert!(fs2.upload_status("other", &u.upload_id).is_none());
+        let v2 = fs2
+            .upload_chunk("dev1", &u.upload_id, 200, &data[200..])
+            .unwrap();
+        assert!(v2.complete);
+        assert_eq!(std::fs::read(&target).unwrap(), data);
+        assert!(fs2.upload_status("dev1", &u.upload_id).is_none());
     }
 }

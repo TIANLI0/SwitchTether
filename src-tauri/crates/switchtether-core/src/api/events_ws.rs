@@ -205,10 +205,73 @@ impl EventSubscription {
 /// by `data.textAppend` plus `data.textFrom`, the length of the text it extends in UTF-16 code
 /// units. Every other field is sent as is, and the final (`streaming: false`) frame always
 /// carries the full text, so a client that cannot apply a delta is corrected at the end.
+struct DeltaState {
+    text: String,
+    utf16_len: usize,
+    tick: u64,
+}
+
 #[derive(Default)]
 pub struct TextDeltaEncoder {
-    last: HashMap<String, (String, u64)>,
+    last: HashMap<String, DeltaState>,
     clock: u64,
+}
+
+/// Zero-clone serializer for the inner `data` object of a streaming `session.event`:
+/// skips `"text"` and emits `"textAppend"` + `"textFrom"` directly.
+struct DeltaInner<'a> {
+    map: &'a serde_json::Map<String, serde_json::Value>,
+    text_append: &'a str,
+    text_from: usize,
+}
+
+impl serde::Serialize for DeltaInner<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let len = self.map.len().saturating_sub(1) + 2;
+        let mut m = serializer.serialize_map(Some(len))?;
+        for (k, v) in self.map {
+            if k != "text" {
+                m.serialize_entry(k, v)?;
+            }
+        }
+        m.serialize_entry("textAppend", self.text_append)?;
+        m.serialize_entry("textFrom", &self.text_from)?;
+        m.end()
+    }
+}
+
+/// Zero-clone serializer for the `AgentEvent` object of a streaming `session.event`,
+/// replacing `"data"` with [`DeltaInner`].
+struct DeltaEvent<'a> {
+    map: &'a serde_json::Map<String, serde_json::Value>,
+    inner: DeltaInner<'a>,
+}
+
+impl serde::Serialize for DeltaEvent<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut m = serializer.serialize_map(Some(self.map.len()))?;
+        for (k, v) in self.map {
+            if k == "data" {
+                m.serialize_entry(k, &self.inner)?;
+            } else {
+                m.serialize_entry(k, v)?;
+            }
+        }
+        m.end()
+    }
+}
+
+#[derive(serde::Serialize)]
+struct DeltaFrame<'a> {
+    #[serde(rename = "type")]
+    frame_type: &'static str,
+    seq: u64,
+    epoch: &'a str,
+    ts: &'a str,
+    topic: &'a str,
+    data: DeltaEvent<'a>,
 }
 
 impl TextDeltaEncoder {
@@ -217,9 +280,13 @@ impl TextDeltaEncoder {
         if frame.topic != "session.event" {
             return None;
         }
-        let d = &frame.data;
-        let id = d["id"].as_str()?;
-        let text = match (d["streaming"].as_bool(), d["data"]["text"].as_str()) {
+        let d = frame.data.as_object()?;
+        let id = d.get("id")?.as_str()?;
+        let inner_map = d.get("data")?.as_object()?;
+        let text = match (
+            d.get("streaming").and_then(|v| v.as_bool()),
+            inner_map.get("text").and_then(|v| v.as_str()),
+        ) {
             (Some(true), Some(text)) => text,
             _ => {
                 self.last.remove(id);
@@ -230,7 +297,7 @@ impl TextDeltaEncoder {
             if let Some(oldest_key) = self
                 .last
                 .iter()
-                .min_by_key(|(_, (_, tick))| *tick)
+                .min_by_key(|(_, st)| st.tick)
                 .map(|(k, _)| k.clone())
             {
                 self.last.remove(&oldest_key);
@@ -238,24 +305,44 @@ impl TextDeltaEncoder {
         }
         self.clock = self.clock.wrapping_add(1);
         let tick = self.clock;
-        let (prev, _) = self.last.insert(id.to_string(), (text.to_string(), tick))?;
-        if prev.is_empty() || !text.starts_with(prev.as_str()) {
+        if let Some(prev) = self.last.get_mut(id) {
+            prev.tick = tick;
+            if !prev.text.is_empty() && text.starts_with(prev.text.as_str()) {
+                let suffix = &text[prev.text.len()..];
+                let text_from = prev.utf16_len;
+                prev.text.push_str(suffix);
+                prev.utf16_len += suffix.encode_utf16().count();
+                let wire = DeltaFrame {
+                    frame_type: frame.frame_type,
+                    seq: frame.seq,
+                    epoch: &frame.epoch,
+                    ts: &frame.ts,
+                    topic: &frame.topic,
+                    data: DeltaEvent {
+                        map: d,
+                        inner: DeltaInner {
+                            map: inner_map,
+                            text_append: suffix,
+                            text_from,
+                        },
+                    },
+                };
+                return serde_json::to_string(&wire).ok();
+            }
+            prev.text.clear();
+            prev.text.push_str(text);
+            prev.utf16_len = text.encode_utf16().count();
             return None;
         }
-        let mut data = d.clone();
-        let inner = data.get_mut("data")?.as_object_mut()?;
-        inner.remove("text");
-        inner.insert("textAppend".into(), json!(&text[prev.len()..]));
-        inner.insert("textFrom".into(), json!(prev.encode_utf16().count()));
-        serde_json::to_string(&json!({
-            "type": frame.frame_type,
-            "seq": frame.seq,
-            "epoch": frame.epoch,
-            "ts": frame.ts,
-            "topic": frame.topic,
-            "data": data,
-        }))
-        .ok()
+        self.last.insert(
+            id.to_string(),
+            DeltaState {
+                text: text.to_string(),
+                utf16_len: text.encode_utf16().count(),
+                tick,
+            },
+        );
+        None
     }
 }
 

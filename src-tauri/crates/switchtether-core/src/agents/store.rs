@@ -109,6 +109,11 @@ impl SessionLog {
         let mut invalidate_nested = false;
         let ev = if let Some(&i) = self.index.get(&d.id) {
             let existing = &mut self.events[i];
+            if d.kind == "user_message" && d.data.get("clientId").is_none() {
+                if let Some(client_id) = existing.data.get("clientId") {
+                    d.data["clientId"] = client_id.clone();
+                }
+            }
             let new_parent = d.parent_id.or(existing.parent_id.take());
             if existing.kind != d.kind
                 || existing.parent_id != new_parent

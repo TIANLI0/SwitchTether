@@ -1,0 +1,46 @@
+[
+  {
+    "id": "cx-u-1",
+    "seq": 1,
+    "sessionId": "codex:demo",
+    "turnId": "turn-demo",
+    "ts": "2026-12-03T10:00:00Z",
+    "kind": "user_message",
+    "data": {
+      "text": "",
+      "images": 1,
+      "imageItems": [{ "kind": "local", "path": "/workspace/example.png" }],
+      "source": "unknown"
+    }
+  },
+  {
+    "id": "fc:patch:0",
+    "seq": 2,
+    "sessionId": "codex:demo",
+    "turnId": "turn-demo",
+    "ts": "2026-12-03T10:00:01Z",
+    "kind": "file_change",
+    "data": {
+      "callId": "patch",
+      "path": "/workspace/example.md",
+      "oldPath": "/workspace/readme.md",
+      "change": "rename",
+      "diff": "",
+      "additions": 0,
+      "deletions": 0,
+      "truncated": false
+    }
+  },
+  {
+    "id": "cx-a-answer",
+    "seq": 3,
+    "sessionId": "codex:demo",
+    "turnId": "turn-demo",
+    "ts": "2026-12-03T10:00:02Z",
+    "kind": "assistant_message",
+    "data": {
+      "text": "Renamed the file.",
+      "phase": "final_answer"
+    }
+  }
+]

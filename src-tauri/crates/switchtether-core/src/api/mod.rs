@@ -90,6 +90,8 @@ impl ApiContext {
         agents.set_attachment_root(config.data_dir.join("attachments"));
         agents.set_session_options_file(config.data_dir.join("session-options.json"));
         agents.set_delegations_file(config.data_dir.join("delegations.json"));
+        let files = FileService::new();
+        files.set_uploads_file(config.data_dir.join("uploads.json"));
         let push = crate::push::PushWaker::new(
             registry.clone(),
             Arc::new(crate::push::HttpSender::default()),
@@ -111,7 +113,7 @@ impl ApiContext {
             backend,
             terminals,
             agents,
-            files: FileService::new(),
+            files,
             forwards: Default::default(),
             dsh_web: Default::default(),
             push,
@@ -380,17 +382,30 @@ const MIN_GZIP_BYTES: u64 = 1024;
 const MAX_GZIP_BYTES: u64 = 16 * 1024 * 1024;
 const GZIP_OFFLOAD_BYTES: usize = 64 * 1024;
 
-/// True when the request's `Accept-Encoding` allows `gzip` (q > 0).
-fn accepts_gzip(headers: &HeaderMap) -> bool {
-    let mut allowed = false;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ContentEncoding {
+    Zstd,
+    Gzip,
+}
+
+impl ContentEncoding {
+    fn header_value(self) -> HeaderValue {
+        match self {
+            ContentEncoding::Zstd => HeaderValue::from_static("zstd"),
+            ContentEncoding::Gzip => HeaderValue::from_static("gzip"),
+        }
+    }
+}
+
+/// Choose the preferred response compression (`zstd` over `gzip` when both have `q > 0`).
+fn negotiate_encoding(headers: &HeaderMap) -> Option<ContentEncoding> {
+    let mut zstd_q: Option<f32> = None;
+    let mut gzip_q: Option<f32> = None;
     for raw in headers.get_all(ACCEPT_ENCODING) {
         let Ok(val) = raw.to_str() else { continue };
         for item in val.split(',') {
             let mut parts = item.split(';');
             let coding = parts.next().unwrap_or("").trim();
-            if !(coding.eq_ignore_ascii_case("gzip") || coding.eq_ignore_ascii_case("x-gzip")) {
-                continue;
-            }
             let mut q = 1.0_f32;
             for param in parts {
                 if let Some((k, v)) = param.split_once('=') {
@@ -399,13 +414,32 @@ fn accepts_gzip(headers: &HeaderMap) -> bool {
                     }
                 }
             }
-            if q <= 0.0 {
-                return false;
+            if coding.eq_ignore_ascii_case("zstd") {
+                zstd_q = Some(q);
+            } else if coding.eq_ignore_ascii_case("gzip") || coding.eq_ignore_ascii_case("x-gzip") {
+                gzip_q = Some(q);
             }
-            allowed = true;
         }
     }
-    allowed
+    let z = zstd_q.filter(|q| *q > 0.0);
+    let g = gzip_q.filter(|q| *q > 0.0);
+    match (z, g) {
+        (Some(zq), Some(gq)) => {
+            if zq >= gq {
+                Some(ContentEncoding::Zstd)
+            } else {
+                Some(ContentEncoding::Gzip)
+            }
+        }
+        (Some(_), None) => Some(ContentEncoding::Zstd),
+        (None, Some(_)) => Some(ContentEncoding::Gzip),
+        (None, None) => None,
+    }
+}
+
+#[cfg(test)]
+fn accepts_gzip(headers: &HeaderMap) -> bool {
+    negotiate_encoding(headers) == Some(ContentEncoding::Gzip)
 }
 
 fn is_compressible_content_type(headers: &HeaderMap) -> bool {
@@ -441,26 +475,35 @@ fn append_vary_accept_encoding(headers: &mut HeaderMap) {
     }
 }
 
-fn gzip_compress(raw: &[u8]) -> std::io::Result<Vec<u8>> {
-    use std::io::Write as _;
-    let mut enc = flate2::write::GzEncoder::new(
-        Vec::with_capacity(raw.len() / 2),
-        flate2::Compression::fast(),
-    );
-    enc.write_all(raw)?;
-    enc.finish()
+fn compress_bytes(enc: ContentEncoding, raw: &[u8]) -> std::io::Result<Vec<u8>> {
+    match enc {
+        ContentEncoding::Zstd => zstd::bulk::compress(raw, 1),
+        ContentEncoding::Gzip => {
+            use std::io::Write as _;
+            let mut gz = flate2::write::GzEncoder::new(
+                Vec::with_capacity(raw.len() / 2),
+                flate2::Compression::fast(),
+            );
+            gz.write_all(raw)?;
+            gz.finish()
+        }
+    }
 }
 
-/// Compress finite JSON/text REST responses when the client advertises `gzip`.
+/// Compress finite JSON/text REST responses when the client advertises `zstd` or `gzip`.
 ///
 /// Streaming bodies (e.g. file downloads), WebSocket upgrades (`101`), partial
 /// content (`206`) and small payloads (< 1 KiB) pass through untouched.
 async fn gzip_layer(req: Request, next: Next) -> Response {
-    let want_gzip = req.method() != Method::HEAD && accepts_gzip(req.headers());
+    let encoding = if req.method() != Method::HEAD {
+        negotiate_encoding(req.headers())
+    } else {
+        None
+    };
     let resp = next.run(req).await;
-    if !want_gzip {
+    let Some(encoding) = encoding else {
         return resp;
-    }
+    };
     let status = resp.status();
     if status.is_informational()
         || matches!(
@@ -485,25 +528,25 @@ async fn gzip_layer(req: Request, next: Next) -> Response {
     };
     let compressed = if raw.len() >= GZIP_OFFLOAD_BYTES {
         let raw_clone = raw.clone();
-        tokio::task::spawn_blocking(move || gzip_compress(&raw_clone))
+        tokio::task::spawn_blocking(move || compress_bytes(encoding, &raw_clone))
             .await
             .ok()
             .and_then(Result::ok)
     } else {
-        gzip_compress(&raw).ok()
+        compress_bytes(encoding, &raw).ok()
     };
     match compressed {
-        Some(gz) if gz.len() < raw.len() => {
+        Some(out) if out.len() < raw.len() => {
             parts
                 .headers
-                .insert(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
-            if let Ok(len) = HeaderValue::from_str(&gz.len().to_string()) {
+                .insert(CONTENT_ENCODING, encoding.header_value());
+            if let Ok(len) = HeaderValue::from_str(&out.len().to_string()) {
                 parts.headers.insert(CONTENT_LENGTH, len);
             } else {
                 parts.headers.remove(CONTENT_LENGTH);
             }
             append_vary_accept_encoding(&mut parts.headers);
-            Response::from_parts(parts, Body::from(gz))
+            Response::from_parts(parts, Body::from(out))
         }
         _ => Response::from_parts(parts, Body::from(raw)),
     }

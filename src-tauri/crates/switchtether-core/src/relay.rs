@@ -8,9 +8,10 @@
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
-use futures::{SinkExt, StreamExt};
+use futures::{ready, Sink, Stream};
 use parking_lot::Mutex;
 use serde::Serialize;
 use tokio::io::{
@@ -175,41 +176,122 @@ async fn open(url: &RelayUrl) -> anyhow::Result<(BoxStream, SocketAddr)> {
     }
 }
 
-/// Expose a WebSocket (binary messages) as a byte stream.
-fn ws_bridge<S>(ws: tokio_tungstenite::WebSocketStream<S>) -> tokio::io::DuplexStream
+/// Expose a WebSocket (binary messages) directly as an [`AsyncRead`] + [`AsyncWrite`] byte stream
+/// without intermediate duplex buffers or bridge tasks.
+struct WsByteStream<S> {
+    ws: tokio_tungstenite::WebSocketStream<S>,
+    read_buf: Vec<u8>,
+    read_pos: usize,
+    read_eof: bool,
+}
+
+impl<S> WsByteStream<S> {
+    fn new(ws: tokio_tungstenite::WebSocketStream<S>) -> Self {
+        Self {
+            ws,
+            read_buf: Vec::new(),
+            read_pos: 0,
+            read_eof: false,
+        }
+    }
+}
+
+impl<S> AsyncRead for WsByteStream<S>
 where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    S: AsyncRead + AsyncWrite + Unpin,
 {
-    use tokio_tungstenite::tungstenite::Message;
-    let (ours, theirs) = tokio::io::duplex(128 * 1024);
-    let (mut sink, mut stream) = ws.split();
-    let (mut rd, mut wr) = tokio::io::split(theirs);
-    tokio::spawn(async move {
-        // Keep binary frames well within the 64 KiB relay protocol cap (docs/RELAY.md §1).
-        let mut buf = vec![0u8; 32 * 1024];
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        use tokio_tungstenite::tungstenite::Message;
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        if self.read_pos < self.read_buf.len() {
+            let avail = &self.read_buf[self.read_pos..];
+            let n = avail.len().min(buf.remaining());
+            buf.put_slice(&avail[..n]);
+            self.read_pos += n;
+            if self.read_pos >= self.read_buf.len() {
+                self.read_buf.clear();
+                self.read_pos = 0;
+            }
+            return Poll::Ready(Ok(()));
+        }
+        if self.read_eof {
+            return Poll::Ready(Ok(()));
+        }
         loop {
-            match rd.read(&mut buf).await {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    if sink.send(Message::Binary(buf[..n].to_vec())).await.is_err() {
-                        break;
+            match Pin::new(&mut self.ws).poll_next(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(None) | Poll::Ready(Some(Ok(Message::Close(_)))) => {
+                    self.read_eof = true;
+                    return Poll::Ready(Ok(()));
+                }
+                Poll::Ready(Some(Ok(Message::Binary(b)))) => {
+                    if b.is_empty() {
+                        continue;
                     }
+                    let n = b.len().min(buf.remaining());
+                    buf.put_slice(&b[..n]);
+                    if n < b.len() {
+                        self.read_buf = b;
+                        self.read_pos = n;
+                    }
+                    return Poll::Ready(Ok(()));
+                }
+                Poll::Ready(Some(Ok(_))) => continue,
+                Poll::Ready(Some(Err(e))) => {
+                    self.read_eof = true;
+                    return Poll::Ready(Err(std::io::Error::other(e)));
                 }
             }
         }
-        let _ = sink.close().await;
-    });
-    tokio::spawn(async move {
-        while let Some(Ok(msg)) = stream.next().await {
-            match msg {
-                Message::Binary(b) if wr.write_all(&b).await.is_err() => break,
-                Message::Close(_) => break,
-                _ => {}
-            }
+    }
+}
+
+impl<S> AsyncWrite for WsByteStream<S>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        use tokio_tungstenite::tungstenite::Message;
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
         }
-        let _ = wr.shutdown().await;
-    });
-    ours
+        ready!(Pin::new(&mut self.ws).poll_ready(cx)).map_err(std::io::Error::other)?;
+        // Keep binary frames well within the 64 KiB relay protocol cap (docs/RELAY.md §1).
+        let n = buf.len().min(32 * 1024);
+        Pin::new(&mut self.ws)
+            .start_send(Message::Binary(buf[..n].to_vec()))
+            .map_err(std::io::Error::other)?;
+        Poll::Ready(Ok(n))
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.ws)
+            .poll_flush(cx)
+            .map_err(std::io::Error::other)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.ws)
+            .poll_close(cx)
+            .map_err(std::io::Error::other)
+    }
+}
+
+fn ws_bridge<S>(ws: tokio_tungstenite::WebSocketStream<S>) -> WsByteStream<S>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    WsByteStream::new(ws)
 }
 
 /// Read one `\n`-terminated line from a buffered control stream (never used where raw bytes follow).

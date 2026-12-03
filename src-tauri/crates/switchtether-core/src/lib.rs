@@ -44,6 +44,7 @@ pub mod secret_store;
 pub mod server;
 pub mod stats;
 pub mod stepup;
+pub mod system;
 pub mod terminal;
 pub mod tls;
 pub mod usage_projects;

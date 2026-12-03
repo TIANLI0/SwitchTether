@@ -1124,3 +1124,21 @@ by side, delegating from a read-only (observed) session, an agent delegating by 
   returned its answer. The Android emulator sent a steering message, submitted
   a live Antigravity answer, and opened a task log after server restart.
   See [AGY_REMOTE.md](AGY_REMOTE.md) for the verification scope.
+
+## Codex timeline and remote session control (2026-12-03)
+
+- The Remote Core reads legacy and paginated Codex rollouts. It joins the model-input and
+  UI records of a prompt, retains repeated prompts and image-only turns, and loads structured
+  plans, reviews, shell results, MCP calls, web searches, file changes and per-turn usage.
+  Android uses the shared timeline fields and opens a renamed file at its destination.
+- Managed app-server sessions route child events by thread, stream tool output, and close
+  unfinished rows and requests when a turn ends. Inline review can start with a different
+  turn id than it completes with. The adapter follows both ids and keeps the review's
+  generated instructions out of the user's messages.
+- Read-only replay opened 270 local Codex rollouts, including 243 compressed rollouts,
+  with zero read failures. Windows app-server traces from CLI 0.137.0 and Desktop's bundled
+  0.171.0-alpha.13.2 confirmed the inline-review id sequence using a local model stub.
+  Tests cover both rollout formats, streaming and cancelled requests, the Android rename
+  interaction and the [shared timeline fixture](../protocol/fixtures/codex_timeline.json).
+- External sessions opened without the supported takeover hook remain observable through
+  their rollouts. The verification used isolated Codex homes and Android Robolectric tests.

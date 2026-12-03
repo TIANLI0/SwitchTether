@@ -1,0 +1,23 @@
+{
+  "cpuPercent": 24.5,
+  "cpuCores": 16,
+  "memoryUsedBytes": 12884901888,
+  "memoryTotalBytes": 34359738368,
+  "disks": [
+    {
+      "name": "C:",
+      "usedBytes": 180000000000,
+      "totalBytes": 500000000000
+    }
+  ],
+  "gpus": [
+    {
+      "name": "NVIDIA GeForce RTX 4090",
+      "utilizationPercent": 35.0,
+      "memoryUsedBytes": 6442450944,
+      "memoryTotalBytes": 25769803776,
+      "temperatureC": 52
+    }
+  ],
+  "sampledAtMs": 1764760000000
+}

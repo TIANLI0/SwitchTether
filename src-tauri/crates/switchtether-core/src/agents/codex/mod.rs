@@ -4,6 +4,8 @@ pub mod commands;
 pub mod managed;
 pub mod rollout;
 
+use crate::agents::model::{diff_stats, preview, EventDraft, PREVIEW_LIMIT};
+use serde_json::{json, Value};
 use std::path::PathBuf;
 
 pub fn codex_home() -> PathBuf {
@@ -13,10 +15,237 @@ pub fn codex_home() -> PathBuf {
     dirs::home_dir().unwrap_or_default().join(".codex")
 }
 
-/// Project Codex's image result onto the same image items used by the message gallery.
-fn generated_image_data(item: &serde_json::Value) -> serde_json::Value {
-    use serde_json::{json, Value};
+/// The app-server and rollout use different spellings for the same user input.
+fn user_content(content: &Value) -> (String, Vec<Value>, usize) {
+    if let Some(text) = content.as_str() {
+        return (text.to_string(), vec![], 0);
+    }
+    let mut text = Vec::new();
+    let mut images = Vec::new();
+    let mut image_count = 0;
+    let mut inline_budget = 4 * 1024 * 1024;
+    for item in content.as_array().into_iter().flatten() {
+        let field = |key: &str| item.get(key).and_then(Value::as_str);
+        match field("type") {
+            Some("image" | "input_image") => {
+                image_count += 1;
+                let url = field("url").or_else(|| field("image_url"));
+                if let Some(url) = url.filter(|url| {
+                    url.len() <= inline_budget
+                        && url.split_once(";base64,").is_some_and(|(mime, data)| {
+                            matches!(
+                                mime,
+                                "data:image/png"
+                                    | "data:image/jpeg"
+                                    | "data:image/webp"
+                                    | "data:image/gif"
+                            ) && !data.is_empty()
+                                && data
+                                    .bytes()
+                                    .all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b))
+                        })
+                }) {
+                    inline_budget -= url.len();
+                    images.push(json!({ "kind": "url", "url": url }));
+                }
+            }
+            Some("localImage" | "local_image") => {
+                image_count += 1;
+                if let Some(path) = field("path").filter(|p| !p.is_empty()) {
+                    images.push(json!({ "kind": "local", "path": path }));
+                }
+            }
+            Some("skill" | "mention") => {
+                if let Some(name) = field("name") {
+                    let prefix = if field("type") == Some("skill") {
+                        "/"
+                    } else {
+                        "@"
+                    };
+                    text.push(format!("{prefix}{name}"));
+                }
+            }
+            _ => text.extend(field("text").map(str::to_string)),
+        }
+    }
+    (text.join("\n"), images, image_count)
+}
 
+fn tool_status(item: &Value, done: bool) -> &'static str {
+    match item.get("status").and_then(Value::as_str) {
+        Some("completed") => "completed",
+        Some("failed") => "failed",
+        Some("declined" | "denied") => "denied",
+        Some("interrupted") => "interrupted",
+        _ if done => "completed",
+        _ => "running",
+    }
+}
+
+fn tool_result(id: String, call_id: &str, ts: &str, text: &str, is_error: bool) -> EventDraft {
+    let text = redact_output(text);
+    let (shown, truncated) = preview(&text, PREVIEW_LIMIT);
+    let mut draft = EventDraft::new(
+        id,
+        "tool_result",
+        ts,
+        json!({ "callId": call_id, "isError": is_error, "text": shown,
+            "truncated": truncated, "bytes": text.len() }),
+    );
+    if truncated {
+        draft.payload = Some(text);
+    }
+    draft
+}
+
+fn redact_output(text: &str) -> String {
+    if text.trim_start().starts_with(['{', '[']) {
+        if let Ok(mut value @ (Value::Object(_) | Value::Array(_))) =
+            serde_json::from_str::<Value>(text)
+        {
+            let original = value.clone();
+            crate::redact::redact_json(&mut value);
+            if value != original {
+                return crate::redact::redact_text(&value.to_string());
+            }
+        }
+    }
+    crate::redact::redact_text(text)
+}
+
+fn redact_event(draft: &mut EventDraft) {
+    for field in ["text", "title", "message", "detail", "command", "diff"] {
+        if let Some(text) = draft.data[field].as_str() {
+            draft.data[field] = json!(crate::redact::redact_text(text));
+        }
+    }
+    for field in ["input", "goal", "questions"] {
+        if let Some(value) = draft.data.get_mut(field) {
+            crate::redact::redact_json(value);
+        }
+    }
+}
+
+fn file_change_events(
+    event_id: String,
+    call_id: &str,
+    ts: &str,
+    changes: &[Value],
+    status: &str,
+) -> Vec<EventDraft> {
+    let rename_destination = |change: &Value| {
+        change
+            .pointer("/kind/move_path")
+            .and_then(Value::as_str)
+            .or_else(|| change["movePath"].as_str())
+            .filter(|p| !p.is_empty())
+            .map(str::to_string)
+    };
+    let paths: Vec<_> = changes
+        .iter()
+        .filter_map(|c| rename_destination(c).or_else(|| c["path"].as_str().map(str::to_string)))
+        .collect();
+    let mut drafts = vec![EventDraft::new(
+        event_id,
+        "tool_call",
+        ts,
+        json!({
+            "callId": call_id, "name": "apply_patch", "category": "edit", "status": status,
+            "title": managed::edit_title(&paths),
+            "input": { "files": paths },
+            "files": paths.iter().map(|p| json!({ "path": p })).collect::<Vec<_>>(),
+        }),
+    )];
+    drafts.extend(changes.iter().enumerate().filter_map(|(i, change)| {
+        let path = change["path"].as_str()?;
+        let destination = rename_destination(change);
+        let diff = change["diff"].as_str().unwrap_or_default();
+        let (additions, deletions) = diff_stats(diff);
+        let (diff, truncated) = preview(diff, 256 * 1024);
+        let kind = match (destination.is_some(), change.pointer("/kind/type").and_then(Value::as_str)) {
+            (true, _) => "rename",
+            (_, Some("add")) => "add",
+            (_, Some("delete")) => "delete",
+            _ => "modify",
+        };
+        Some(EventDraft::new(
+            format!("fc:{call_id}:{i}"),
+            "file_change",
+            ts,
+            json!({
+                "callId": call_id, "path": destination.as_deref().unwrap_or(path), "change": kind, "diff": diff,
+                "oldPath": destination.as_ref().map(|_| path), "additions": additions,
+                "deletions": deletions, "truncated": truncated,
+            }),
+        ))
+    }));
+    drafts
+}
+
+fn mcp_events(
+    event_id: String,
+    result_id: String,
+    call_id: &str,
+    ts: &str,
+    item: &Value,
+    done: bool,
+) -> Vec<EventDraft> {
+    let failed = item.get("error").is_some_and(|v| !v.is_null())
+        || item.pointer("/result/isError") == Some(&Value::Bool(true));
+    let status = if failed {
+        "failed"
+    } else {
+        tool_status(item, done)
+    };
+    let server = item["server"].as_str().unwrap_or_default();
+    let tool = item["tool"].as_str().unwrap_or_default();
+    let mut drafts = vec![EventDraft::new(
+        event_id,
+        "tool_call",
+        ts,
+        json!({
+            "callId": call_id, "name": format!("mcp__{server}__{tool}"), "title": format!("{server} · {tool}"),
+            "category": "mcp", "input": item.get("arguments"), "status": status, "server": server, "tool": tool,
+        }),
+    )];
+    if done {
+        drafts.push(tool_result(
+            result_id,
+            call_id,
+            ts,
+            &managed::mcp_result_text(item),
+            status == "failed",
+        ));
+    }
+    drafts
+}
+
+fn review_text(output: &Value) -> String {
+    let mut parts = Vec::new();
+    if let Some(summary) = output["overall_explanation"].as_str() {
+        parts.push(summary.to_string());
+    }
+    for finding in output["findings"].as_array().into_iter().flatten() {
+        let title = finding["title"].as_str().unwrap_or_default();
+        let body = finding["body"].as_str().unwrap_or_default();
+        let path = finding
+            .pointer("/code_location/absolute_file_path")
+            .and_then(Value::as_str);
+        let line = finding
+            .pointer("/code_location/line_range/start")
+            .and_then(Value::as_u64);
+        let location = match (path, line) {
+            (Some(p), Some(n)) => format!("\n`{p}:{n}`"),
+            (Some(p), None) => format!("\n`{p}`"),
+            _ => String::new(),
+        };
+        parts.push(format!("**{title}**{location}\n{body}"));
+    }
+    parts.join("\n\n")
+}
+
+/// Project Codex's image result onto the same image items used by the message gallery.
+fn generated_image_data(item: &Value) -> Value {
     let string = |keys: &[&str]| {
         keys.iter()
             .filter_map(|key| item.get(key).and_then(Value::as_str))

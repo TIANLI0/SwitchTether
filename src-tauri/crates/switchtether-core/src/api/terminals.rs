@@ -152,6 +152,10 @@ async fn scrollback(
 #[serde(rename_all = "camelCase")]
 struct StreamQuery {
     since_version: Option<u64>,
+    /// `scrollDelta=1`: allow `patch` frames to carry `scrollUp` so scrolled screens send only
+    /// newly exposed rows instead of every shifted row (docs/PROTOCOL.md §7.6).
+    #[serde(default)]
+    scroll_delta: Option<String>,
 }
 
 async fn stream(
@@ -168,8 +172,9 @@ async fn stream(
         Ok(t) => t,
         Err(e) => return e.into_response(),
     };
+    let scroll_delta = q.scroll_delta.as_deref() == Some("1");
     ws.max_message_size(1024 * 1024)
-        .on_upgrade(move |socket| run_stream(ctx, dev, term, q.since_version, socket))
+        .on_upgrade(move |socket| run_stream(ctx, dev, term, q.since_version, scroll_delta, socket))
 }
 
 #[derive(Deserialize)]
@@ -185,10 +190,46 @@ enum ClientMsg {
 const STREAM_PING_INTERVAL: Duration = Duration::from_secs(20);
 const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
+fn detect_scroll_up(snap: &crate::terminal::ScreenSnapshot, last_lines: &[Line]) -> usize {
+    let rows = snap.lines.len();
+    if snap.alt_screen || rows < 4 || rows != last_lines.len() {
+        return 0;
+    }
+    let plain_changed = snap
+        .lines
+        .iter()
+        .zip(last_lines.iter())
+        .filter(|(a, b)| a != b)
+        .count();
+    if plain_changed < 4 {
+        return 0;
+    }
+    let empty = Line::default();
+    let max_shift = (rows - 2).min(16);
+    let mut best_shift = 0usize;
+    let mut best_cost = plain_changed;
+    for shift in 1..=max_shift {
+        let keep = rows - shift;
+        let top_diffs = snap.lines[..keep]
+            .iter()
+            .zip(&last_lines[shift..])
+            .filter(|(a, b)| a != b)
+            .count();
+        let bottom_non_empty = snap.lines[keep..].iter().filter(|l| **l != empty).count();
+        let cost = top_diffs + bottom_non_empty;
+        if cost + 2 <= best_cost {
+            best_cost = cost;
+            best_shift = shift;
+        }
+    }
+    best_shift
+}
+
 fn encode_screen_update(
     snap: &crate::terminal::ScreenSnapshot,
     last_lines: &[Line],
     force_snapshot: bool,
+    scroll_delta: bool,
 ) -> String {
     let resized = force_snapshot || snap.lines.len() != last_lines.len();
     if resized {
@@ -216,6 +257,8 @@ fn encode_screen_update(
             #[serde(rename = "type")]
             kind: &'static str,
             version: u64,
+            #[serde(skip_serializing_if = "is_zero_usize")]
+            scroll_up: usize,
             lines: Vec<ChangedLine<'a>>,
             cursor: &'a crate::terminal::Cursor,
             title: &'a str,
@@ -225,16 +268,47 @@ fn encode_screen_update(
             exited: bool,
             exit_code: Option<i32>,
         }
-        let changed: Vec<ChangedLine<'_>> = snap
-            .lines
-            .iter()
-            .enumerate()
-            .filter(|(i, l)| last_lines.get(*i) != Some(*l))
-            .map(|(y, line)| ChangedLine { y, line })
-            .collect();
+        fn is_zero_usize(v: &usize) -> bool {
+            *v == 0
+        }
+        let scroll_up = if scroll_delta {
+            detect_scroll_up(snap, last_lines)
+        } else {
+            0
+        };
+        let changed: Vec<ChangedLine<'_>> = if scroll_up > 0 {
+            let keep = snap.lines.len() - scroll_up;
+            let empty = Line::default();
+            let mut out = Vec::new();
+            for y in 0..keep {
+                if snap.lines[y] != last_lines[y + scroll_up] {
+                    out.push(ChangedLine {
+                        y,
+                        line: &snap.lines[y],
+                    });
+                }
+            }
+            for y in keep..snap.lines.len() {
+                if snap.lines[y] != empty {
+                    out.push(ChangedLine {
+                        y,
+                        line: &snap.lines[y],
+                    });
+                }
+            }
+            out
+        } else {
+            snap.lines
+                .iter()
+                .enumerate()
+                .filter(|(i, l)| last_lines.get(*i) != Some(*l))
+                .map(|(y, line)| ChangedLine { y, line })
+                .collect()
+        };
         serde_json::to_string(&PatchFrame {
             kind: "patch",
             version: snap.version,
+            scroll_up,
             lines: changed,
             cursor: &snap.cursor,
             title: &snap.title,
@@ -253,6 +327,7 @@ async fn run_stream(
     dev: AuthDevice,
     term: Arc<Terminal>,
     since_version: Option<u64>,
+    scroll_delta: bool,
     mut socket: WebSocket,
 ) {
     let mut rx = term.subscribe();
@@ -261,7 +336,12 @@ async fn run_stream(
     let mut last_version = snap.version;
     // When reconnecting with the exact same screen version, send a lightweight empty patch
     // instead of resending the entire screen snapshot.
-    let initial = encode_screen_update(&snap, &last_lines, since_version != Some(snap.version));
+    let initial = encode_screen_update(
+        &snap,
+        &last_lines,
+        since_version != Some(snap.version),
+        false,
+    );
     if socket.send(Message::Text(initial)).await.is_err() {
         return;
     }
@@ -377,7 +457,7 @@ async fn run_stream(
             if snap.version == last_version {
                 continue;
             }
-            let payload = encode_screen_update(&snap, &last_lines, false);
+            let payload = encode_screen_update(&snap, &last_lines, false, scroll_delta);
             last_lines = snap.lines;
             last_version = snap.version;
             last_sent = tokio::time::Instant::now();
@@ -431,14 +511,64 @@ mod tests {
             exit_code: None,
         };
         let patch: Value =
-            serde_json::from_str(&encode_screen_update(&snap, &snap.lines, false)).unwrap();
+            serde_json::from_str(&encode_screen_update(&snap, &snap.lines, false, true)).unwrap();
         assert_eq!(patch["type"], "patch");
         assert_eq!(patch["version"], 7);
         assert_eq!(patch["lines"].as_array().unwrap().len(), 0);
+        assert!(patch.get("scrollUp").is_none());
 
         let full: Value =
-            serde_json::from_str(&encode_screen_update(&snap, &snap.lines, true)).unwrap();
+            serde_json::from_str(&encode_screen_update(&snap, &snap.lines, true, true)).unwrap();
         assert_eq!(full["type"], "snapshot");
         assert_eq!(full["lines"].as_array().unwrap().len(), 24);
+    }
+
+    #[test]
+    fn encode_screen_update_emits_scroll_up_for_scrolled_output() {
+        let mk = |s: &str| Line {
+            runs: vec![crate::terminal::Run {
+                t: s.into(),
+                fg: None,
+                bg: None,
+                b: false,
+                i: false,
+                u: false,
+                inv: false,
+            }],
+            wrapped: false,
+        };
+        let prev: Vec<Line> = (0..12).map(|i| mk(&format!("line {i}"))).collect();
+        let mut next: Vec<Line> = (2..12).map(|i| mk(&format!("line {i}"))).collect();
+        next.push(mk("line 12"));
+        next.push(mk("line 13"));
+        let snap = ScreenSnapshot {
+            version: 8,
+            cols: 80,
+            rows: 12,
+            cursor: Cursor {
+                x: 0,
+                y: 11,
+                visible: true,
+            },
+            lines: next,
+            title: "sh".into(),
+            alt_screen: false,
+            application_cursor: false,
+            bracketed_paste: false,
+            exited: false,
+            exit_code: None,
+        };
+        let patch: Value =
+            serde_json::from_str(&encode_screen_update(&snap, &prev, false, true)).unwrap();
+        assert_eq!(patch["scrollUp"], 2);
+        assert_eq!(patch["lines"].as_array().unwrap().len(), 2);
+        assert_eq!(patch["lines"][0]["y"], 10);
+        assert_eq!(patch["lines"][1]["y"], 11);
+
+        // Without opt-in, no scrollUp field is emitted and all 12 rows are sent.
+        let legacy: Value =
+            serde_json::from_str(&encode_screen_update(&snap, &prev, false, false)).unwrap();
+        assert!(legacy.get("scrollUp").is_none());
+        assert_eq!(legacy["lines"].as_array().unwrap().len(), 12);
     }
 }

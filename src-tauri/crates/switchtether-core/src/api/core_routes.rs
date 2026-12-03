@@ -21,6 +21,7 @@ pub fn routes() -> Router<Arc<ApiContext>> {
         .route("/v1/hello", get(hello))
         .route("/v1/pair", post(pair))
         .route("/v1/status", get(status))
+        .route("/v1/system/resources", get(system_resources))
         .route("/v1/relay", get(relay_info))
         .route("/v1/capabilities", get(capabilities))
         .route("/v1/device", get(device_self).delete(unpair_self))
@@ -193,6 +194,21 @@ async fn status(State(ctx): State<Arc<ApiContext>>, dev: AuthDevice) -> Json<Val
     }))
 }
 
+async fn system_resources(_ctx: State<Arc<ApiContext>>, _dev: AuthDevice) -> Json<Value> {
+    let snap = tokio::task::spawn_blocking(crate::system::sample_resources)
+        .await
+        .unwrap_or_else(|_| crate::system::SystemResources {
+            cpu_percent: None,
+            cpu_cores: 1,
+            memory_used_bytes: 0,
+            memory_total_bytes: 0,
+            disks: Vec::new(),
+            gpus: Vec::new(),
+            sampled_at_ms: crate::util::now_ms(),
+        });
+    Json(json!(snap))
+}
+
 async fn capabilities(State(ctx): State<Arc<ApiContext>>, _dev: AuthDevice) -> Json<Value> {
     Json(json!({
         "protocolVersion": crate::PROTOCOL_VERSION,
@@ -201,7 +217,8 @@ async fn capabilities(State(ctx): State<Arc<ApiContext>>, _dev: AuthDevice) -> J
             "providers", "usage", "mcp", "skills", "prompts", "settings", "proxy",
             "sessions", "managed_sessions", "terminal", "files", "git", "step_up", "attachments", "port_forward",
             "session_options", "resume_on_send", "git_write", "git_manage", "push_wake", "session_search", "dsh_web",
-            "managed_agy", "remote_stats", "managed_opencode", "delegation"
+            "managed_agy", "remote_stats", "managed_opencode", "delegation",
+            "fs_thumbnail", "resumable_transfers", "system_resources"
         ],
         "terminalShells": crate::terminal::available_shells(),
     }))

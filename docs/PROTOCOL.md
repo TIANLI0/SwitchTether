@@ -396,9 +396,9 @@ Control endpoints return `422 capability_unavailable` with `details.status` =
 ### 7.6 Terminals (step-up `terminal`)
 - `GET /v1/terminals` → `{ terminals, shells }` · `POST /v1/terminals` `{commandId, shell?, cwd?, cols, rows, persistLog?, title?}` — `shell` is an id from `shells` (`pwsh`, `powershell`, `cmd`, `wsl`, `zsh`, `bash`, `fish`, `sh`, …); never an arbitrary path
 - `GET /v1/terminals/{id}` · `DELETE /v1/terminals/{id}` (kill + remove) · `POST /v1/terminals/{id}/resize` `{cols, rows}`
-- `GET /v1/terminals/{id}/stream?sinceVersion=` → WebSocket (server sends Ping every 20 s, idle timeout `4408` after 60 s; if `sinceVersion` matches the current screen version, the initial frame is a lightweight `patch` with empty `lines` instead of a full `snapshot`):
+- `GET /v1/terminals/{id}/stream?sinceVersion=&scrollDelta=` → WebSocket (server sends Ping every 20 s, idle timeout `4408` after 60 s; if `sinceVersion` matches the current screen version, the initial frame is a lightweight `patch` with empty `lines` instead of a full `snapshot`; `scrollDelta=1` opts into `scrollUp` on `patch` frames):
   - server → client: `{ "type":"snapshot", "version", "cols","rows","cursor":{x,y,visible}, "lines":[Line], "scrollbackLines": n, "title", "altScreen" }`,
-    `{ "type":"patch", "version", "lines": [{ "y", "line": Line }], "cursor":… }`, `{ "type":"exit", "code" }`
+    `{ "type":"patch", "version", "scrollUp"?: n, "lines": [{ "y", "line": Line }], "cursor":… }` (when `scrollUp > 0`, the client shifts rows up by `scrollUp`, blanks the bottom `scrollUp` rows, then applies `lines`), `{ "type":"exit", "code" }`
   - client → server: `{ "type":"input", "data": "<utf8>" }`, `{ "type":"input_b64", "data":"…" }`, `{ "type":"resize","cols","rows" }`, `{ "type":"ack","version" }`
   - `Line = { "runs": [{ "t": "text", "fg": "#rrggbb"|idx|null, "bg": …, "b":bool, "i":bool, "u":bool, "inv":bool }], "wrapped": bool }`
 - `GET /v1/terminals/{id}/scrollback?offset&limit` → historical lines (same `Line` format).
@@ -408,12 +408,13 @@ The desktop runs the terminal emulator (vt100 state machine) and streams screen 
 
 ### 7.7 Files & Git
 - `GET /v1/fs/roots` → suggested roots (session cwd, projects, home)
-- `GET /v1/fs/list?path=&showHidden=` → entries with `kind`, `size`, `modifiedMs`, `hidden`, `sensitive`
+- `GET /v1/fs/list?path=&showHidden=` → entries with `kind`, `size`, `modifiedMs`, `hidden`, `sensitive`, optional `itemCount` (direct visible child count for directories, best-effort within a short time budget)
+- `GET /v1/fs/thumbnail?path=&w=&h=` *(feature `fs_thumbnail`)* → resized JPEG/PNG thumbnail (`w`/`h` clamped to 32..512, default 160; source ≤ 32 MiB; sensitive/denied files refused like `download`; `ETag` / `If-None-Match` → `304`, `Cache-Control: private, max-age=300`)
 - `GET /v1/fs/search?root=&q=&content=&limit=` → `{ results: [{path, kind, name, line?, preview?}] }`
 - `GET /v1/fs/read?path=&maxBytes=&allowSensitive=&encoding=` → `{ path, encoding, bom, text|null (binary), sha256 (of the whole file), size, truncated, modifiedMs, lineEnding, sensitive, language }`
 - `PUT /v1/fs/write` *(files_write)* `{commandId, path, text, baseSha256|null, encoding?, bom?, createOnly?}` → `200 {path, sha256, size, created}` or `409 conflict` with `details {currentSha256, currentText?, suggestedCopyPath}`
 - `POST /v1/fs/rename` `{commandId, from, to, overwrite?}` · `POST /v1/fs/delete` `{commandId, path, baseSha256?}` (moves to the OS trash) · `POST /v1/fs/mkdir` `{commandId, path}` *(files_write)*
-- `GET /v1/fs/download?path=` (streamed, single `Range` supported; sensitive files refused) · `POST /v1/fs/upload` `{commandId, path, size, sha256?, overwrite?}` → `{uploadId}`, then `PUT /v1/fs/upload/{id}?offset=` raw chunks ≤ 8 MiB, `DELETE /v1/fs/upload/{id}` cancels *(files_write)*
+- `GET /v1/fs/download?path=` (streamed, single `Range` + `ETag` + `If-Range` supported for resumable downloads; invalid range → `416`; sensitive files refused) · `POST /v1/fs/upload` `{commandId, path, size, sha256?, overwrite?}` → `{uploadId}`, `GET /v1/fs/upload/{id}` *(feature `resumable_transfers`)* → current `UploadView` (`received` offset for resuming; 24 h sliding TTL persisted across restarts), then `PUT /v1/fs/upload/{id}?offset=` raw chunks ≤ 8 MiB, `DELETE /v1/fs/upload/{id}` cancels *(files_write)*
 - `GET /v1/git/status?repo=` → `RepoStatus { root, branch, upstream, ahead, behind, entries: [StatusEntry], merging? }`;
   `StatusEntry { path, origPath, index, worktree, untracked, conflicted, added?, removed?, stagedAdded?, stagedRemoved? }`
   — the line counts come from `diff --numstat` (worktree) and `diff --cached --numstat` (index) and are left out for
@@ -452,6 +453,10 @@ amend?: bool, force?: bool, index?: number }`. The ops marked *git_manage* exist
 | `merge-abort` *(git_manage)* | `merge --abort` | |
 | `stash-push` *(git_manage)* | `stash push --include-untracked [-m <message>]` | |
 | `stash-pop` *(git_manage)* | `stash pop stash@{<index>}` (default 0) | git keeps the stash when the pop conflicts |
+| `stash-drop` *(git_manage)* | `stash drop stash@{<index>}` (default 0) | discards one stash entry |
+| `resolve-conflict` *(git_manage)* | `checkout --ours\|--theirs -- <paths>` + `add -A -- <paths>` | `side`: `"ours"` or `"theirs"`; refused unless every path is currently conflicted |
+| `stage-hunk` *(git_manage)* | `apply --cached --unidiff-zero -` | `patch`: unified diff (headers + hunk, ≤ 512 KiB) piped on stdin |
+| `unstage-hunk` *(git_manage)* | `apply --cached --reverse --unidiff-zero -` | `patch`: unified diff of staged hunk piped on stdin |
 
 → `200 { status: RepoStatus, output, head? }` (fixture `git_write_result.json`): the repository after the write, git's
 stdout + stderr (last 4000 characters, through `redact_text`), the new HEAD after `commit` / `pull` / `checkout` / `merge` / `merge-abort`.
@@ -722,6 +727,12 @@ sent to the parent's agent until the user returns the answer. Live smoke run:
   and ends the delegation as `interrupted`; the child session stays and can be continued.
 - A child's `SessionSummary.delegatedFrom` is `{sessionId, delegationId}` (§10.1).
 
+### 7.17 Host resources (feature `system_resources`)
+
+- `GET /v1/system/resources` → `SystemResources` (fixture `protocol/fixtures/system_resources.json`, cached ≤ 2 s on the desktop):
+  `{ cpuPercent?, cpuCores, memoryUsedBytes, memoryTotalBytes, disks: [{ name, usedBytes, totalBytes }], gpus: [{ name, utilizationPercent?, memoryUsedBytes?, memoryTotalBytes?, temperatureC? }], sampledAtMs }`.
+  GPU metrics are read in-process via the system NVIDIA NVML library (`nvml.dll` / `libnvidia-ml.so.1`) when installed (empty array otherwise).
+
 ## 8. Capability negotiation
 
 `GET /v1/capabilities`:
@@ -737,7 +748,8 @@ sent to the parent's agent until the user returns the answer. Live smoke run:
 
 Further features: `push_wake` (§7.12), `session_search` (§7.13), `dsh_web` (§7.14), `managed_agy` (the desktop starts
 and continues Google Antigravity sessions, `POST /v1/sessions {agent: "agy"}`; the phone offers Antigravity in its launcher
-only when this is listed), `remote_stats` (§7.15), `delegation` (§7.16).
+only when this is listed), `remote_stats` (§7.15), `delegation` (§7.16), `fs_thumbnail` (§7.7),
+`resumable_transfers` (§7.7), `system_resources` (§7.17).
 
 Session-level `capabilities` override the agent defaults (e.g. a managed session has
 `sendMessage: "VERIFIED"`).
@@ -917,11 +929,11 @@ this change used `managed:<random>` ids that disappeared with the process.
 | kind | data |
 |---|---|
 | `user_message` | `{ text, images, imageItems?, attachments?: [{name, path}], context?: [{kind: "file"|"selection", path, lines?}], source: "desktop"|"phone"|"unknown", clientId? }` — `attachments` lists files sent from the phone; the path block is removed from `text` — `text` never contains harness/IDE blocks (`<system-reminder>`, `<ide_opened_file>`, `<ide_selection>`, `<browser_instruction>`) or Claude Code's slash command wrappers (`<command-name>` … become `/name args`; `<local-command-stdout>` / `<local-command-stderr>` are `system` events, never user messages); what the IDE blocks said is in `context`. Background-task reports (`<task-notification>`) are never user messages — `clientId` echoes the `commandId` of the phone's `POST …/messages` that produced it (optimistic UI: replace the local bubble exactly). `delegation` `{delegationId, fromSessionId}`: the first message of a delegated session (its marked line is removed from `text`); `delegationResult` `{delegationId, agent, model?, effort?, task, result}`: an answer returned from a delegated session (its header line is removed from `text`) (§7.16) |
-| `assistant_message` | `{ text (Markdown), model?, imageItems? }` — Codex image generation uses the message gallery with `{kind: "base64", data}` (up to 4 MiB encoded) or `{kind: "local", path}`. Live generation starts as a streaming row with `imageGenerationPending: true`; the result replaces it in place. |
+| `assistant_message` | `{ text (Markdown), model?, imageItems?, phase? }` — Codex reports `phase` when available (`commentary` or `final_answer`). Codex image generation uses the message gallery with `{kind: "base64", data}` (up to 4 MiB encoded) or `{kind: "local", path}`. Live generation starts as a streaming row with `imageGenerationPending: true`; the result replaces it in place. |
 | `reasoning` | `{ text, summary: bool }` — only when the agent actually exposes it |
 | `tool_call` | `{ callId, name, title, category, input, status, server?, tool?, files?, background?, taskId?, backgroundSummary?, exitCode?, finishedAt? }` — `files`: `[{ path, offset?, limit? }]`, the files the step is about when `input` does not name them the Claude Code way (`input.file_path`): a Codex shell command that reads files (from Codex's `commandActions` / `parsed_cmd`, its `unknown` entries — most PowerShell — parsed again by the core) is `category: "read"` titled by the file, one that only lists or searches is `search`, anything else stays `shell` and still lists the files it clearly read; a Codex patch (`fileChange`, `apply_patch`) lists the files it changes. `offset` is 1-based, `limit` a line count, as in Claude Code's Read. Plan steps (`plan` items) use Claude Code's `pending` / `in_progress` / `completed` for every agent. — `category`: `shell`,`edit`,`write`,`read`,`search`,`web`,`mcp`,`task`,`todo`,`question`,`plan`,`other`; `status`: `pending`,`running`,`completed`,`failed`,`denied`,`interrupted`. A background shell (Claude Code `Bash` with `run_in_background`; `background: true`, `taskId` = its `backgroundTaskId`) stays `running` after its "started" `tool_result` and is updated in place by its task notification (`completed`, or `failed` for a non-zero exit code, with `backgroundSummary`/`exitCode`), or set `interrupted` when a `TaskStop`/`KillShell` result names it |
 | `tool_result` | `{ callId, isError, text, truncated, bytes, exitCode? }` (`text` ≤ 8 KiB; full output via `…/payload`) |
-| `file_change` | `{ callId?, path, change: "add"|"modify"|"delete"|"rename", diff, additions, deletions, truncated }` |
+| `file_change` | `{ callId?, path, oldPath?, change: "add"|"modify"|"delete"|"rename", diff, additions, deletions, truncated }` — for a Codex rename, `path` is the destination and `oldPath` is the source. |
 | `plan` | `{ items: [{ text, status: "pending"|"in_progress"|"completed" }] }` |
 | `approval_request` | `{ requestId, kind: "command"|"file_change"|"tool"|"network"|"other", title, detail, command?, cwd?, toolName?, input?, options: [{ id, label }] , resolved: false }` |
 | `approval_resolved` | `{ requestId, decision, by: "phone"|"desktop"|"other" }` |

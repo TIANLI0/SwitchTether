@@ -26,6 +26,7 @@ pub fn routes() -> Router<Arc<ApiContext>> {
         .route("/v1/fs/list", get(list))
         .route("/v1/fs/read", get(read))
         .route("/v1/fs/search", get(search))
+        .route("/v1/fs/thumbnail", get(thumbnail))
         .route("/v1/fs/download", get(download))
         .route("/v1/fs/write", put(write))
         .route("/v1/fs/mkdir", post(mkdir))
@@ -34,7 +35,8 @@ pub fn routes() -> Router<Arc<ApiContext>> {
         .route("/v1/fs/upload", post(begin_upload))
         .route(
             "/v1/fs/upload/:id",
-            put(upload_chunk)
+            get(upload_status)
+                .put(upload_chunk)
                 .delete(cancel_upload)
                 .layer(DefaultBodyLimit::max(MAX_CHUNK + 1024)),
         )
@@ -58,6 +60,10 @@ pub fn routes() -> Router<Arc<ApiContext>> {
         .route("/v1/git/merge-abort", post(git_merge_abort))
         .route("/v1/git/stash-push", post(git_stash_push))
         .route("/v1/git/stash-pop", post(git_stash_pop))
+        .route("/v1/git/stash-drop", post(git_stash_drop))
+        .route("/v1/git/resolve-conflict", post(git_resolve_conflict))
+        .route("/v1/git/stage-hunk", post(git_stage_hunk))
+        .route("/v1/git/unstage-hunk", post(git_unstage_hunk))
 }
 
 pub(crate) fn fs_err(e: FsError) -> ApiError {
@@ -185,6 +191,49 @@ async fn search(
 }
 
 #[derive(Deserialize)]
+struct ThumbQuery {
+    path: String,
+    w: Option<u32>,
+    h: Option<u32>,
+}
+
+async fn thumbnail(
+    State(ctx): State<Arc<ApiContext>>,
+    _dev: AuthDevice,
+    headers: HeaderMap,
+    Query(q): Query<ThumbQuery>,
+) -> Response {
+    let w = q.w.unwrap_or(crate::files::DEFAULT_THUMB_DIM);
+    let h = q.h.unwrap_or(w);
+    let c = ctx.clone();
+    let res = blocking(move || c.files.thumbnail(&q.path, w, h)).await;
+    let (bytes, mime, etag) = match res {
+        Ok(v) => v,
+        Err(e) => return e.into_response(),
+    };
+    if headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim() == etag)
+    {
+        return Response::builder()
+            .status(StatusCode::NOT_MODIFIED)
+            .header(header::ETAG, etag)
+            .header(header::CACHE_CONTROL, "private, max-age=300")
+            .body(Body::empty())
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    }
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, mime)
+        .header(header::CONTENT_LENGTH, bytes.len())
+        .header(header::ETAG, etag)
+        .header(header::CACHE_CONTROL, "private, max-age=300")
+        .body(Body::from(bytes))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+#[derive(Deserialize)]
 struct DownloadQuery {
     path: String,
 }
@@ -195,7 +244,7 @@ async fn download(
     headers: HeaderMap,
     Query(q): Query<DownloadQuery>,
 ) -> Response {
-    let res = (|| -> Result<(PathBuf, u64), FsError> {
+    let res = (|| -> Result<(PathBuf, u64, i64), FsError> {
         let (p, class) = crate::files::policy::resolve_existing(&q.path)?;
         if class == crate::files::Classification::Sensitive {
             return Err(FsError::Path(PathError::Io(
@@ -206,27 +255,69 @@ async fn download(
         if !m.is_file() {
             return Err(FsError::Invalid("not a regular file".into()));
         }
-        Ok((p, m.len()))
+        let mtime = m
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        Ok((p, m.len(), mtime))
     })();
-    let (path, size) = match res {
+    let (path, size, mtime) = match res {
         Ok(v) => v,
         Err(e) => return fs_err(e).into_response(),
     };
-    // Single range support: bytes=start-[end]
-    let range = headers
-        .get(header::RANGE)
+    let etag = format!("\"{size}-{mtime}\"");
+    // Respect `If-Range`: if the client's validator no longer matches, serve the full updated file.
+    let if_range_ok = headers
+        .get(header::IF_RANGE)
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("bytes="))
-        .and_then(|r| {
-            let (a, b) = r.split_once('-')?;
-            let start: u64 = a.parse().ok()?;
-            let end: u64 = if b.is_empty() {
-                size.saturating_sub(1)
+        .is_none_or(|v| v.trim() == etag);
+    // Single range support: bytes=start-[end]
+    enum ParsedRange {
+        None,
+        Satisfiable(u64, u64),
+        Unsatisfiable,
+    }
+    let parsed_range = if !if_range_ok {
+        ParsedRange::None
+    } else if let Some(raw) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+        if let Some(r) = raw.strip_prefix("bytes=") {
+            if let Some((a, b)) = r.split_once('-') {
+                match (
+                    a.parse::<u64>().ok(),
+                    if b.is_empty() {
+                        Some(size.saturating_sub(1))
+                    } else {
+                        b.parse::<u64>().ok()
+                    },
+                ) {
+                    (Some(start), Some(end)) if size > 0 && start <= end && start < size => {
+                        ParsedRange::Satisfiable(start, end.min(size - 1))
+                    }
+                    _ => ParsedRange::Unsatisfiable,
+                }
             } else {
-                b.parse().ok()?
-            };
-            (start <= end && end < size).then_some((start, end))
-        });
+                ParsedRange::Unsatisfiable
+            }
+        } else {
+            ParsedRange::None
+        }
+    } else {
+        ParsedRange::None
+    };
+    if matches!(parsed_range, ParsedRange::Unsatisfiable) {
+        return Response::builder()
+            .status(StatusCode::RANGE_NOT_SATISFIABLE)
+            .header(header::CONTENT_RANGE, format!("bytes */{size}"))
+            .header(header::ETAG, etag)
+            .body(Body::empty())
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    }
+    let range = match parsed_range {
+        ParsedRange::Satisfiable(s, e) => Some((s, e)),
+        _ => None,
+    };
     let file = match tokio::fs::File::open(&path).await {
         Ok(f) => f,
         Err(e) => return fs_err(FsError::Io(e)).into_response(),
@@ -261,6 +352,7 @@ async fn download(
                 .header(header::CONTENT_LENGTH, len)
                 .header(header::CONTENT_RANGE, format!("bytes {start}-{end}/{size}"))
                 .header(header::ACCEPT_RANGES, "bytes")
+                .header(header::ETAG, etag)
                 .header(header::CONTENT_DISPOSITION, disposition)
                 .body(Body::from_stream(stream))
                 .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
@@ -269,6 +361,7 @@ async fn download(
             .header(header::CONTENT_TYPE, "application/octet-stream")
             .header(header::CONTENT_LENGTH, size)
             .header(header::ACCEPT_RANGES, "bytes")
+            .header(header::ETAG, etag)
             .header(header::CONTENT_DISPOSITION, disposition)
             .body(Body::from_stream(
                 tokio_util::io::ReaderStream::with_capacity(file, 64 * 1024),
@@ -468,6 +561,18 @@ async fn begin_upload(
 #[derive(Deserialize)]
 struct ChunkQuery {
     offset: u64,
+}
+
+async fn upload_status(
+    State(ctx): State<Arc<ApiContext>>,
+    dev: AuthDevice,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let view = ctx
+        .files
+        .upload_status(dev.id(), &id)
+        .ok_or_else(|| ApiError::not_found("unknown or expired upload"))?;
+    Ok(Json(json!(view)))
 }
 
 async fn upload_chunk(
@@ -684,8 +789,12 @@ struct GitWriteBody {
     /// branch-delete: `-D` (also an unmerged branch).
     #[serde(default)]
     force: bool,
-    /// stash-pop: `stash@{index}` (default 0).
+    /// stash-pop / stash-drop: `stash@{index}` (default 0).
     index: Option<u32>,
+    /// resolve-conflict: `"ours"` or `"theirs"`.
+    side: Option<String>,
+    /// stage-hunk / unstage-hunk: unified diff patch for one hunk.
+    patch: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -703,6 +812,10 @@ enum GitOp {
     MergeAbort,
     StashPush,
     StashPop,
+    StashDrop,
+    ResolveConflict,
+    StageHunk,
+    UnstageHunk,
 }
 
 impl GitOp {
@@ -721,6 +834,10 @@ impl GitOp {
             GitOp::MergeAbort => "git.merge_abort",
             GitOp::StashPush => "git.stash_push",
             GitOp::StashPop => "git.stash_pop",
+            GitOp::StashDrop => "git.stash_drop",
+            GitOp::ResolveConflict => "git.resolve_conflict",
+            GitOp::StageHunk => "git.stage_hunk",
+            GitOp::UnstageHunk => "git.unstage_hunk",
         }
     }
 }
@@ -775,10 +892,25 @@ async fn git_write_op(
                 GitOp::MergeAbort => crate::git::merge_abort(&dir).await,
                 GitOp::StashPush => crate::git::stash_push(&dir, b.message.as_deref()).await,
                 GitOp::StashPop => crate::git::stash_pop(&dir, b.index.unwrap_or(0)).await,
+                GitOp::StashDrop => crate::git::stash_drop(&dir, b.index.unwrap_or(0)).await,
+                GitOp::ResolveConflict => {
+                    let side = b
+                        .side
+                        .as_deref()
+                        .ok_or_else(|| ApiError::validation("side is required (ours or theirs)"))?;
+                    crate::git::resolve_conflict(&dir, &b.paths, side).await
+                }
+                GitOp::StageHunk | GitOp::UnstageHunk => {
+                    let patch = b
+                        .patch
+                        .as_deref()
+                        .ok_or_else(|| ApiError::validation("patch is required"))?;
+                    crate::git::apply_hunk(&dir, patch, matches!(op, GitOp::UnstageHunk)).await
+                }
             };
             let detail = match op {
                 GitOp::Stage if b.all => "all".to_string(),
-                GitOp::Stage | GitOp::Unstage | GitOp::Discard => {
+                GitOp::Stage | GitOp::Unstage | GitOp::Discard | GitOp::ResolveConflict => {
                     format!("{} path(s)", b.paths.len())
                 }
                 GitOp::Checkout | GitOp::BranchDelete | GitOp::Merge => {
@@ -839,6 +971,10 @@ git_write_handler!(git_merge, GitOp::Merge);
 git_write_handler!(git_merge_abort, GitOp::MergeAbort);
 git_write_handler!(git_stash_push, GitOp::StashPush);
 git_write_handler!(git_stash_pop, GitOp::StashPop);
+git_write_handler!(git_stash_drop, GitOp::StashDrop);
+git_write_handler!(git_resolve_conflict, GitOp::ResolveConflict);
+git_write_handler!(git_stage_hunk, GitOp::StageHunk);
+git_write_handler!(git_unstage_hunk, GitOp::UnstageHunk);
 
 #[cfg(test)]
 mod tests {

@@ -1048,6 +1048,139 @@ pub async fn stash_pop(dir: &Path, index: u32) -> Result<WriteResult, GitError> 
     finish(&root, out, false).await
 }
 
+/// `stash drop stash@{index}`: discard one stash entry without applying it.
+pub async fn stash_drop(dir: &Path, index: u32) -> Result<WriteResult, GitError> {
+    let root = repo_root(dir).await?;
+    let spec = format!("stash@{{{index}}}");
+    let out = run_write(&root, &["stash", "drop", &spec], LOCAL_TIMEOUT).await?;
+    finish(&root, out, false).await
+}
+
+/// Resolve conflicted files by choosing `ours` or `theirs` (`git checkout --ours/--theirs` + `git add`).
+/// Refused unless every requested path currently has a merge conflict in `git status`.
+pub async fn resolve_conflict(
+    dir: &Path,
+    paths: &[String],
+    side: &str,
+) -> Result<WriteResult, GitError> {
+    validate_paths(paths)?;
+    let flag = match side {
+        "ours" => "--ours",
+        "theirs" => "--theirs",
+        _ => return Err(GitError::Failed("side must be 'ours' or 'theirs'".into())),
+    };
+    let root = repo_root(dir).await?;
+    let st = status(&root).await?;
+    let norm = |p: &str| p.replace('\\', "/").trim_end_matches('/').to_string();
+    for p in paths {
+        let entry = st
+            .entries
+            .iter()
+            .find(|e| norm(&e.path) == norm(p))
+            .ok_or_else(|| GitError::Failed(format!("path is not conflicted: {p}")))?;
+        if !entry.conflicted {
+            return Err(GitError::Failed(format!("path is not conflicted: {p}")));
+        }
+    }
+    let mut checkout_args = vec!["checkout", flag, "--"];
+    checkout_args.extend(paths.iter().map(String::as_str));
+    let out1 = run_write(&root, &checkout_args, LOCAL_TIMEOUT).await?;
+    let mut add_args = vec!["add", "-A", "--"];
+    add_args.extend(paths.iter().map(String::as_str));
+    let out2 = run_write(&root, &add_args, LOCAL_TIMEOUT).await?;
+    let combined = [out1.trim(), out2.trim()]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    finish(&root, combined, false).await
+}
+
+const MAX_PATCH_BYTES: usize = 512 * 1024;
+
+/// Stage or unstage a single unified-diff hunk into the index via `git apply --cached`.
+pub async fn apply_hunk(dir: &Path, patch: &str, reverse: bool) -> Result<WriteResult, GitError> {
+    if patch.is_empty() || patch.len() > MAX_PATCH_BYTES || patch.contains('\0') {
+        return Err(GitError::Failed("invalid patch".into()));
+    }
+    let has_hunk = patch.lines().any(|l| l.starts_with("@@ "));
+    let has_header = patch.lines().any(|l| l.starts_with("--- "))
+        && patch.lines().any(|l| l.starts_with("+++ "));
+    if !has_hunk || !has_header {
+        return Err(GitError::Failed(
+            "patch must include file headers and at least one hunk".into(),
+        ));
+    }
+    for line in patch.lines() {
+        if let Some(p) = line
+            .strip_prefix("--- ")
+            .or_else(|| line.strip_prefix("+++ "))
+        {
+            let cleaned = p.trim().trim_start_matches("a/").trim_start_matches("b/");
+            if cleaned != "/dev/null" {
+                let path = Path::new(cleaned);
+                if path.is_absolute()
+                    || path
+                        .components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir))
+                {
+                    return Err(GitError::Failed("invalid path in patch".into()));
+                }
+            }
+        }
+    }
+    let root = repo_root(dir).await?;
+    let mut cmd = write_command(&root);
+    cmd.env_remove("GIT_LITERAL_PATHSPECS");
+    let mut args = vec!["apply", "--cached", "--unidiff-zero", "--whitespace=nowarn"];
+    if reverse {
+        args.push("--reverse");
+    }
+    args.push("-");
+    cmd.args(&args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(GitError::NotInstalled),
+        Err(e) => return Err(GitError::Failed(e.to_string())),
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        use tokio::io::AsyncWriteExt;
+        let mut bytes = patch.as_bytes().to_vec();
+        if !bytes.ends_with(b"\n") {
+            bytes.push(b'\n');
+        }
+        stdin
+            .write_all(&bytes)
+            .await
+            .map_err(|e| GitError::Failed(e.to_string()))?;
+        let _ = stdin.shutdown().await;
+    }
+    let out = match tokio::time::timeout(LOCAL_TIMEOUT, child.wait_with_output()).await {
+        Err(_) => return Err(GitError::Timeout),
+        Ok(Err(e)) => return Err(GitError::Failed(e.to_string())),
+        Ok(Ok(o)) => o,
+    };
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let text = [stdout.trim(), stderr.trim()]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    if !out.status.success() {
+        let msg = if text.is_empty() {
+            format!("git apply exited with {}", out.status)
+        } else {
+            tail_chars(&text, MAX_OUTPUT_CHARS)
+        };
+        return Err(GitError::Failed(msg));
+    }
+    finish(&root, tail_chars(&text, MAX_OUTPUT_CHARS), false).await
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Branch {
@@ -1707,5 +1840,82 @@ three
         stage_all(&b).await.unwrap();
         commit(&b, "b side", false).await.unwrap();
         assert!(pull(&b).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn stash_drop_resolve_conflict_and_hunk_staging() {
+        if !git_available() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let d = tmp.path();
+        init_repo(d);
+        let initial = (1..=20)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        std::fs::write(d.join("doc.txt"), &initial).unwrap();
+        stage_all(d).await.unwrap();
+        commit(d, "init", false).await.unwrap();
+
+        // Stash push + stash drop.
+        std::fs::write(d.join("doc.txt"), format!("{initial}extra\n")).unwrap();
+        stash_push(d, Some("drop me")).await.unwrap();
+        assert_eq!(stashes(d).await.unwrap().len(), 1);
+        stash_drop(d, 0).await.unwrap();
+        assert!(stashes(d).await.unwrap().is_empty());
+
+        // Stage and unstage a single hunk while leaving a second hunk unstaged.
+        let modified = initial
+            .replace("line 2", "LINE TWO")
+            .replace("line 19", "LINE NINETEEN");
+        std::fs::write(d.join("doc.txt"), &modified).unwrap();
+        let full = diff(d, Some("doc.txt"), false).await.unwrap().diff;
+        let first_hunk_end = full
+            .match_indices("\n@@ ")
+            .nth(1)
+            .map(|(i, _)| i + 1)
+            .expect("two hunks");
+        let first_patch = &full[..first_hunk_end];
+        let r = apply_hunk(d, first_patch, false).await.unwrap();
+        let e = entry(&r.status, "doc.txt").unwrap();
+        assert_eq!(e.index, 'M');
+        assert_eq!(e.worktree, 'M');
+        let staged_diff = diff(d, Some("doc.txt"), true).await.unwrap().diff;
+        assert!(staged_diff.contains("LINE TWO"));
+        assert!(!staged_diff.contains("LINE NINETEEN"));
+
+        // Reverse-apply unstages that hunk cleanly.
+        let r2 = apply_hunk(d, &staged_diff, true).await.unwrap();
+        let e2 = entry(&r2.status, "doc.txt").unwrap();
+        assert_eq!(e2.index, '.');
+        assert_eq!(e2.worktree, 'M');
+        discard(d, &["doc.txt".into()]).await.unwrap();
+
+        // Conflict resolution (ours / theirs).
+        checkout(d, "other", true).await.unwrap();
+        std::fs::write(d.join("doc.txt"), "theirs content\n").unwrap();
+        stage_all(d).await.unwrap();
+        commit(d, "other change", false).await.unwrap();
+        checkout(d, "main", false).await.unwrap();
+        std::fs::write(d.join("doc.txt"), "ours content\n").unwrap();
+        stage_all(d).await.unwrap();
+        commit(d, "main change", false).await.unwrap();
+        assert!(merge(d, "other").await.is_err());
+        let st = status(d).await.unwrap();
+        assert!(st.merging);
+        assert!(entry(&st, "doc.txt").unwrap().conflicted);
+
+        let resolved = resolve_conflict(d, &["doc.txt".into()], "theirs")
+            .await
+            .unwrap();
+        assert!(!entry(&resolved.status, "doc.txt").unwrap().conflicted);
+        assert_eq!(
+            std::fs::read_to_string(d.join("doc.txt"))
+                .unwrap()
+                .replace("\r\n", "\n"),
+            "theirs content\n"
+        );
     }
 }

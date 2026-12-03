@@ -7,7 +7,7 @@
 //! other Codex processes are never resumed here (Codex itself refuses with
 //! "thread already has an active writer" — docs/research/CODEX_RUNTIME.md).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -22,7 +22,7 @@ use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::oneshot;
 
 use crate::agents::managed::ManagedSession;
-use crate::agents::model::{diff_stats, preview, EventDraft, Liveness, PREVIEW_LIMIT};
+use crate::agents::model::{preview, EventDraft, Liveness, PREVIEW_LIMIT};
 use crate::agents::store::SessionLog;
 use crate::error::{ApiError, ApiResult};
 
@@ -45,6 +45,8 @@ struct PendingApproval {
     method: String,
     params: Value,
     event_id: String,
+    parent_id: Option<String>,
+    turn_id: Option<String>,
 }
 
 struct State {
@@ -52,6 +54,9 @@ struct State {
     liveness: Liveness,
     thread_id: Option<String>,
     turn_id: Option<String>,
+    finished_turn: Option<String>,
+    review_turn: Option<String>,
+    review_report: Option<(String, Option<String>, String)>,
     model: Option<String>,
     /// Model / effort chosen from the phone: sent with the next `turn/start` (Codex applies them
     /// to that turn and the ones after it).
@@ -84,7 +89,10 @@ pub struct ManagedCodex {
     replies: Mutex<HashMap<u64, oneshot::Sender<Result<Value, Value>>>>,
     pending: Mutex<HashMap<String, PendingApproval>>,
     resolved: Mutex<HashMap<String, String>>,
-    output: Mutex<HashMap<String, String>>,
+    output: Mutex<HashMap<(Option<String>, String), String>>,
+    send_lock: tokio::sync::Mutex<()>,
+    response_lock: tokio::sync::Mutex<()>,
+    child_threads: Mutex<HashSet<String>>,
     state: Mutex<State>,
     /// Attached mode: the thread lives in a Codex process the user started
     /// (Codex Desktop via switchtether-shim); requests go through `conn`.
@@ -294,15 +302,13 @@ impl CodexConn {
         );
         let (tx, rx) = oneshot::channel();
         self.replies.lock().insert(id.clone(), tx);
-        self.inject(&json!({ "id": id, "method": method, "params": params }))?;
+        if let Err(err) = self.inject(&json!({ "id": id, "method": method, "params": params })) {
+            self.replies.lock().remove(&id);
+            return Err(err);
+        }
         match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(Ok(v))) => Ok(v),
-            Ok(Ok(Err(e))) => Err(ApiError::bad_request(
-                e.get("message")
-                    .and_then(|m| m.as_str())
-                    .unwrap_or("codex request failed")
-                    .to_string(),
-            )),
+            Ok(Ok(Err(e))) => Err(codex_request_error(&e)),
             _ => {
                 self.replies.lock().remove(&id);
                 Err(ApiError::internal(
@@ -688,9 +694,9 @@ pub(crate) fn build_elicitation_content(params: &Value, answers: Option<&Value>)
 }
 
 /// Title of an edit step: the file, or how many files.
-pub(crate) fn edit_title(paths: &[String]) -> String {
+pub(crate) fn edit_title(paths: &[impl AsRef<str>]) -> String {
     match paths {
-        [one] => one.clone(),
+        [one] => one.as_ref().to_string(),
         many => format!("{} files", many.len()),
     }
 }
@@ -705,7 +711,7 @@ pub(crate) fn plan_status(v: Option<&Value>) -> Value {
 }
 
 /// What an MCP tool returned, as text: its text content (like Claude Code shows it), else JSON.
-fn mcp_result_text(item: &Value) -> String {
+pub(super) fn mcp_result_text(item: &Value) -> String {
     if let Some(e) = item.get("error").filter(|e| !e.is_null()) {
         return s(e, "message").unwrap_or_else(|| e.to_string());
     }
@@ -731,6 +737,36 @@ fn mcp_result_text(item: &Value) -> String {
 
 fn s(v: &Value, k: &str) -> Option<String> {
     v.get(k).and_then(|x| x.as_str()).map(|x| x.to_string())
+}
+
+fn codex_request_error(error: &Value) -> ApiError {
+    ApiError::bad_request(crate::redact::redact_text(
+        error["message"].as_str().unwrap_or("codex request failed"),
+    ))
+}
+
+const COMMAND_DECISIONS: [(&str, &str, &str); 4] = [
+    ("allow", "accept", "Allow"),
+    ("allow_session", "acceptForSession", "Allow for session"),
+    ("deny", "decline", "Deny"),
+    ("abort", "cancel", "Deny and stop"),
+];
+
+fn command_options(params: &Value) -> Vec<Value> {
+    let option = |(id, _, label): &(&str, &str, &str)| json!({ "id": id, "label": label });
+    match params["availableDecisions"].as_array() {
+        Some(decisions) => decisions
+            .iter()
+            .filter_map(|decision| {
+                let native = decision.as_str()?;
+                COMMAND_DECISIONS
+                    .iter()
+                    .find(|(_, wire, _)| *wire == native)
+                    .map(option)
+            })
+            .collect(),
+        None => COMMAND_DECISIONS.iter().map(option).collect(),
+    }
 }
 
 /// Event id of a child thread's item in its parent's log. Codex item ids are per-thread
@@ -781,11 +817,17 @@ impl ManagedCodex {
             pending: Mutex::new(HashMap::new()),
             resolved: Mutex::new(HashMap::new()),
             output: Mutex::new(HashMap::new()),
+            send_lock: tokio::sync::Mutex::new(()),
+            response_lock: tokio::sync::Mutex::new(()),
+            child_threads: Mutex::new(HashSet::new()),
             state: Mutex::new(State {
                 status: "idle",
                 liveness: Liveness::Live,
                 thread_id: None,
                 turn_id: None,
+                finished_turn: None,
+                review_turn: None,
+                review_report: None,
                 model: options.model.clone(),
                 next_model: None,
                 effort: options.effort.clone(),
@@ -931,11 +973,17 @@ impl ManagedCodex {
             pending: Mutex::new(HashMap::new()),
             resolved: Mutex::new(HashMap::new()),
             output: Mutex::new(HashMap::new()),
+            send_lock: tokio::sync::Mutex::new(()),
+            response_lock: tokio::sync::Mutex::new(()),
+            child_threads: Mutex::new(HashSet::new()),
             state: Mutex::new(State {
                 status: "idle",
                 liveness: Liveness::Live,
                 thread_id: Some(thread_id),
                 turn_id: None,
+                finished_turn: None,
+                review_turn: None,
+                review_report: None,
                 model: None,
                 next_model: None,
                 effort: None,
@@ -962,11 +1010,16 @@ impl ManagedCodex {
     /// Codex Desktop answered a request itself: the phone's card shows what was chosen there
     /// (the decision, the answers), not just that it is gone.
     fn resolved_on_desktop(&self, rid: &str, reply: &Value) {
-        let removed = self.pending.lock().remove(rid);
-        let Some(pa) = removed else { return };
-        self.resolved
-            .lock()
-            .insert(rid.to_string(), "desktop".into());
+        let pa = {
+            let mut pending = self.pending.lock();
+            let Some(pa) = pending.remove(rid) else {
+                return;
+            };
+            self.resolved
+                .lock()
+                .insert(rid.to_string(), "desktop".into());
+            pa
+        };
         let result = reply.get("result").filter(|_| reply.get("error").is_none());
         let (decision, answers) = desktop_choice(&pa.method, result);
         self.log.lock().update(&pa.event_id, true, |e| {
@@ -977,10 +1030,7 @@ impl ManagedCodex {
                 crate::agents::model::record_answers(&mut e.data, a);
             }
         });
-        if self.pending.lock().is_empty() {
-            self.set_status("busy");
-            self.publish_status("running", None);
-        }
+        self.after_request_resolved();
     }
 
     fn system(&self, text: &str) {
@@ -1047,16 +1097,16 @@ impl ManagedCodex {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         self.replies.lock().insert(id, tx);
-        self.write(&json!({ "id": id, "method": method, "params": params }))
-            .await?;
+        if let Err(err) = self
+            .write(&json!({ "id": id, "method": method, "params": params }))
+            .await
+        {
+            self.replies.lock().remove(&id);
+            return Err(err);
+        }
         match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(Ok(v))) => Ok(v),
-            Ok(Ok(Err(e))) => Err(ApiError::bad_request(
-                e.get("message")
-                    .and_then(|m| m.as_str())
-                    .unwrap_or("codex request failed")
-                    .to_string(),
-            )),
+            Ok(Ok(Err(e))) => Err(codex_request_error(&e)),
             _ => {
                 self.replies.lock().remove(&id);
                 Err(ApiError::internal(
@@ -1288,14 +1338,37 @@ impl ManagedCodex {
     async fn on_message(&self, v: Value) {
         let has_id = v.get("id").is_some();
         let method = s(&v, "method");
+        let params = v.get("params").unwrap_or(&Value::Null);
+        let thread = params.get("thread");
+        let thread_id = s(params, "threadId").or_else(|| thread.and_then(|t| s(t, "id")));
         // The ephemeral title thread shares this process: its events are not this conversation's.
-        if let (Some(m), Some(tid)) = (
-            method.as_deref(),
-            v.pointer("/params/threadId").and_then(Value::as_str),
-        ) {
-            if self.on_title_thread(tid, m, v.get("params").unwrap_or(&Value::Null)) {
+        if let (Some(m), Some(tid)) = (method.as_deref(), thread_id.as_deref()) {
+            if self.on_title_thread(tid, m, params) {
                 return;
             }
+        }
+        let main = self.state.lock().thread_id.clone();
+        let mut child_id = None;
+        if let Some(tid) = thread_id
+            .as_deref()
+            .filter(|tid| Some(*tid) != main.as_deref())
+        {
+            let mut children = self.child_threads.lock();
+            let parent = thread.and_then(CodexConn::subagent_parent_id);
+            let started = parent
+                .as_ref()
+                .is_some_and(|p| Some(p) == main.as_ref() || children.contains(p));
+            if started {
+                children.insert(tid.to_string());
+            }
+            if !children.contains(tid) {
+                return;
+            }
+            drop(children);
+            if let Some(thread) = thread.filter(|_| started) {
+                self.on_subagent_started(tid, thread);
+            }
+            child_id = Some(tid);
         }
         match (has_id, method) {
             (true, None) => {
@@ -1309,21 +1382,27 @@ impl ManagedCodex {
                 }
             }
             (true, Some(m)) => {
-                self.on_server_request(
+                self.on_server_request_with_parent(
                     v.get("id").cloned().unwrap_or(Value::Null),
                     &m,
-                    v.get("params").cloned().unwrap_or(Value::Null),
+                    params.clone(),
+                    child_id.map(|tid| format!("cx-sa-{tid}")),
                 )
                 .await
             }
             (false, Some(m)) => {
-                self.on_notification(&m, v.get("params").cloned().unwrap_or(Value::Null))
+                if let Some(tid) = child_id {
+                    self.on_subagent_notification(tid, &m, params.clone());
+                } else {
+                    self.on_notification(&m, params.clone());
+                }
             }
             _ => {}
         }
     }
 
-    pub(crate) async fn on_server_request(&self, rpc_id: Value, method: &str, params: Value) {
+    #[cfg(test)]
+    async fn on_server_request(&self, rpc_id: Value, method: &str, params: Value) {
         self.on_server_request_with_parent(rpc_id, method, params, None)
             .await;
     }
@@ -1355,12 +1434,7 @@ impl ManagedCodex {
                     "title": s(&params, "command").unwrap_or_else(|| "Run command".into()),
                     "detail": params.get("reason"), "command": params.get("command"), "cwd": params.get("cwd"),
                     "toolName": "shell", "input": params,
-                    "options": [
-                        { "id": "allow", "label": "Allow" },
-                        { "id": "allow_session", "label": "Allow for session" },
-                        { "id": "deny", "label": "Deny" },
-                        { "id": "abort", "label": "Deny and stop" }
-                    ],
+                    "options": command_options(&params),
                     "resolved": false,
                 }),
             ),
@@ -1425,6 +1499,7 @@ impl ManagedCodex {
                             "multiSelect": q.get("multiSelect").and_then(Value::as_bool).unwrap_or(false),
                             "allowOther": is_other,
                             "isSecret": is_secret,
+                            "required": q.get("required").and_then(Value::as_bool).unwrap_or(true),
                             "options": opts,
                         })
                     })
@@ -1470,9 +1545,9 @@ impl ManagedCodex {
                 return;
             }
         };
-        if let Some(pid) = parent_id {
-            draft.parent_id = Some(pid);
-        }
+        let turn_id = s(&params, "turnId");
+        draft.parent_id = parent_id.clone();
+        draft.turn_id = turn_id.clone();
         self.pending.lock().insert(
             request_id,
             PendingApproval {
@@ -1480,9 +1555,11 @@ impl ManagedCodex {
                 method: method.to_string(),
                 params,
                 event_id,
+                parent_id,
+                turn_id,
             },
         );
-        self.log.lock().upsert(draft, true);
+        self.publish_draft(draft);
         self.set_status("waiting");
         self.publish_status(
             if is_question {
@@ -1494,7 +1571,13 @@ impl ManagedCodex {
         );
     }
 
-    fn item_events(&self, item: &Value, turn_id: Option<&str>, done: bool) -> Vec<EventDraft> {
+    fn item_events(
+        &self,
+        item: &Value,
+        turn_id: Option<&str>,
+        done: bool,
+        child: Option<&str>,
+    ) -> Vec<EventDraft> {
         let ts = crate::util::now_rfc3339();
         let id = s(item, "id").unwrap_or_default();
         let eid = format!("cx-item-{id}");
@@ -1507,49 +1590,9 @@ impl ManagedCodex {
         };
         match item.get("type").and_then(|t| t.as_str()) {
             Some("userMessage") => {
-                let mut text: Vec<String> = Vec::new();
-                let mut image_items: Vec<Value> = Vec::new();
-                if let Some(arr) = item.get("content").and_then(|c| c.as_array()) {
-                    for x in arr {
-                        match x.get("type").and_then(|t| t.as_str()) {
-                            Some("text") => {
-                                if let Some(t) = s(x, "text") {
-                                    text.push(t);
-                                }
-                            }
-                            Some("image") => {
-                                if let Some(url) = s(x, "url") {
-                                    image_items.push(json!({ "kind": "url", "url": url }));
-                                }
-                            }
-                            Some("localImage") => {
-                                if let Some(path) = s(x, "path") {
-                                    image_items.push(json!({ "kind": "local", "path": path }));
-                                }
-                            }
-                            Some("skill") => {
-                                if let Some(n) = s(x, "name") {
-                                    text.push(format!("/{n}"));
-                                }
-                            }
-                            Some("mention") => {
-                                if let Some(n) = s(x, "name") {
-                                    text.push(format!("@{n}"));
-                                }
-                            }
-                            _ => {
-                                if let Some(t) = s(x, "text") {
-                                    text.push(t);
-                                }
-                            }
-                        }
-                    }
-                }
-                // Context Codex Desktop wraps around the request (mentioned files, IDE state)
-                // and injected records are not what the user typed.
-                let joined = text.join("\n");
-                let shown = super::rollout::user_display_text(&joined);
-                if shown.is_none() && image_items.is_empty() {
+                let (text, image_items, images) = super::user_content(&item["content"]);
+                let shown = super::rollout::user_display_text(&text);
+                if shown.is_none() && images == 0 {
                     return Vec::new();
                 }
                 push(EventDraft::new(
@@ -1558,18 +1601,22 @@ impl ManagedCodex {
                     ts,
                     json!({
                         "text": shown.unwrap_or_default(),
-                        "images": image_items.len(),
+                        "images": images,
                         "imageItems": image_items,
-                        "source": "phone"
+                        "source": if self.remote.is_some() { "unknown" } else { "phone" },
                     }),
                 ));
             }
             Some("agentMessage") => {
+                let text = s(item, "text").unwrap_or_default();
+                if text.trim().is_empty() {
+                    return out;
+                }
                 let mut d = EventDraft::new(
                     eid,
                     "assistant_message",
                     ts,
-                    json!({ "text": s(item, "text").unwrap_or_default(), "model": self.state.lock().model }),
+                    json!({ "text": text, "model": self.state.lock().model, "phase": item.get("phase") }),
                 );
                 d.streaming = !done;
                 push(d);
@@ -1632,12 +1679,7 @@ impl ManagedCodex {
                 }
             }
             Some("commandExecution") => {
-                let status = match item.get("status").and_then(|x| x.as_str()) {
-                    Some("completed") => "completed",
-                    Some("failed") => "failed",
-                    Some("declined") => "denied",
-                    _ => "running",
-                };
+                let status = super::tool_status(item, done);
                 let cmd = s(item, "command").unwrap_or_default();
                 let mut data = json!({
                     "callId": id, "name": "shell", "title": preview(cmd.lines().next().unwrap_or(""), 200).0,
@@ -1653,103 +1695,85 @@ impl ManagedCodex {
                     c.apply(&mut data);
                 }
                 push(EventDraft::new(&eid, "tool_call", &ts, data));
-                let streamed = self.output.lock().get(&id).cloned();
-                let text = s(item, "aggregatedOutput").or(streamed).unwrap_or_default();
-                if done || !text.is_empty() {
-                    let (p, truncated) = preview(&text, PREVIEW_LIMIT);
-                    let mut d = EventDraft::new(
+                let streamed = if done {
+                    self.output
+                        .lock()
+                        .remove(&(child.map(str::to_string), id.clone()))
+                } else {
+                    None
+                };
+                let aggregated = s(item, "aggregatedOutput");
+                if done || aggregated.is_some() {
+                    let text = aggregated
+                        .filter(|t| !t.is_empty())
+                        .or(streamed)
+                        .unwrap_or_default();
+                    let mut d = super::tool_result(
                         format!("res:{id}"),
-                        "tool_result",
+                        &id,
                         &ts,
-                        json!({
-                            "callId": id, "isError": status == "failed", "text": p, "truncated": truncated,
-                            "bytes": text.len(), "exitCode": item.get("exitCode"),
-                        }),
+                        &text,
+                        status == "failed",
                     );
+                    d.data["exitCode"] = item["exitCode"].clone();
                     d.streaming = !done;
-                    if truncated {
-                        d.payload = Some(text);
-                    }
                     push(d);
                 }
             }
             Some("fileChange") => {
-                let status = match item.get("status").and_then(|x| x.as_str()) {
-                    Some("completed") => "completed",
-                    Some("failed") => "failed",
-                    Some("declined") => "denied",
-                    _ => "running",
-                };
                 let changes = item
                     .get("changes")
-                    .and_then(|c| c.as_array())
-                    .cloned()
+                    .and_then(Value::as_array)
+                    .map(Vec::as_slice)
                     .unwrap_or_default();
-                let paths: Vec<String> = changes.iter().filter_map(|c| s(c, "path")).collect();
-                push(EventDraft::new(
-                    &eid,
-                    "tool_call",
+                for draft in super::file_change_events(
+                    eid,
+                    &id,
                     &ts,
-                    json!({
-                        "callId": id, "name": "apply_patch",
-                        "title": edit_title(&paths), "category": "edit",
-                        "input": { "files": paths },
-                        "files": paths.iter().map(|p| json!({ "path": p })).collect::<Vec<_>>(),
-                        "status": status,
-                    }),
-                ));
-                for (i, c) in changes.iter().enumerate() {
-                    let diff = s(c, "diff").unwrap_or_default();
-                    let (a, d) = diff_stats(&diff);
-                    let kind = match c
-                        .get("kind")
-                        .and_then(|k| k.get("type"))
-                        .and_then(|t| t.as_str())
+                    changes,
+                    super::tool_status(item, done),
+                ) {
+                    push(draft);
+                }
+                if done {
+                    if let Some(text) = self
+                        .output
+                        .lock()
+                        .remove(&(child.map(str::to_string), id.clone()))
                     {
-                        Some("add") => "add",
-                        Some("delete") => "delete",
-                        _ => "modify",
-                    };
-                    let (dp, trunc) = preview(&diff, 256 * 1024);
-                    push(EventDraft::new(
-                        format!("fc:{id}:{i}"),
-                        "file_change",
-                        &ts,
-                        json!({
-                            "callId": id, "path": s(c, "path"), "change": kind, "diff": dp,
-                            "additions": a, "deletions": d, "truncated": trunc,
-                        }),
-                    ));
+                        push(super::tool_result(
+                            format!("res:{id}"),
+                            &id,
+                            &ts,
+                            &text,
+                            super::tool_status(item, done) == "failed",
+                        ));
+                    }
                 }
             }
             Some("mcpToolCall") => {
-                let status = match item.get("status").and_then(|x| x.as_str()) {
-                    Some("completed") => "completed",
-                    Some("failed") => "failed",
-                    _ => "running",
-                };
-                let server = s(item, "server").unwrap_or_default();
-                let tool = s(item, "tool").unwrap_or_default();
-                push(EventDraft::new(
-                    &eid,
-                    "tool_call",
-                    &ts,
-                    json!({
-                        "callId": id, "name": format!("mcp__{server}__{tool}"), "title": format!("{server} · {tool}"),
-                        "category": "mcp", "input": item.get("arguments"), "status": status, "server": server, "tool": tool,
-                    }),
-                ));
+                let mut drafts = super::mcp_events(eid, format!("res:{id}"), &id, &ts, item, done);
                 if done {
-                    let text = mcp_result_text(item);
-                    let (p, truncated) = preview(&text, PREVIEW_LIMIT);
-                    push(EventDraft::new(
-                        format!("res:{id}"),
-                        "tool_result",
-                        &ts,
-                        json!({
-                            "callId": id, "isError": status == "failed", "text": p, "truncated": truncated, "bytes": text.len(),
-                        }),
-                    ));
+                    if let Some(progress) = self
+                        .output
+                        .lock()
+                        .remove(&(child.map(str::to_string), id.clone()))
+                    {
+                        if let Some(result) = drafts.last_mut() {
+                            if result.data["text"].as_str() == Some("") {
+                                *result = super::tool_result(
+                                    format!("res:{id}"),
+                                    &id,
+                                    &ts,
+                                    &progress,
+                                    result.data["isError"] == true,
+                                );
+                            }
+                        }
+                    }
+                }
+                for draft in drafts {
+                    push(draft);
                 }
             }
             Some("collabAgentToolCall") => {
@@ -1785,6 +1809,9 @@ impl ManagedCodex {
                     .unwrap_or_default();
                 let states = item.get("agentsStates").and_then(|s| s.as_object());
                 let spawn = tool == "spawnAgent";
+                if spawn && self.remote.is_none() {
+                    self.child_threads.lock().extend(receivers.iter().cloned());
+                }
                 for tid in receivers {
                     let st = states.and_then(|m| m.get(&tid));
                     let sa_status = match st.and_then(|v| s(v, "status")).as_deref() {
@@ -1857,6 +1884,9 @@ impl ManagedCodex {
                     Some("interrupted") => Some("interrupted"),
                     _ => None, // interacted: mail sent to it
                 };
+                if kind.as_deref() == Some("started") && self.remote.is_none() {
+                    self.child_threads.lock().insert(tid.clone());
+                }
                 let sa_id = format!("cx-sa-{tid}");
                 let existing = self.log.lock().get(&sa_id).cloned();
                 if existing.is_none() && kind.as_deref() != Some("started") {
@@ -1987,12 +2017,16 @@ impl ManagedCodex {
                 json!({ "subtype": "review", "text": format!("Review started: {}", s(item, "review").unwrap_or_default()) }),
             )),
             // The review's findings, written by the reviewer.
-            Some("exitedReviewMode") => push(EventDraft::new(
-                eid,
-                "assistant_message",
-                ts,
-                json!({ "text": s(item, "review").unwrap_or_default(), "model": self.state.lock().model }),
-            )),
+            Some("exitedReviewMode") => {
+                if let Some(text) = s(item, "review").filter(|s| done && !s.trim().is_empty()) {
+                    push(EventDraft::new(
+                        eid,
+                        "assistant_message",
+                        ts,
+                        json!({ "text": text, "model": self.state.lock().model }),
+                    ));
+                }
+            }
             Some("hookPrompt") => {
                 let text = item
                     .get("fragments")
@@ -2095,8 +2129,13 @@ impl ManagedCodex {
                     .get("turn")
                     .and_then(|t| s(t, "id"))
                     .or_else(|| s(&p, "turnId"));
+                self.finish_requests(completed_turn.as_deref(), Some(&sa_id));
+                self.after_request_resolved();
+                self.output
+                    .lock()
+                    .retain(|(owner, _), _| owner.as_deref() != Some(tid));
                 let mut log = self.log.lock();
-                Self::finish_pending_images(&mut log, completed_turn.as_deref(), Some(&sa_id));
+                Self::finish_streams(&mut log, completed_turn.as_deref(), Some(&sa_id));
                 log.update(&sa_id, true, |e| {
                     e.data["status"] = json!(mapped);
                 });
@@ -2120,27 +2159,33 @@ impl ManagedCodex {
                 draft.parent_id = Some(sa_id);
                 draft.turn_id = s(&p, "turnId");
                 draft.streaming = true;
+                super::redact_event(&mut draft);
                 log.upsert(draft, true);
             }
-            // Item ids are per-thread counters: a child's output delta would land on the
-            // parent's item of the same id. The child's completed item carries the output.
-            "item/commandExecution/outputDelta" => {}
             "item/started" | "item/completed" => {
                 if let Some(item) = p.get("item") {
                     let done = method == "item/completed";
                     let turn_id = s(&p, "turnId");
-                    let drafts = self.item_events(item, turn_id.as_deref(), done);
-                    let mut log = self.log.lock();
+                    let drafts = self.item_events(item, turn_id.as_deref(), done, Some(tid));
                     for mut d in drafts {
                         d.id = scope_child_id(&d.id, tid);
                         d.parent_id = match d.parent_id.take() {
                             None => Some(sa_id.clone()),
                             Some(p) => Some(scope_child_id(&p, tid)),
                         };
-                        log.upsert(d, true);
+                        if let Some(call_id) = d.data["callId"].as_str() {
+                            d.data["callId"] = json!(scope_child_id(call_id, tid));
+                        }
+                        self.publish_draft(d);
                     }
                 }
             }
+            "item/commandExecution/outputDelta"
+            | "item/fileChange/outputDelta"
+            | "item/mcpToolCall/progress" => {
+                self.output_delta(method, &p, Some(tid));
+            }
+            "serverRequest/resolved" => self.on_request_resolved(&p),
             _ => {}
         }
     }
@@ -2169,6 +2214,7 @@ impl ManagedCodex {
         let mut d = EventDraft::new(eid, kind, crate::util::now_rfc3339(), data);
         d.streaming = true;
         d.turn_id = turn_id;
+        super::redact_event(&mut d);
         log.upsert(d, true);
     }
 
@@ -2221,33 +2267,188 @@ impl ManagedCodex {
             self.state.lock().title = Some(title);
             self.system("Conversation title updated");
         }
+        if let Some(status) = thread.get("status") {
+            self.on_attached_status(status);
+        }
     }
 
-    fn finish_pending_images(log: &mut SessionLog, turn_id: Option<&str>, parent_id: Option<&str>) {
+    fn on_attached_status(&self, status: &Value) {
+        if self.remote.is_none() {
+            return;
+        }
+        let has_requests = !self.pending.lock().is_empty();
+        let current = self.state.lock();
+        let (state, row) = match status["type"].as_str() {
+            Some("active") => {
+                let flags: HashSet<_> = status["activeFlags"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .collect();
+                if flags.contains("waitingOnUserInput") {
+                    ("waiting", "waiting_input")
+                } else if flags.contains("waitingOnApproval") {
+                    ("waiting", "waiting_approval")
+                } else if has_requests {
+                    return;
+                } else {
+                    ("busy", "running")
+                }
+            }
+            Some("idle") if !has_requests && current.turn_id.is_none() => ("idle", "idle"),
+            Some("systemError") if !has_requests && current.turn_id.is_none() => ("idle", "error"),
+            _ => return,
+        };
+        if current.status != state {
+            drop(current);
+            self.set_status(state);
+            self.publish_status(row, None);
+        }
+    }
+
+    fn finish_streams(log: &mut SessionLog, turn_id: Option<&str>, parent_id: Option<&str>) {
         let Some(turn_id) = turn_id else { return };
         let pending: Vec<_> = log
             .iter()
             .filter(|e| {
                 e.turn_id.as_deref() == Some(turn_id)
                     && e.parent_id.as_deref() == parent_id
-                    && e.data["imageGenerationPending"] == true
+                    && e.streaming
             })
             .map(|e| e.id.clone())
             .collect();
         for id in pending {
             log.update(&id, true, |e| {
                 e.streaming = false;
-                e.data = json!({ "text": "Image generation ended without a result." });
+                if e.data["imageGenerationPending"] == true {
+                    e.data = json!({ "text": "Image generation ended without a result." });
+                }
             });
+        }
+    }
+
+    fn publish_draft(&self, mut draft: EventDraft) {
+        super::redact_event(&mut draft);
+        self.log.lock().upsert(draft, true);
+    }
+
+    fn output_delta(&self, method: &str, params: &Value, child: Option<&str>) {
+        let (Some(item_id), Some(text)) = (
+            s(params, "itemId"),
+            s(
+                params,
+                if method == "item/mcpToolCall/progress" {
+                    "message"
+                } else {
+                    "delta"
+                },
+            ),
+        ) else {
+            return;
+        };
+        let child = child.map(str::to_string);
+        let mut output = self.output.lock();
+        let buffer = output.entry((child.clone(), item_id.clone())).or_default();
+        let already_previewed = buffer.len() > PREVIEW_LIMIT;
+        if method == "item/mcpToolCall/progress"
+            && !buffer.is_empty()
+            && buffer.len() < 4 * 1024 * 1024
+        {
+            buffer.push('\n');
+        }
+        let remaining = (4 * 1024 * 1024usize).saturating_sub(buffer.len());
+        if remaining == 0 {
+            return;
+        }
+        let (text, _) = preview(&text, remaining);
+        buffer.push_str(&text);
+        if already_previewed {
+            return;
+        }
+        let id = format!("res:{item_id}");
+        let (id, call_id) = child.as_ref().map_or_else(
+            || (id.clone(), item_id.clone()),
+            |tid| (scope_child_id(&id, tid), scope_child_id(&item_id, tid)),
+        );
+        let mut draft =
+            super::tool_result(id, &call_id, &crate::util::now_rfc3339(), buffer, false);
+        drop(output);
+        draft.streaming = true;
+        draft.turn_id = s(params, "turnId");
+        draft.parent_id = child.map(|tid| format!("cx-sa-{tid}"));
+        self.publish_draft(draft);
+    }
+
+    fn on_request_resolved(&self, params: &Value) {
+        let Some(id) = params.get("requestId") else {
+            return;
+        };
+        let rid = format!(
+            "cx-{}",
+            id.as_str()
+                .map(str::to_string)
+                .unwrap_or_else(|| id.to_string())
+        );
+        if let Some(request) = self.pending.lock().remove(&rid) {
+            self.resolved.lock().insert(rid, "other".into());
+            self.log.lock().update(&request.event_id, true, |e| {
+                e.data["resolved"] = json!(true);
+                e.data["by"] = json!("other");
+            });
+        }
+        self.after_request_resolved();
+    }
+
+    fn after_request_resolved(&self) {
+        if !self.pending.lock().is_empty() {
+            return;
+        }
+        let mut state = self.state.lock();
+        if state.status == "waiting" {
+            let finished = state.turn_id.is_none() && state.finished_turn.is_some();
+            state.status = if finished { "idle" } else { "busy" };
+            state.last_active_at_ms = crate::util::now_ms();
+            drop(state);
+            self.publish_status(if finished { "idle" } else { "running" }, None);
+        }
+    }
+
+    fn finish_requests(&self, turn_id: Option<&str>, parent_id: Option<&str>) {
+        let mut pending = self.pending.lock();
+        let keys: Vec<_> = pending
+            .iter()
+            .filter(|(_, req)| {
+                req.parent_id.as_deref() == parent_id
+                    && (req.turn_id.is_none() || req.turn_id.as_deref() == turn_id)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        let mut resolved = self.resolved.lock();
+        let mut log = self.log.lock();
+        for key in keys {
+            if let Some(req) = pending.remove(&key) {
+                resolved.insert(key, "agent".into());
+                log.update(&req.event_id, true, |e| {
+                    e.data["resolved"] = json!(true);
+                    e.data["decision"] = json!("cancel");
+                    e.data["by"] = json!("agent");
+                });
+            }
         }
     }
 
     pub(crate) fn on_notification(&self, method: &str, p: Value) {
         let turn_id = s(&p, "turnId");
         match method {
+            "thread/status/changed" => self.on_attached_status(&p["status"]),
             "turn/started" => {
                 let tid = p.get("turn").and_then(|t| s(t, "id"));
-                self.state.lock().turn_id = tid;
+                {
+                    let mut st = self.state.lock();
+                    st.turn_id = tid;
+                    st.finished_turn = None;
+                }
                 self.set_status("busy");
                 self.publish_status("running", None);
             }
@@ -2257,8 +2458,32 @@ impl ManagedCodex {
                     .and_then(|t| s(t, "status"))
                     .unwrap_or_default();
                 let completed_turn = p.get("turn").and_then(|t| s(t, "id")).or(turn_id);
-                Self::finish_pending_images(&mut self.log.lock(), completed_turn.as_deref(), None);
-                self.state.lock().turn_id = None;
+                let active_turn = {
+                    let mut st = self.state.lock();
+                    if st.turn_id.is_some()
+                        && st.turn_id != completed_turn
+                        && st.review_turn != completed_turn
+                    {
+                        return;
+                    }
+                    st.review_turn = None;
+                    st.review_report = None;
+                    st.finished_turn = completed_turn.clone();
+                    st.turn_id.take()
+                };
+                self.finish_requests(completed_turn.as_deref(), None);
+                Self::finish_streams(&mut self.log.lock(), completed_turn.as_deref(), None);
+                if let Some(active) = active_turn
+                    .as_deref()
+                    .filter(|id| Some(*id) != completed_turn.as_deref())
+                {
+                    self.finish_requests(Some(active), None);
+                    Self::finish_streams(&mut self.log.lock(), Some(active), None);
+                }
+                self.output.lock().retain(|(child, _), _| child.is_some());
+                if !self.pending.lock().is_empty() {
+                    return;
+                }
                 self.set_status("idle");
                 self.publish_status(
                     match status.as_str() {
@@ -2266,16 +2491,87 @@ impl ManagedCodex {
                         "failed" => "error",
                         _ => "idle",
                     },
-                    None,
+                    p.pointer("/turn/error/message")
+                        .and_then(Value::as_str)
+                        .map(crate::redact::redact_text)
+                        .as_deref(),
                 );
             }
             "item/started" | "item/completed" => {
                 if let Some(item) = p.get("item") {
+                    match item["type"].as_str() {
+                        // Inline review may announce an internal turn id in turn/started,
+                        // then finish with the public review/start id.
+                        Some("enteredReviewMode") => {
+                            self.state.lock().review_turn = turn_id.clone()
+                        }
+                        Some("userMessage")
+                            if turn_id.is_some() && self.state.lock().review_turn == turn_id =>
+                        {
+                            return
+                        }
+                        _ => {}
+                    }
                     let done = method == "item/completed";
-                    let drafts = self.item_events(item, turn_id.as_deref(), done);
-                    let mut log = self.log.lock();
+                    let drafts = self.item_events(item, turn_id.as_deref(), done, None);
+                    if item["type"] == "exitedReviewMode" {
+                        if let Some(mut report) = drafts.into_iter().next() {
+                            super::redact_event(&mut report);
+                            let trimmed = report.data["text"]
+                                .as_str()
+                                .unwrap_or("")
+                                .trim()
+                                .to_string();
+                            let mut log = self.log.lock();
+                            let already_displayed = log.iter().any(|e| {
+                                e.kind == "assistant_message"
+                                    && e.turn_id == report.turn_id
+                                    && e.data["text"].as_str().map(str::trim)
+                                        == Some(trimmed.as_str())
+                            });
+                            if !already_displayed {
+                                let id = report.id.clone();
+                                let turn = report.turn_id.clone();
+                                log.upsert(report, true);
+                                drop(log);
+                                self.state.lock().review_report = Some((id, turn, trimmed));
+                            }
+                        }
+                        return;
+                    }
+                    if item["type"] == "agentMessage" {
+                        for mut d in drafts {
+                            super::redact_event(&mut d);
+                            let duplicate_review = {
+                                let st = self.state.lock();
+                                st.review_report.as_ref().and_then(
+                                    |(report_id, report_turn, report_text)| {
+                                        (report_turn == &d.turn_id
+                                            && d.data["text"].as_str().map(str::trim)
+                                                == Some(report_text.as_str()))
+                                        .then(|| report_id.clone())
+                                    },
+                                )
+                            };
+                            if let Some(report_id) = duplicate_review {
+                                let mut log = self.log.lock();
+                                if log.get(&d.id).is_none() {
+                                    if let Some(phase) =
+                                        d.data.get("phase").filter(|v| !v.is_null()).cloned()
+                                    {
+                                        log.update(&report_id, true, |e| {
+                                            e.data["phase"] = phase;
+                                        });
+                                    }
+                                    continue;
+                                }
+                            }
+                            self.log.lock().upsert(d, true);
+                        }
+                        return;
+                    }
                     for d in drafts {
-                        log.upsert(d, true);
+                        self.publish_draft(d);
                     }
                 }
             }
@@ -2297,16 +2593,27 @@ impl ManagedCodex {
                 );
                 d.streaming = true;
                 d.turn_id = turn_id;
+                super::redact_event(&mut d);
                 log.upsert(d, true);
             }
-            "item/commandExecution/outputDelta" => {
-                let (Some(item_id), Some(delta)) = (s(&p, "itemId"), s(&p, "delta")) else {
+            "item/commandExecution/outputDelta"
+            | "item/fileChange/outputDelta"
+            | "item/mcpToolCall/progress" => {
+                self.output_delta(method, &p, None);
+            }
+            "item/fileChange/patchUpdated" => {
+                let (Some(id), Some(changes)) = (s(&p, "itemId"), p["changes"].as_array()) else {
                     return;
                 };
-                let mut out = self.output.lock();
-                let buf = out.entry(item_id).or_default();
-                if buf.len() < 4 * 1024 * 1024 {
-                    buf.push_str(&delta);
+                for mut draft in super::file_change_events(
+                    format!("cx-item-{id}"),
+                    &id,
+                    &crate::util::now_rfc3339(),
+                    changes,
+                    "running",
+                ) {
+                    draft.turn_id = turn_id.clone();
+                    self.publish_draft(draft);
                 }
             }
             "turn/plan/updated" => {
@@ -2340,7 +2647,7 @@ impl ManagedCodex {
                         st.context_window = Some(w);
                     }
                 }
-                let d = EventDraft::new(
+                let mut d = EventDraft::new(
                     format!("usage:{}", turn_id.clone().unwrap_or_default()),
                     "usage",
                     crate::util::now_rfc3339(),
@@ -2350,7 +2657,8 @@ impl ManagedCodex {
                         "cacheWriteTokens": last.get("cacheWriteInputTokens"),
                     }),
                 );
-                self.log.lock().upsert(d, true);
+                d.turn_id = turn_id;
+                self.publish_draft(d);
             }
             "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
                 let (Some(item_id), Some(delta)) = (s(&p, "itemId"), s(&p, "delta")) else {
@@ -2399,8 +2707,9 @@ impl ManagedCodex {
                 );
                 let item = json!({ "type": "plan", "id": item_id, "text": text });
                 let mut log = self.log.lock();
-                for mut d in self.item_events(&item, turn_id.as_deref(), false) {
+                for mut d in self.item_events(&item, turn_id.as_deref(), false, None) {
                     d.streaming = true;
+                    super::redact_event(&mut d);
                     log.upsert(d, true);
                 }
             }
@@ -2478,22 +2787,7 @@ impl ManagedCodex {
                 self.state.lock().title = s(&p, "name").or(s(&p, "threadName"));
                 self.system("Conversation title updated");
             }
-            "serverRequest/resolved" => {
-                // Another client (or Codex itself) resolved a request.
-                let rid = p.get("requestId").map(|r| match r {
-                    Value::String(x) => format!("cx-{x}"),
-                    other => format!("cx-{other}"),
-                });
-                if let Some(rid) = rid {
-                    if let Some(pa) = self.pending.lock().remove(&rid) {
-                        self.resolved.lock().insert(rid, "other".into());
-                        self.log.lock().update(&pa.event_id, true, |e| {
-                            e.data["resolved"] = json!(true);
-                            e.data["by"] = json!("other");
-                        });
-                    }
-                }
-            }
+            "serverRequest/resolved" => self.on_request_resolved(&p),
             "error" => {
                 let msg = p
                     .get("error")
@@ -2618,6 +2912,7 @@ impl ManagedSession for ManagedCodex {
         text: &str,
         images: &[crate::agents::managed::ImageAttachment],
     ) -> ApiResult<()> {
+        let _send = self.send_lock.lock().await;
         if self.liveness() != Liveness::Live {
             return Err(ApiError::conflict("codex app-server has exited"));
         }
@@ -2836,21 +3131,38 @@ impl ManagedCodex {
             None => {
                 let mut params = json!({ "threadId": thread_id, "input": input });
                 let mode_sent = self.turn_overrides(&mut params);
-                if let Err(e) = self
+                let reply = self
                     .request("turn/start", params, Duration::from_secs(60))
-                    .await
-                {
-                    // The chosen mode was not applied: keep it for the next turn.
-                    if let Some(m) = mode_sent {
-                        let mut st = self.state.lock();
-                        st.next_mode.get_or_insert(m);
+                    .await;
+                match reply {
+                    Ok(reply) => self.on_turn_start_reply(&reply),
+                    Err(e) => {
+                        // The chosen mode was not applied: keep it for the next turn.
+                        if let Some(m) = mode_sent {
+                            let mut st = self.state.lock();
+                            st.next_mode.get_or_insert(m);
+                        }
+                        return Err(e);
                     }
-                    return Err(e);
                 }
-                self.set_status("busy");
             }
         }
         Ok(())
+    }
+
+    fn on_turn_start_reply(&self, reply: &Value) {
+        let Some(turn) = reply.get("turn").and_then(|t| s(t, "id")) else {
+            return;
+        };
+        let mut st = self.state.lock();
+        if st.finished_turn.as_ref() != Some(&turn)
+            && st.turn_id.is_none()
+            && st.liveness == Liveness::Live
+        {
+            st.turn_id = Some(turn);
+            st.status = "busy";
+            st.last_active_at_ms = crate::util::now_ms();
+        }
     }
 
     /// What the next `turn/start` carries besides its input: a model / effort / permission mode
@@ -2916,6 +3228,7 @@ impl ManagedCodex {
         answers: Option<Value>,
         by: &str,
     ) -> ApiResult<Value> {
+        let _response = self.response_lock.lock().await;
         let pending = {
             let mut p = self.pending.lock();
             match p.remove(request_id) {
@@ -3019,6 +3332,18 @@ impl ManagedCodex {
                         return Err(ApiError::validation(format!("unknown decision '{other}'")));
                     }
                 };
+                if pending.method == "item/commandExecution/requestApproval"
+                    && pending.params["availableDecisions"]
+                        .as_array()
+                        .is_some_and(|options| {
+                            !options.iter().any(|o| o.as_str() == Some(codex_decision))
+                        })
+                {
+                    self.pending.lock().insert(request_id.to_string(), pending);
+                    return Err(ApiError::validation(
+                        "Codex did not offer that approval decision",
+                    ));
+                }
                 json!({ "id": pending.rpc_id, "result": { "decision": codex_decision } })
             }
         };
@@ -3033,13 +3358,31 @@ impl ManagedCodex {
             }
             _ => None,
         };
-        self.write(&reply_msg).await?;
+        if let Err(err) = self.write(&reply_msg).await {
+            if let (Some(conn), Some(key)) = (&self.remote, rpc_id_key(&pending.rpc_id)) {
+                conn.verdicts.lock().remove(&key);
+            }
+            let mut requests = self.pending.lock();
+            let mut resolved = self.resolved.lock();
+            if self.state.lock().liveness == Liveness::Live
+                && resolved.get(request_id).is_some_and(|owner| owner == by)
+            {
+                resolved.remove(request_id);
+                requests.insert(request_id.to_string(), pending);
+            }
+            return Err(err);
+        }
         if let Some(rx) = verdict {
             // Codex Desktop may have answered at the same moment: the shim decides.
             if let Ok(Ok(false)) = tokio::time::timeout(Duration::from_secs(5), rx).await {
                 self.resolved
                     .lock()
                     .insert(request_id.to_string(), "desktop".into());
+                self.log.lock().update(&pending.event_id, true, |e| {
+                    e.data["resolved"] = json!(true);
+                    e.data["by"] = json!("desktop");
+                });
+                self.after_request_resolved();
                 return Err(ApiError::conflict(
                     "this request was already answered on the computer",
                 )
@@ -3056,10 +3399,7 @@ impl ManagedCodex {
                 }
             }
         });
-        if self.pending.lock().is_empty() {
-            self.set_status("busy");
-            self.publish_status("running", None);
-        }
+        self.after_request_resolved();
         Ok(json!({ "requestId": request_id, "decision": decision, "event": ev }))
     }
 
@@ -3171,7 +3511,7 @@ impl ManagedCodex {
                     short,
                 )
                 .await
-                .map(|_| self.set_status("busy"))
+                .map(|reply| self.on_turn_start_reply(&reply))
             }
             "goal" => {
                 let (method, params) = match args {
@@ -3566,6 +3906,108 @@ mod title_tests {
 
 #[cfg(test)]
 mod version_tests {
+    #[test]
+    fn inline_review_completes_under_the_public_review_turn_id() {
+        use super::*;
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let conn = CodexConn::new(tx, "desktop_app", PathBuf::from("."));
+        let log = Arc::new(Mutex::new(SessionLog::new("attached:review", None)));
+        let th = ManagedCodex::attached(
+            "attached:review".into(),
+            conn,
+            "review".into(),
+            PathBuf::from("."),
+            log.clone(),
+        );
+        th.on_turn_start_reply(&json!({"turn":{"id":"public-review"}}));
+        th.on_notification("item/completed", json!({"turnId":"public-review","item":{"id":"enter","type":"enteredReviewMode","review":"current changes"}}));
+        th.on_notification("turn/started", json!({"turn":{"id":"review-worker"}}));
+        th.on_notification("item/completed", json!({"turnId":"public-review","item":{"id":"synthetic-user","type":"userMessage","content":[{"type":"text","text":"Review the current code changes"}]}}));
+        th.on_notification("item/completed", json!({"turnId":"public-review","item":{"id":"report","type":"exitedReviewMode","review":"No findings."}}));
+        th.on_notification("item/completed", json!({"turnId":"public-review","item":{"id":"answer","type":"agentMessage","text":"No findings."}}));
+        th.on_notification(
+            "turn/completed",
+            json!({"turn":{"id":"public-review","status":"completed"}}),
+        );
+        assert_eq!(th.status(), "idle");
+        assert!(th.state.lock().turn_id.is_none());
+        let lg = log.lock();
+        assert!(lg.get("cx-item-synthetic-user").is_none());
+        assert_eq!(
+            lg.iter().filter(|e| e.kind == "assistant_message").count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn child_streams_and_cancelled_requests_do_not_overwrite_the_parent() {
+        use super::*;
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let conn = CodexConn::new(tx, "desktop_app", PathBuf::from("."));
+        let log = Arc::new(Mutex::new(SessionLog::new("attached:parent", None)));
+        let th = ManagedCodex::attached(
+            "attached:parent".into(),
+            conn,
+            "parent".into(),
+            PathBuf::from("."),
+            log.clone(),
+        );
+        let notify = |method: &str, params: Value| json!({"method": method, "params":params});
+
+        th.on_message(notify(
+            "turn/started",
+            json!({"threadId":"parent","turn":{"id":"p1"}}),
+        ))
+        .await;
+        th.on_message(notify(
+            "thread/started",
+            json!({"thread":{"id":"child","parentThreadId":"parent"}}),
+        ))
+        .await;
+        th.on_message(notify(
+            "item/commandExecution/outputDelta",
+            json!({"threadId":"parent","turnId":"p1","itemId":"same","delta":"parent output"}),
+        ))
+        .await;
+        th.on_message(notify(
+            "item/commandExecution/outputDelta",
+            json!({"threadId":"child","turnId":"c1","itemId":"same","delta":"child output"}),
+        ))
+        .await;
+        th.on_message(json!({"id":3,"method":"item/tool/requestUserInput","params":{"threadId":"child","turnId":"c1","questions":[]}})).await;
+        assert_eq!(th.status(), "waiting");
+        th.on_message(notify("item/completed", json!({"threadId":"child","turnId":"c1","item":{"id":"same","type":"commandExecution","status":"completed","command":"echo child"}}))).await;
+        th.on_message(notify(
+            "turn/completed",
+            json!({"threadId":"child","turn":{"id":"c1","status":"interrupted"}}),
+        ))
+        .await;
+        assert_eq!(th.status(), "busy");
+        assert_eq!(th.state.lock().turn_id.as_deref(), Some("p1"));
+        assert!(th.pending.lock().is_empty());
+        {
+            let lg = log.lock();
+            let parent = lg.get("res:same").unwrap();
+            let child = lg.get("res:same@child").unwrap();
+            assert_eq!(parent.data["text"], "parent output");
+            assert!(parent.streaming);
+            assert_eq!(child.data["text"], "child output");
+            assert_eq!(child.data["callId"], "same@child");
+            assert_eq!(child.parent_id.as_deref(), Some("cx-sa-child"));
+            assert!(!child.streaming);
+            assert_eq!(lg.get("req:cx-3").unwrap().data["decision"], "cancel");
+        }
+        th.on_message(notify(
+            "turn/completed",
+            json!({"threadId":"parent","turn":{"id":"p1","status":"completed"}}),
+        ))
+        .await;
+        th.on_turn_start_reply(&json!({"turn":{"id":"p1"}}));
+        assert_eq!(th.status(), "idle");
+        assert!(!log.lock().get("res:same").unwrap().streaming);
+    }
+
     #[test]
     fn versions_compare_numerically() {
         assert_eq!(

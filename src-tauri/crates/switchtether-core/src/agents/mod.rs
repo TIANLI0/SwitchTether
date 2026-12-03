@@ -1527,42 +1527,73 @@ impl AgentHub {
         let deadline = Instant::now() + budget;
         let folded_files = folded.clone();
         let (mut out, mut partial) = tokio::task::spawn_blocking(move || {
+            use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
             let folded = folded_files;
-            let mut out = Vec::new();
-            let mut partial = false;
-            for (s, path) in targets {
-                if Instant::now() > deadline {
-                    partial = true;
-                    break;
-                }
-                let parser: Box<dyn LineParser> = match s.agent.as_str() {
-                    "claude_code" => Box::new(ClaudeParser::new()),
-                    "codex" => Box::new(CodexParser::new()),
-                    "agy" => Box::new(agy::transcript::AgyParser::new()),
-                    _ => Box::new(DshParser::new()),
-                };
-                let Ok(lines) = search::file_lines(&path) else {
-                    continue;
-                };
-                let mut timed_out = false;
-                let hit = search::search_lines(lines, parser, &folded, deadline, &mut timed_out);
-                partial |= timed_out;
-                if let Some(h) = hit {
-                    out.push(search::SearchResult {
-                        session_id: s.id,
-                        agent: s.agent,
-                        title: s.title,
-                        cwd: s.cwd,
-                        time_ms: s.last_active_at_ms,
-                        snippet: h.snippet,
-                        match_count: h.count,
+            let total = targets.len();
+            let workers = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(2)
+                .clamp(1, 4)
+                .min(total.max(1));
+            let next_idx = AtomicUsize::new(0);
+            let found_count = AtomicUsize::new(0);
+            let partial_flag = AtomicBool::new(false);
+            let results: Mutex<Vec<(usize, search::SearchResult)>> = Mutex::new(Vec::new());
+
+            std::thread::scope(|scope| {
+                for _ in 0..workers {
+                    scope.spawn(|| loop {
+                        if Instant::now() > deadline {
+                            partial_flag.store(true, Ordering::Relaxed);
+                            break;
+                        }
+                        if found_count.load(Ordering::Relaxed) >= limit {
+                            break;
+                        }
+                        let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                        if idx >= total {
+                            break;
+                        }
+                        let (s, path) = &targets[idx];
+                        let parser: Box<dyn LineParser> = match s.agent.as_str() {
+                            "claude_code" => Box::new(ClaudeParser::new()),
+                            "codex" => Box::new(CodexParser::new()),
+                            "agy" => Box::new(agy::transcript::AgyParser::new()),
+                            _ => Box::new(DshParser::new()),
+                        };
+                        let Ok(lines) = search::file_lines(path) else {
+                            continue;
+                        };
+                        let mut timed_out = false;
+                        let hit =
+                            search::search_lines(lines, parser, &folded, deadline, &mut timed_out);
+                        if timed_out {
+                            partial_flag.store(true, Ordering::Relaxed);
+                        }
+                        if let Some(h) = hit {
+                            found_count.fetch_add(1, Ordering::Relaxed);
+                            results.lock().push((
+                                idx,
+                                search::SearchResult {
+                                    session_id: s.id.clone(),
+                                    agent: s.agent.clone(),
+                                    title: s.title.clone(),
+                                    cwd: s.cwd.clone(),
+                                    time_ms: s.last_active_at_ms,
+                                    snippet: h.snippet,
+                                    match_count: h.count,
+                                },
+                            ));
+                        }
                     });
-                    if out.len() >= limit {
-                        break;
-                    }
                 }
-            }
-            (out, partial)
+            });
+
+            let mut collected = results.into_inner();
+            collected.sort_by_key(|(idx, _)| *idx);
+            collected.truncate(limit);
+            let out: Vec<search::SearchResult> = collected.into_iter().map(|(_, r)| r).collect();
+            (out, partial_flag.load(Ordering::Relaxed))
         })
         .await
         .unwrap_or_default();
