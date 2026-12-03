@@ -13,7 +13,9 @@ use std::time::Duration;
 use futures::{SinkExt, StreamExt};
 use parking_lot::Mutex;
 use serde::Serialize;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{
+    AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt,
+};
 use tokio_util::sync::CancellationToken;
 
 use crate::identity::ServerIdentity;
@@ -210,6 +212,24 @@ where
     ours
 }
 
+/// Read one `\n`-terminated line from a buffered control stream (never used where raw bytes follow).
+async fn read_line_buffered<S: AsyncBufRead + Unpin + ?Sized>(s: &mut S) -> anyhow::Result<String> {
+    let mut out = Vec::with_capacity(64);
+    let mut limited = s.take((MAX_LINE + 1) as u64);
+    let n = limited.read_until(b'\n', &mut out).await?;
+    anyhow::ensure!(n > 0, "relay closed the connection");
+    if out.last() != Some(&b'\n') {
+        anyhow::ensure!(out.len() <= MAX_LINE, "relay line too long");
+        anyhow::bail!("relay closed the connection");
+    }
+    out.pop(); // '\n'
+    if out.last() == Some(&b'\r') {
+        out.pop();
+    }
+    anyhow::ensure!(out.len() <= MAX_LINE, "relay line too long");
+    Ok(String::from_utf8(out)?)
+}
+
 /// Read one `\n`-terminated line without reading past it (raw bytes follow).
 async fn read_line<S: AsyncRead + Unpin + ?Sized>(s: &mut S) -> anyhow::Result<String> {
     let mut out = Vec::with_capacity(64);
@@ -304,13 +324,15 @@ async fn control_on(
         st.error = None;
     }
     log::info!("[relay] connected to {}", cfg.url);
-    // Lines are read by their own task: `read_line` is not cancel-safe, and the loop below also
-    // wakes for its own pings.
-    let (mut rd, mut s) = tokio::io::split(s);
+    // Lines are read by their own task: `read_line_buffered` is not cancel-safe, and the loop
+    // below also wakes for its own pings. Control connections only ever carry lines, so buffering
+    // avoids one-byte syscalls per character.
+    let (rd, mut s) = tokio::io::split(s);
+    let mut rd = tokio::io::BufReader::with_capacity(4096, rd);
     let (line_tx, mut lines) = tokio::sync::mpsc::channel::<anyhow::Result<String>>(16);
     let reader = tokio::spawn(async move {
         loop {
-            let l = read_line(&mut rd).await;
+            let l = read_line_buffered(&mut rd).await;
             let end = l.is_err();
             if line_tx.send(l).await.is_err() || end {
                 break;

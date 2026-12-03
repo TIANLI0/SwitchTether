@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get};
 use axum::{Json, Router};
@@ -124,24 +124,46 @@ fn audit_detail(lease: &Lease) -> String {
     )
 }
 
+#[derive(Deserialize)]
+struct TunnelQuery {
+    window: Option<usize>,
+}
+
 async fn tunnel(
     State(ctx): State<Arc<ApiContext>>,
     dev: AuthDevice,
     Path(id): Path<String>,
+    Query(q): Query<TunnelQuery>,
     ws: WebSocketUpgrade,
 ) -> Response {
     let Some(lease) = ctx.forwards.get(dev.id(), &id) else {
         return ApiError::not_found("unknown or expired forward").into_response();
     };
-    ws.max_message_size(forward::MAX_DATA + 64)
-        .on_upgrade(move |socket| run_tunnel(ctx, dev, lease, socket))
+    let window = forward::clamp_window(q.window);
+    let mut resp = ws
+        .max_message_size(forward::MAX_DATA + 64)
+        .on_upgrade(move |socket| run_tunnel(ctx, dev, lease, window, socket));
+    if let Ok(v) = axum::http::HeaderValue::from_str(&window.to_string()) {
+        resp.headers_mut()
+            .insert(axum::http::HeaderName::from_static("x-forward-window"), v);
+    }
+    resp
 }
 
-async fn run_tunnel(ctx: Arc<ApiContext>, dev: AuthDevice, lease: Arc<Lease>, socket: WebSocket) {
+const FORWARD_PING_INTERVAL: Duration = Duration::from_secs(30);
+const MAX_WRITER_BATCH: usize = 16;
+
+async fn run_tunnel(
+    ctx: Arc<ApiContext>,
+    dev: AuthDevice,
+    lease: Arc<Lease>,
+    window: usize,
+    socket: WebSocket,
+) {
     let cancel = lease.take_tunnel();
     let (mut sink, mut stream) = socket.split();
-    let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>(256);
-    let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(256);
+    let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>(512);
+    let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(512);
     let (close_tx, mut close_rx) = mpsc::channel::<(u16, &'static str)>(1);
 
     // Phone → mux. Pings are answered by axum; text frames are not part of the protocol.
@@ -157,13 +179,41 @@ async fn run_tunnel(ctx: Arc<ApiContext>, dev: AuthDevice, lease: Arc<Lease>, so
             }
         }
     });
-    // Mux → phone, then the close frame (with a code when the desktop ended the tunnel).
+    // Mux → phone, batching already-queued frames into a single flush for higher TCP/TLS
+    // throughput, plus periodic WebSocket pings so idle tunnels survive NAT/relay timeouts.
     let writer = tokio::spawn(async move {
         let mut open = true;
+        let mut ping = tokio::time::interval_at(
+            tokio::time::Instant::now() + FORWARD_PING_INTERVAL,
+            FORWARD_PING_INTERVAL,
+        );
+        ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
+                _ = ping.tick() => {
+                    if sink.send(Message::Ping(Vec::new())).await.is_err() {
+                        return;
+                    }
+                }
                 frame = out_rx.recv(), if open => match frame {
-                    Some(f) => if sink.send(Message::Binary(f)).await.is_err() { return },
+                    Some(f) => {
+                        if sink.feed(Message::Binary(f)).await.is_err() {
+                            return;
+                        }
+                        for _ in 1..MAX_WRITER_BATCH {
+                            match out_rx.try_recv() {
+                                Ok(next) => {
+                                    if sink.feed(Message::Binary(next)).await.is_err() {
+                                        return;
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        if sink.flush().await.is_err() {
+                            return;
+                        }
+                    }
                     None => open = false,
                 },
                 close = close_rx.recv() => {
@@ -177,7 +227,7 @@ async fn run_tunnel(ctx: Arc<ApiContext>, dev: AuthDevice, lease: Arc<Lease>, so
 
     let peer_cancel = dev.peer.cancel.clone();
     let end = tokio::select! {
-        end = forward::serve_tunnel(lease.clone(), in_rx, out_tx, cancel.clone()) => end,
+        end = forward::serve_tunnel_with_window(lease.clone(), in_rx, out_tx, cancel.clone(), window) => end,
         _ = peer_cancel.cancelled() => TunnelEnd::Cancelled,
     };
     let close = match end {

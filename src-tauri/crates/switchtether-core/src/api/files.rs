@@ -254,7 +254,7 @@ async fn download(
                 return ApiError::internal("seek", "failed").into_response();
             }
             let len = end - start + 1;
-            let stream = tokio_util::io::ReaderStream::new(f.take(len));
+            let stream = tokio_util::io::ReaderStream::with_capacity(f.take(len), 64 * 1024);
             Response::builder()
                 .status(StatusCode::PARTIAL_CONTENT)
                 .header(header::CONTENT_TYPE, "application/octet-stream")
@@ -270,7 +270,9 @@ async fn download(
             .header(header::CONTENT_LENGTH, size)
             .header(header::ACCEPT_RANGES, "bytes")
             .header(header::CONTENT_DISPOSITION, disposition)
-            .body(Body::from_stream(tokio_util::io::ReaderStream::new(file)))
+            .body(Body::from_stream(
+                tokio_util::io::ReaderStream::with_capacity(file, 64 * 1024),
+            ))
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
     }
 }

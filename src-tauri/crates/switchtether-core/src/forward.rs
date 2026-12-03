@@ -36,9 +36,18 @@ pub const MAX_LEASES_PER_DEVICE: usize = 8;
 pub const MAX_STREAMS: usize = 128;
 /// Bytes each side may send on a stream before the peer returns credit with `WINDOW`.
 pub const INITIAL_WINDOW: usize = 256 * 1024;
+/// Upper bound for a client-negotiated per-stream window (`?window=`), for high-BDP TCP/relay links.
+pub const MAX_WINDOW: usize = 4 * 1024 * 1024;
 /// Largest `DATA` payload.
 pub const MAX_DATA: usize = 32 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Clamp a client-requested per-stream flow-control window to `[INITIAL_WINDOW, MAX_WINDOW]`.
+pub fn clamp_window(requested: Option<usize>) -> usize {
+    requested
+        .unwrap_or(INITIAL_WINDOW)
+        .clamp(INITIAL_WINDOW, MAX_WINDOW)
+}
 
 /// Mux frame types (first byte of every binary message).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -331,9 +340,20 @@ struct StreamHandle {
 /// disconnects, `cancel` fires, or the phone violates the protocol.
 pub async fn serve_tunnel(
     lease: Arc<Lease>,
+    incoming: mpsc::Receiver<Vec<u8>>,
+    outgoing: mpsc::Sender<Vec<u8>>,
+    cancel: CancellationToken,
+) -> TunnelEnd {
+    serve_tunnel_with_window(lease, incoming, outgoing, cancel, INITIAL_WINDOW).await
+}
+
+/// Same as [`serve_tunnel`], with a negotiated per-stream flow-control window.
+pub async fn serve_tunnel_with_window(
+    lease: Arc<Lease>,
     mut incoming: mpsc::Receiver<Vec<u8>>,
     outgoing: mpsc::Sender<Vec<u8>>,
     cancel: CancellationToken,
+    window: usize,
 ) -> TunnelEnd {
     serve_tunnel_to(
         lease,
@@ -341,6 +361,7 @@ pub async fn serve_tunnel(
         &mut incoming,
         outgoing,
         cancel,
+        clamp_window(Some(window)),
     )
     .await
 }
@@ -358,6 +379,7 @@ async fn serve_tunnel_to(
     incoming: &mut mpsc::Receiver<Vec<u8>>,
     outgoing: mpsc::Sender<Vec<u8>>,
     cancel: CancellationToken,
+    window: usize,
 ) -> TunnelEnd {
     let mut streams: HashMap<u32, StreamHandle> = HashMap::new();
     let (done_tx, mut done_rx) = mpsc::unbounded_channel::<u32>();
@@ -389,7 +411,7 @@ async fn serve_tunnel_to(
                             continue;
                         }
                         let (tx, rx) = mpsc::unbounded_channel();
-                        let credit = Arc::new(Semaphore::new(INITIAL_WINDOW));
+                        let credit = Arc::new(Semaphore::new(window));
                         let queued = Arc::new(AtomicUsize::new(0));
                         let task = tokio::spawn(run_stream(
                             lease.clone(),
@@ -398,6 +420,7 @@ async fn serve_tunnel_to(
                             rx,
                             credit.clone(),
                             queued.clone(),
+                            window,
                             outgoing.clone(),
                             done_tx.clone(),
                         ));
@@ -412,11 +435,11 @@ async fn serve_tunnel_to(
                         let over = {
                             let Some(s) = streams.get(&id) else { continue };
                             let after = s.queued.fetch_add(payload.len(), Ordering::AcqRel) + payload.len();
-                            if after <= INITIAL_WINDOW {
+                            if after <= window {
                                 lease.bytes_up.fetch_add(payload.len() as u64, Ordering::Relaxed);
                                 let _ = s.tx.send(Inbound::Data(payload.to_vec()));
                             }
-                            after > INITIAL_WINDOW
+                            after > window
                         };
                         if over {
                             close_stream(&mut streams, &lease, id);
@@ -435,8 +458,8 @@ async fn serve_tunnel_to(
                             break TunnelEnd::Protocol;
                         }
                         let inc = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
-                        // Never more outstanding credit than the initial window.
-                        let room = INITIAL_WINDOW.saturating_sub(s.credit.available_permits());
+                        // Never more outstanding credit than the negotiated window.
+                        let room = window.saturating_sub(s.credit.available_permits());
                         s.credit.add_permits(inc.min(room));
                     }
                     FrameType::Opened => break TunnelEnd::Protocol,
@@ -486,6 +509,7 @@ async fn run_stream(
     mut rx: mpsc::UnboundedReceiver<Inbound>,
     credit: Arc<Semaphore>,
     queued: Arc<AtomicUsize>,
+    window: usize,
     out: mpsc::Sender<Vec<u8>>,
     done: mpsc::UnboundedSender<u32>,
 ) {
@@ -500,22 +524,35 @@ async fn run_stream(
     }
     let (mut rd, mut wr) = sock.into_split();
     let out_w = out.clone();
+    let window_flush_threshold = (window / 4).max(MAX_DATA);
     let writer = async move {
+        let mut pending_window: usize = 0;
         while let Some(m) = rx.recv().await {
             match m {
                 Inbound::Data(bytes) => {
                     wr.write_all(&bytes).await?;
                     queued.fetch_sub(bytes.len(), Ordering::AcqRel);
-                    let inc = (bytes.len() as u32).to_be_bytes();
-                    if out_w
-                        .send(encode(FrameType::Window, id, &inc))
-                        .await
-                        .is_err()
-                    {
-                        break;
+                    pending_window += bytes.len();
+                    // Coalesce consecutive queued chunks into fewer WINDOW frames during bulk
+                    // uploads, while flushing immediately whenever the queue drains so small
+                    // interactive exchanges never stall waiting for credit.
+                    if pending_window >= window_flush_threshold || rx.is_empty() {
+                        let inc = (pending_window as u32).to_be_bytes();
+                        pending_window = 0;
+                        if out_w
+                            .send(encode(FrameType::Window, id, &inc))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
                     }
                 }
                 Inbound::Fin => {
+                    if pending_window > 0 {
+                        let inc = (pending_window as u32).to_be_bytes();
+                        let _ = out_w.send(encode(FrameType::Window, id, &inc)).await;
+                    }
                     let _ = wr.shutdown().await;
                     // Keep draining nothing: a FIN is final for this direction.
                     break;
@@ -1126,7 +1163,7 @@ mod tests {
         let cancel = lease.take_tunnel();
         let l = lease.clone();
         let task = tokio::spawn(async move {
-            serve_tunnel_to(l, targets, &mut incoming, outgoing, cancel).await
+            serve_tunnel_to(l, targets, &mut incoming, outgoing, cancel, INITIAL_WINDOW).await
         });
         (
             Phone {
@@ -1318,5 +1355,14 @@ mod tests {
             }
         }
         assert!(!excluded.iter().any(|p| p.port == port));
+    }
+
+    #[test]
+    fn clamp_window_enforces_bounds() {
+        assert_eq!(clamp_window(None), INITIAL_WINDOW);
+        assert_eq!(clamp_window(Some(0)), INITIAL_WINDOW);
+        assert_eq!(clamp_window(Some(1024)), INITIAL_WINDOW);
+        assert_eq!(clamp_window(Some(1024 * 1024)), 1024 * 1024);
+        assert_eq!(clamp_window(Some(MAX_WINDOW * 10)), MAX_WINDOW);
     }
 }

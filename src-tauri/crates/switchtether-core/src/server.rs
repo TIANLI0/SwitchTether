@@ -416,12 +416,16 @@ async fn serve_connection<S>(
         .http1()
         .timer(TokioTimer::new())
         .header_read_timeout(Duration::from_secs(30))
-        .keep_alive(true);
+        .keep_alive(true)
+        .writev(true);
     builder
         .http2()
         .timer(TokioTimer::new())
         .keep_alive_interval(Some(Duration::from_secs(60)))
         .keep_alive_timeout(Duration::from_secs(20))
+        .initial_stream_window_size(Some(1024 * 1024))
+        .initial_connection_window_size(Some(4 * 1024 * 1024))
+        .max_frame_size(Some(64 * 1024))
         .adaptive_window(true)
         .max_concurrent_streams(64);
     let conn = builder.serve_connection_with_upgrades(TokioIo::new(tls), hyper_svc);

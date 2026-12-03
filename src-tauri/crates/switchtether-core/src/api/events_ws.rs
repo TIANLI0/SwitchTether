@@ -1,5 +1,6 @@
 //! `GET /v1/events` WebSocket: replay + live event stream.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -8,6 +9,7 @@ use axum::extract::{Query, State};
 use axum::response::Response;
 use axum::routing::get;
 use axum::Router;
+use futures::SinkExt;
 use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::broadcast::error::RecvError;
@@ -54,6 +56,145 @@ struct EventsQuery {
 
 /// Most streaming events one socket remembers the text of (a few run at once in practice).
 const MAX_DELTA_EVENTS: usize = 64;
+const MAX_SUBSCRIBED_SESSIONS: usize = 64;
+const MAX_SUBSCRIBED_TOPICS: usize = 32;
+const REPLAY_FLUSH_BATCH: usize = 32;
+
+/// Optional per-socket event filter negotiated with `{"type":"subscribe", ...}`.
+///
+/// Default (no `subscribe` sent): deliver every event, matching the v1 baseline.
+#[derive(Default, Debug, Clone)]
+pub struct EventSubscription {
+    pub session_ids: Option<HashSet<String>>,
+    /// When set, `streaming: true` `session.event` frames are delivered only for these sessions,
+    /// while final (`streaming: false`) frames still arrive for all sessions so notifications and
+    /// live status stay lossless.
+    pub stream_session_ids: Option<HashSet<String>>,
+    pub topics: Option<HashSet<String>>,
+    pub main_scope_only: bool,
+}
+
+impl EventSubscription {
+    pub fn apply(&mut self, msg: &serde_json::Value) {
+        if let Some(v) = msg.get("sessionIds") {
+            if v.is_null() {
+                self.session_ids = None;
+            } else if let Some(arr) = v.as_array() {
+                let set = arr
+                    .iter()
+                    .filter_map(|x| x.as_str())
+                    .filter(|s| !s.is_empty() && s.len() <= 128)
+                    .take(MAX_SUBSCRIBED_SESSIONS)
+                    .map(str::to_string)
+                    .collect();
+                self.session_ids = Some(set);
+            }
+        }
+        if let Some(v) = msg.get("streamSessionIds") {
+            if v.is_null() {
+                self.stream_session_ids = None;
+            } else if let Some(arr) = v.as_array() {
+                let set = arr
+                    .iter()
+                    .filter_map(|x| x.as_str())
+                    .filter(|s| !s.is_empty() && s.len() <= 128)
+                    .take(MAX_SUBSCRIBED_SESSIONS)
+                    .map(str::to_string)
+                    .collect();
+                self.stream_session_ids = Some(set);
+            }
+        }
+        if let Some(v) = msg.get("topics") {
+            if v.is_null() {
+                self.topics = None;
+            } else if let Some(arr) = v.as_array() {
+                let set = arr
+                    .iter()
+                    .filter_map(|x| x.as_str())
+                    .filter(|s| !s.is_empty() && s.len() <= 64)
+                    .take(MAX_SUBSCRIBED_TOPICS)
+                    .map(str::to_string)
+                    .collect();
+                self.topics = Some(set);
+            }
+        }
+        if let Some(scope) = msg.get("scope").and_then(|v| v.as_str()) {
+            match scope {
+                "main" => self.main_scope_only = true,
+                "all" => self.main_scope_only = false,
+                _ => {}
+            }
+        }
+    }
+
+    pub fn matches(&self, frame: &crate::events::EventFrame) -> bool {
+        // Security/lifecycle signals are never filtered out.
+        if matches!(frame.topic.as_str(), "device.revoked" | "server.shutdown") {
+            return true;
+        }
+        if let Some(topics) = &self.topics {
+            if !topics.contains(&frame.topic) {
+                return false;
+            }
+        }
+        if frame.topic == "session.event" {
+            let sid = frame.data["sessionId"].as_str().unwrap_or("");
+            if let Some(sessions) = &self.session_ids {
+                if !sessions.contains(sid) {
+                    return false;
+                }
+            }
+            if let Some(stream_sessions) = &self.stream_session_ids {
+                if frame.data["streaming"].as_bool() == Some(true) && !stream_sessions.contains(sid)
+                {
+                    return false;
+                }
+            }
+            if self.main_scope_only {
+                let has_parent = frame
+                    .data
+                    .get("parentId")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| !s.is_empty());
+                if has_parent {
+                    let kind = frame.data["kind"].as_str().unwrap_or("");
+                    if !matches!(
+                        kind,
+                        "subagent" | "approval_request" | "approval_resolved" | "question"
+                    ) {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    fn ack_json(&self) -> serde_json::Value {
+        let session_ids = self.session_ids.as_ref().map(|s| {
+            let mut v: Vec<&str> = s.iter().map(String::as_str).collect();
+            v.sort_unstable();
+            v
+        });
+        let stream_session_ids = self.stream_session_ids.as_ref().map(|s| {
+            let mut v: Vec<&str> = s.iter().map(String::as_str).collect();
+            v.sort_unstable();
+            v
+        });
+        let topics = self.topics.as_ref().map(|t| {
+            let mut v: Vec<&str> = t.iter().map(String::as_str).collect();
+            v.sort_unstable();
+            v
+        });
+        json!({
+            "type": "subscribed",
+            "sessionIds": session_ids,
+            "streamSessionIds": stream_session_ids,
+            "topics": topics,
+            "scope": if self.main_scope_only { "main" } else { "all" },
+        })
+    }
+}
 
 /// Per-socket encoder of streaming `session.event` frames as text deltas (docs/PROTOCOL.md §6).
 ///
@@ -66,7 +207,8 @@ const MAX_DELTA_EVENTS: usize = 64;
 /// carries the full text, so a client that cannot apply a delta is corrected at the end.
 #[derive(Default)]
 pub struct TextDeltaEncoder {
-    last: std::collections::HashMap<String, String>,
+    last: HashMap<String, (String, u64)>,
+    clock: u64,
 }
 
 impl TextDeltaEncoder {
@@ -85,9 +227,18 @@ impl TextDeltaEncoder {
             }
         };
         if self.last.len() >= MAX_DELTA_EVENTS && !self.last.contains_key(id) {
-            self.last.clear();
+            if let Some(oldest_key) = self
+                .last
+                .iter()
+                .min_by_key(|(_, (_, tick))| *tick)
+                .map(|(k, _)| k.clone())
+            {
+                self.last.remove(&oldest_key);
+            }
         }
-        let prev = self.last.insert(id.to_string(), text.to_string())?;
+        self.clock = self.clock.wrapping_add(1);
+        let tick = self.clock;
+        let (prev, _) = self.last.insert(id.to_string(), (text.to_string(), tick))?;
         if prev.is_empty() || !text.starts_with(prev.as_str()) {
             return None;
         }
@@ -125,15 +276,22 @@ async fn send_json(socket: &mut WebSocket, v: &impl serde::Serialize) -> bool {
     }
 }
 
+fn encode_frame_text(
+    frame: &crate::events::EventFrame,
+    deltas: &mut Option<TextDeltaEncoder>,
+) -> String {
+    deltas
+        .as_mut()
+        .and_then(|d| d.encode(frame))
+        .unwrap_or_else(|| frame.to_json().to_owned())
+}
+
 async fn send_frame(
     socket: &mut WebSocket,
     frame: &crate::events::EventFrame,
     deltas: &mut Option<TextDeltaEncoder>,
 ) -> bool {
-    let text = deltas
-        .as_mut()
-        .and_then(|d| d.encode(frame))
-        .unwrap_or_else(|| frame.to_json().to_owned());
+    let text = encode_frame_text(frame, deltas);
     socket.send(Message::Text(text)).await.is_ok()
 }
 
@@ -155,13 +313,27 @@ async fn run(ctx: Arc<ApiContext>, dev: AuthDevice, q: EventsQuery, mut socket: 
     let mut rx = ctx.events.subscribe();
     let mut last_sent = q.since;
     let mut deltas = (q.text_delta.as_deref() == Some("1")).then(TextDeltaEncoder::default);
+    let mut subscription = EventSubscription::default();
     match ctx.events.replay(q.since, q.epoch.as_deref()) {
         Replay::Events(evs) => {
+            // Batch-feed replayed frames and flush periodically for fast TCP/TLS catch-up.
+            let mut buffered = 0usize;
             for ev in evs.iter().filter(|e| e.visible_to(&device_id)) {
-                if !send_frame(&mut socket, ev.as_ref(), &mut deltas).await {
+                let text = encode_frame_text(ev.as_ref(), &mut deltas);
+                if socket.feed(Message::Text(text)).await.is_err() {
                     return;
                 }
+                buffered += 1;
+                if buffered >= REPLAY_FLUSH_BATCH {
+                    if socket.flush().await.is_err() {
+                        return;
+                    }
+                    buffered = 0;
+                }
                 last_sent = ev.seq;
+            }
+            if buffered > 0 && socket.flush().await.is_err() {
+                return;
             }
             if evs.is_empty() && q.epoch.is_none() {
                 last_sent = ctx.events.head_seq();
@@ -216,10 +388,13 @@ async fn run(ctx: Arc<ApiContext>, dev: AuthDevice, q: EventsQuery, mut socket: 
                     if ev.seq <= last_sent || !ev.visible_to(&device_id) {
                         continue;
                     }
+                    last_sent = ev.seq;
+                    if !subscription.matches(ev.as_ref()) {
+                        continue;
+                    }
                     if !send_frame(&mut socket, ev.as_ref(), &mut deltas).await {
                         return;
                     }
-                    last_sent = ev.seq;
                 }
                 Err(RecvError::Lagged(_)) => {
                     // The client fell behind the broadcast buffer: tell it to resync.
@@ -255,6 +430,12 @@ async fn run(ctx: Arc<ApiContext>, dev: AuthDevice, q: EventsQuery, mut socket: 
                                 if !send_json(&mut socket, &json!({ "type": "keepalive", "intervalSec": interval.as_secs() })).await {
                                     return;
                                 }
+                            }
+                        }
+                        if v["type"] == "subscribe" {
+                            subscription.apply(&v);
+                            if !send_json(&mut socket, &subscription.ack_json()).await {
+                                return;
                             }
                         }
                     }
@@ -387,5 +568,91 @@ mod tests {
             let interval = Duration::from_secs(secs);
             assert!(idle_timeout(interval) > interval);
         }
+    }
+
+    #[test]
+    fn delta_encoder_evicts_least_recently_used_entry() {
+        let mut enc = TextDeltaEncoder::default();
+        // Fill to capacity; e0 is touched first, then refreshed so e1 becomes the stalest.
+        for i in 0..MAX_DELTA_EVENTS {
+            assert!(enc
+                .encode(&frame(i as u64, &format!("e{i}"), true, "a"))
+                .is_none());
+        }
+        // Refresh e0 so e1 is now the oldest.
+        assert!(enc.encode(&frame(100, "e0", true, "ab")).is_some());
+        // Insert one more event: e1 should be evicted, while e0 keeps producing deltas.
+        assert!(enc.encode(&frame(101, "e-new", true, "x")).is_none());
+        assert!(enc.encode(&frame(102, "e0", true, "abc")).is_some());
+        assert!(enc.encode(&frame(103, "e1", true, "ab")).is_none());
+    }
+
+    #[test]
+    fn subscription_filters_sessions_topics_and_main_scope() {
+        let bus = crate::events::EventBus::new(16);
+        let mut rx = bus.subscribe();
+        let mut make = |topic: &str, data: serde_json::Value| {
+            bus.publish(topic, data);
+            (*rx.try_recv().unwrap()).clone()
+        };
+
+        let mut sub = EventSubscription::default();
+        let s1_ev = make(
+            "session.event",
+            json!({ "id": "1", "sessionId": "s1", "kind": "assistant_message", "parentId": null }),
+        );
+        let s2_ev = make(
+            "session.event",
+            json!({ "id": "2", "sessionId": "s2", "kind": "assistant_message", "parentId": null }),
+        );
+        let nested_tool = make(
+            "session.event",
+            json!({ "id": "3", "sessionId": "s1", "kind": "tool_call", "parentId": "sa:1" }),
+        );
+        let nested_approval = make(
+            "session.event",
+            json!({ "id": "4", "sessionId": "s1", "kind": "approval_request", "parentId": "sa:1" }),
+        );
+        let upserted = make("session.upserted", json!({ "id": "s2" }));
+        let revoked = make("device.revoked", json!({ "deviceId": "d1" }));
+
+        // Default passes everything.
+        assert!(sub.matches(&s1_ev));
+        assert!(sub.matches(&s2_ev));
+        assert!(sub.matches(&nested_tool));
+
+        sub.apply(&json!({ "type": "subscribe", "sessionIds": ["s1"], "scope": "main" }));
+        assert!(sub.matches(&s1_ev));
+        assert!(!sub.matches(&s2_ev));
+        assert!(!sub.matches(&nested_tool));
+        assert!(sub.matches(&nested_approval));
+        // Non-session.event topics remain enabled unless filtered by `topics`.
+        assert!(sub.matches(&upserted));
+
+        sub.apply(&json!({ "type": "subscribe", "topics": ["session.event"] }));
+        assert!(!sub.matches(&upserted));
+        // Security/lifecycle events are never filtered out.
+        assert!(sub.matches(&revoked));
+
+        // Reset filters with null / "all".
+        sub.apply(
+            &json!({ "type": "subscribe", "sessionIds": null, "topics": null, "scope": "all" }),
+        );
+        assert!(sub.matches(&s2_ev));
+        assert!(sub.matches(&nested_tool));
+        assert!(sub.matches(&upserted));
+
+        // streamSessionIds filters only streaming: true frames, keeping final frames lossless.
+        let s2_streaming = make(
+            "session.event",
+            json!({ "id": "5", "sessionId": "s2", "kind": "assistant_message", "streaming": true }),
+        );
+        let s2_final = make(
+            "session.event",
+            json!({ "id": "5", "sessionId": "s2", "kind": "assistant_message", "streaming": false }),
+        );
+        sub.apply(&json!({ "type": "subscribe", "streamSessionIds": ["s1"] }));
+        assert!(!sub.matches(&s2_streaming));
+        assert!(sub.matches(&s2_final));
     }
 }

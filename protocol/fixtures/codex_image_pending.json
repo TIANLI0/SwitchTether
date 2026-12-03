@@ -1,0 +1,13 @@
+{
+  "id": "cx-item-img",
+  "seq": 12,
+  "sessionId": "codex:demo",
+  "turnId": "turn-demo",
+  "ts": "2026-12-03T10:00:00Z",
+  "kind": "assistant_message",
+  "streaming": true,
+  "data": {
+    "text": "",
+    "imageGenerationPending": true
+  }
+}

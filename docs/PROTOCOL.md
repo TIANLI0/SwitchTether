@@ -11,7 +11,7 @@ Shared JSON fixtures in `protocol/fixtures/` are parsed by tests on both sides.
 
 | Item | Value |
 |---|---|
-| Transport | HTTPS (HTTP/1.1) + WebSocket over **TLS 1.3 only** |
+| Transport | HTTPS (HTTP/2 & HTTP/1.1 via ALPN `h2`, `http/1.1`) + WebSocket over **TLS 1.3 only** |
 | Server auth | Self-signed ECDSA P-256 certificate, **pinned** by SHA-256 of the leaf DER (from QR) |
 | Client auth | **Mutual TLS required on every connection.** Client cert = Android Keystore self-signed P-256 cert (non-exportable key). Identity = SHA-256 of client leaf DER |
 | Default port | `47615` (configurable) |
@@ -147,9 +147,10 @@ the JSON body or as header `Idempotency-Key`.
 
 ```json
 { "type": "event", "seq": 1042, "epoch": "…", "ts": "…", "topic": "session.event", "data": { … } }
-{ "type": "resync", "epoch": "…", "headSeq": 1042, "reason": "gap|epoch_changed" }
+{ "type": "resync", "epoch": "…", "headSeq": 1042, "reason": "gap|epoch_changed|lagged" }
 { "type": "pong", "ts": "…" }
 { "type": "keepalive", "intervalSec": 240 }
+{ "type": "subscribed", "sessionIds": ["…"] | null, "streamSessionIds": ["…"] | null, "topics": ["…"] | null, "scope": "main" | "all" }
 ```
 
 Client → server: `{ "type": "ping" }` (every 20 s; the server answers `pong`). All topics are
@@ -194,6 +195,20 @@ delivered to every device; `command.completed` only to the device that issued th
   always carry the full `text`, so a dropped delta is corrected at the end. A server without
   this ignores the parameter and sends full frames. Every streaming update is sent at once (no
   server-side coalescing). Fixture: `protocol/fixtures/events_text_delta.json`.
+
+- Subscription filtering (optional): the client may send
+  `{ "type": "subscribe", "sessionIds"?: [string]|null, "streamSessionIds"?: [string]|null, "topics"?: [string]|null, "scope"?: "main"|"all" }`
+  at any time to reduce bandwidth on multi-session desktops. When `sessionIds` is an array (≤ 64),
+  only `session.event` frames for those sessions are delivered (other topics stay enabled unless
+  also filtered by `topics`); `null` restores all sessions. When `streamSessionIds` is an array
+  (≤ 64), intermediate `streaming: true` `session.event` frames are delivered only for those
+  sessions while final (`streaming: false`) frames still arrive for all sessions (so background
+  notifications and live status stay lossless). When `scope` is `"main"`, nested sub-agent
+  `session.event` frames (non-null `parentId`, other than `subagent` / `approval_request` /
+  `approval_resolved` / `question`) are skipped on the server. `device.revoked` and
+  `server.shutdown` are never filtered out. The server replies with
+  `{ "type": "subscribed", "sessionIds", "streamSessionIds", "topics", "scope" }`. A client that
+  never sends `subscribe` receives every event.
 
 Topics: `session.upserted`, `session.removed`, `session.event`, `approval.requested`,
 `approval.resolved`, `provider.switched`, `usage.updated`, `terminal.created`,
@@ -381,7 +396,7 @@ Control endpoints return `422 capability_unavailable` with `details.status` =
 ### 7.6 Terminals (step-up `terminal`)
 - `GET /v1/terminals` → `{ terminals, shells }` · `POST /v1/terminals` `{commandId, shell?, cwd?, cols, rows, persistLog?, title?}` — `shell` is an id from `shells` (`pwsh`, `powershell`, `cmd`, `wsl`, `zsh`, `bash`, `fish`, `sh`, …); never an arbitrary path
 - `GET /v1/terminals/{id}` · `DELETE /v1/terminals/{id}` (kill + remove) · `POST /v1/terminals/{id}/resize` `{cols, rows}`
-- `GET /v1/terminals/{id}/stream?sinceVersion=` → WebSocket:
+- `GET /v1/terminals/{id}/stream?sinceVersion=` → WebSocket (server sends Ping every 20 s, idle timeout `4408` after 60 s; if `sinceVersion` matches the current screen version, the initial frame is a lightweight `patch` with empty `lines` instead of a full `snapshot`):
   - server → client: `{ "type":"snapshot", "version", "cols","rows","cursor":{x,y,visible}, "lines":[Line], "scrollbackLines": n, "title", "altScreen" }`,
     `{ "type":"patch", "version", "lines": [{ "y", "line": Line }], "cursor":… }`, `{ "type":"exit", "code" }`
   - client → server: `{ "type":"input", "data": "<utf8>" }`, `{ "type":"input_b64", "data":"…" }`, `{ "type":"resize","cols","rows" }`, `{ "type":"ack","version" }`
@@ -464,10 +479,13 @@ wins); the target host is not a parameter.
   refused (`403 forbidden`); a 9th port is `409 conflict`.
 - `GET /v1/forwards` → `{ "forwards": [ForwardView] }` (this device's leases).
 - `DELETE /v1/forwards/{id}` → `{ "removed": true }`; closes the tunnel with 4410.
-- `GET /v1/forwards/{id}/tunnel` → WebSocket. Unknown, expired or another device's lease: `404`
-  before the upgrade. No step-up grant is needed here: the lease is the authorisation, so a
-  browser keeps working for the lease's lifetime. A newer tunnel for the same lease replaces the
-  old one (4409 on the old one).
+- `GET /v1/forwards/{id}/tunnel?window=` → WebSocket. Unknown, expired or another device's lease: `404`
+  before the upgrade. Optional `window` (bytes, clamped to `256 KiB ..= 4 MiB`, default `256 KiB`)
+  negotiates a larger per-stream flow-control window for high-BDP TCP/relay links; the server echoes
+  the applied value in the `101` response header `X-Forward-Window` (absent on older desktops, which
+  use `256 KiB`). No step-up grant is needed here: the lease is the authorisation, so a browser keeps
+  working for the lease's lifetime. A newer tunnel for the same lease replaces the old one (4409 on
+  the old one).
 
 `ForwardView` (fixture `protocol/fixtures/forward_view.json`):
 `{ id, port, createdAtMs, expiresAtMs, connected, activeStreams, totalStreams, bytesDown, bytesUp }`.
@@ -485,10 +503,11 @@ streams (non-zero ids, odd numbers by convention); one stream = one TCP connecti
 | 5 | `RESET` | both | ASCII reason: `refused` (nothing listens), `limit` (> 128 streams), `window`, `error`, `closed` |
 | 6 | `WINDOW` | both | u32 big-endian: bytes consumed (credit returned) |
 
-Flow control: each side may have at most 256 KiB of unacknowledged `DATA` per stream; the
-receiver sends `WINDOW` after writing bytes to its socket. A phone that exceeds the window gets
-`RESET window`. Protocol violations (unknown type, short frame, re-used id, `OPENED` from the
-phone) close the tunnel with 1002.
+Flow control: each side may have at most the negotiated window (default 256 KiB, up to 4 MiB via
+`?window=`) of unacknowledged `DATA` per stream; the receiver sends `WINDOW` after writing bytes to
+its socket (coalescing consecutive queued chunks up to 1/4 of the window, flushing immediately when
+the queue drains). A phone that exceeds the window gets `RESET window`. Protocol violations
+(unknown type, short frame, re-used id, `OPENED` from the phone) close the tunnel with 1002.
 
 Close codes: `4410` the lease was stopped or expired (start again with step-up), `4409` replaced
 by a newer tunnel, `4403` device revoked / connection closed by the desktop. Any other close is
@@ -894,7 +913,7 @@ this change used `managed:<random>` ids that disappeared with the process.
 | kind | data |
 |---|---|
 | `user_message` | `{ text, images, imageItems?, attachments?: [{name, path}], context?: [{kind: "file"|"selection", path, lines?}], source: "desktop"|"phone"|"unknown", clientId? }` — `attachments` lists files sent from the phone; the path block is removed from `text` — `text` never contains harness/IDE blocks (`<system-reminder>`, `<ide_opened_file>`, `<ide_selection>`, `<browser_instruction>`) or Claude Code's slash command wrappers (`<command-name>` … become `/name args`; `<local-command-stdout>` / `<local-command-stderr>` are `system` events, never user messages); what the IDE blocks said is in `context`. Background-task reports (`<task-notification>`) are never user messages — `clientId` echoes the `commandId` of the phone's `POST …/messages` that produced it (optimistic UI: replace the local bubble exactly). `delegation` `{delegationId, fromSessionId}`: the first message of a delegated session (its marked line is removed from `text`); `delegationResult` `{delegationId, agent, model?, effort?, task, result}`: an answer returned from a delegated session (its header line is removed from `text`) (§7.16) |
-| `assistant_message` | `{ text (Markdown), model? }` |
+| `assistant_message` | `{ text (Markdown), model?, imageItems? }` — Codex image generation uses the message gallery with `{kind: "base64", data}` (up to 4 MiB encoded) or `{kind: "local", path}`. Live generation starts as a streaming row with `imageGenerationPending: true`; the result replaces it in place. |
 | `reasoning` | `{ text, summary: bool }` — only when the agent actually exposes it |
 | `tool_call` | `{ callId, name, title, category, input, status, server?, tool?, files?, background?, taskId?, backgroundSummary?, exitCode?, finishedAt? }` — `files`: `[{ path, offset?, limit? }]`, the files the step is about when `input` does not name them the Claude Code way (`input.file_path`): a Codex shell command that reads files (from Codex's `commandActions` / `parsed_cmd`, its `unknown` entries — most PowerShell — parsed again by the core) is `category: "read"` titled by the file, one that only lists or searches is `search`, anything else stays `shell` and still lists the files it clearly read; a Codex patch (`fileChange`, `apply_patch`) lists the files it changes. `offset` is 1-based, `limit` a line count, as in Claude Code's Read. Plan steps (`plan` items) use Claude Code's `pending` / `in_progress` / `completed` for every agent. — `category`: `shell`,`edit`,`write`,`read`,`search`,`web`,`mcp`,`task`,`todo`,`question`,`plan`,`other`; `status`: `pending`,`running`,`completed`,`failed`,`denied`,`interrupted`. A background shell (Claude Code `Bash` with `run_in_background`; `background: true`, `taskId` = its `backgroundTaskId`) stays `running` after its "started" `tool_result` and is updated in place by its task notification (`completed`, or `failed` for a non-zero exit code, with `backgroundSummary`/`exitCode`), or set `interrupted` when a `TaskStop`/`KillShell` result names it |
 | `tool_result` | `{ callId, isError, text, truncated, bytes, exitCode? }` (`text` ≤ 8 KiB; full output via `…/payload`) |

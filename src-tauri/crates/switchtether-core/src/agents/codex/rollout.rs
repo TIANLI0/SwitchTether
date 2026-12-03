@@ -908,8 +908,33 @@ impl CodexParser {
         out
     }
 
+    fn generated_image(&mut self, item: &Value, ts: &str) -> Vec<EventDraft> {
+        let id = s(item, "call_id")
+            .or_else(|| s(item, "id"))
+            .map(|id| format!("cx-img-{id}"))
+            .unwrap_or_else(|| self.next_id("cx-img-"));
+        let mut draft = EventDraft::new(
+            id,
+            "assistant_message",
+            ts,
+            super::generated_image_data(item),
+        );
+        draft.turn_id = self.current_turn.clone();
+        vec![draft]
+    }
+
     fn event_msg(&mut self, p: &Value, ts: &str) -> Vec<EventDraft> {
         match p.get("type").and_then(|t| t.as_str()) {
+            Some("image_generation_end") => self.generated_image(p, ts),
+            Some("item_completed")
+                if matches!(
+                    p.pointer("/item/type").and_then(Value::as_str),
+                    Some("ImageGeneration" | "imageGeneration")
+                ) || p.pointer("/item/kind").and_then(Value::as_str)
+                    == Some("image_gen.generation") =>
+            {
+                self.generated_image(&p["item"], ts)
+            }
             Some("user_message") => self.user_message(s(p, "message").unwrap_or_default(), ts),
             Some("item_completed")
                 if p.pointer("/item/type").and_then(Value::as_str) == Some("CommandExecution") =>
@@ -1075,6 +1100,34 @@ mod tests {
         let mut p = CodexParser::new();
         let ev = p.feed(&json!({"type":"response_item","payload":{"type":"custom_tool_call","name":"apply_patch","call_id":"c9","input":patch}}));
         assert_eq!(ev.iter().filter(|e| e.kind == "file_change").count(), 2);
+    }
+
+    #[test]
+    fn generated_images_replay_as_gallery_messages() {
+        let mut parser = CodexParser::new();
+        let image = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jCuoAAAAASUVORK5CYII=";
+        let legacy = parser.feed(&json!({
+            "type": "event_msg", "payload": {
+                "type": "image_generation_end", "call_id": "image-call", "status": "completed",
+                "revised_prompt": "A single pixel", "result": image
+            }
+        }));
+        let extension = parser.feed(&json!({
+            "type": "event_msg", "payload": {
+                "type": "item_completed", "item": {
+                    "type": "Extension", "kind": "image_gen.generation", "id": "image-call",
+                    "status": "completed", "revisedPrompt": "A single pixel", "image": {"result": image}
+                }
+            }
+        }));
+        assert_eq!(legacy[0].id, extension[0].id);
+        assert_eq!(legacy[0].kind, "assistant_message");
+        assert_eq!(legacy[0].data, extension[0].data);
+        assert_eq!(legacy[0].data["text"], "A single pixel");
+        assert_eq!(
+            legacy[0].data["imageItems"][0],
+            json!({"kind": "base64", "data": image})
+        );
     }
 
     #[test]

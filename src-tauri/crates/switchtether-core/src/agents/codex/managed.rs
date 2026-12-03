@@ -1913,22 +1913,14 @@ impl ManagedCodex {
                 ));
             }
             Some("imageGeneration") => {
-                let status = s(item, "status").unwrap_or_default();
-                let saved = s(item, "savedPath");
-                let prompt = s(item, "revisedPrompt").unwrap_or_default();
-                let mut imgs = Vec::new();
-                if let Some(p) = &saved {
-                    imgs.push(json!({ "kind": "local", "path": p }));
-                }
-                push(EventDraft::new(
-                    eid,
-                    "assistant_message",
-                    ts,
-                    json!({
-                        "text": if prompt.is_empty() { format!("Generated image ({status})") } else { prompt },
-                        "imageItems": imgs,
-                    }),
-                ));
+                let data = if done {
+                    super::generated_image_data(item)
+                } else {
+                    json!({ "text": "", "imageGenerationPending": true })
+                };
+                let mut draft = EventDraft::new(eid, "assistant_message", ts, data);
+                draft.streaming = !done;
+                push(draft);
             }
             Some("webSearch") => push(EventDraft::new(
                 eid,
@@ -2099,7 +2091,13 @@ impl ManagedCodex {
                     "failed" => "failed",
                     _ => "completed",
                 };
-                self.log.lock().update(&sa_id, true, |e| {
+                let completed_turn = p
+                    .get("turn")
+                    .and_then(|t| s(t, "id"))
+                    .or_else(|| s(&p, "turnId"));
+                let mut log = self.log.lock();
+                Self::finish_pending_images(&mut log, completed_turn.as_deref(), Some(&sa_id));
+                log.update(&sa_id, true, |e| {
                     e.data["status"] = json!(mapped);
                 });
             }
@@ -2225,6 +2223,25 @@ impl ManagedCodex {
         }
     }
 
+    fn finish_pending_images(log: &mut SessionLog, turn_id: Option<&str>, parent_id: Option<&str>) {
+        let Some(turn_id) = turn_id else { return };
+        let pending: Vec<_> = log
+            .iter()
+            .filter(|e| {
+                e.turn_id.as_deref() == Some(turn_id)
+                    && e.parent_id.as_deref() == parent_id
+                    && e.data["imageGenerationPending"] == true
+            })
+            .map(|e| e.id.clone())
+            .collect();
+        for id in pending {
+            log.update(&id, true, |e| {
+                e.streaming = false;
+                e.data = json!({ "text": "Image generation ended without a result." });
+            });
+        }
+    }
+
     pub(crate) fn on_notification(&self, method: &str, p: Value) {
         let turn_id = s(&p, "turnId");
         match method {
@@ -2239,6 +2256,8 @@ impl ManagedCodex {
                     .get("turn")
                     .and_then(|t| s(t, "status"))
                     .unwrap_or_default();
+                let completed_turn = p.get("turn").and_then(|t| s(t, "id")).or(turn_id);
+                Self::finish_pending_images(&mut self.log.lock(), completed_turn.as_deref(), None);
                 self.state.lock().turn_id = None;
                 self.set_status("idle");
                 self.publish_status(
@@ -4128,6 +4147,34 @@ mod version_tests {
                 "command": "/bin/zsh -lc \"sed -n '10,19p' src/lib.rs\"", "cwd": "/repo",
                 "commandActions": [{ "type": "read", "command": "sed -n '10,19p' src/lib.rs", "name": "lib.rs", "path": "/repo/src/lib.rs" }],
                 "aggregatedOutput": "fn a() {}\n", "exitCode": 0 })),
+        );
+        th.on_notification(
+            "item/started",
+            item(json!({ "type": "imageGeneration", "id": "img", "status": "generating" })),
+        );
+        let pending = log.lock().get("cx-item-img").cloned().unwrap();
+        assert!(pending.streaming);
+        let fixture: crate::agents::model::AgentEvent = serde_json::from_str(include_str!(
+            "../../../../../../protocol/fixtures/codex_image_pending.json"
+        ))
+        .unwrap();
+        assert_eq!(pending.data, fixture.data);
+        assert_eq!(pending.kind, fixture.kind);
+        th.on_notification(
+            "item/completed",
+            item(
+                json!({ "type": "imageGeneration", "id": "img", "status": "completed",
+                "revisedPrompt": "A blue square", "savedPath": "/repo/blue.png" }),
+            ),
+        );
+        let image = log.lock().get("cx-item-img").cloned().unwrap();
+        assert_eq!(image.kind, "assistant_message");
+        assert_eq!(image.seq, pending.seq);
+        assert!(!image.streaming);
+        assert_eq!(image.data["text"], "A blue square");
+        assert_eq!(
+            image.data["imageItems"][0],
+            json!({ "kind": "local", "path": "/repo/blue.png" })
         );
         let tc = log.lock().get("cx-item-c1").cloned().unwrap();
         assert_eq!(tc.data["category"], "read");
