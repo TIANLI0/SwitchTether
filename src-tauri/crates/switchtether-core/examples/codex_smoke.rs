@@ -2,7 +2,6 @@
 //! (spends model tokens; run manually, never in CI):
 //!
 //!   cargo run -p switchtether-core --example codex_smoke -- [model]
-//!   cargo run -p switchtether-core --example codex_smoke -- --goal  (isolated CODEX_HOME)
 //!
 //! Runs in a scratch git folder with the user's normal Codex home (exactly what a session
 //! started from the phone does; Codex records the thread in its own history). Steps:
@@ -150,9 +149,7 @@ fn check(label: &str, ok: bool) {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let arg = std::env::args().nth(1);
-    let goals_only = arg.as_deref() == Some("--goal");
-    let model = arg.filter(|_| !goals_only);
+    let model = std::env::args().nth(1);
     let bus = EventBus::new(50_000);
     let hub = AgentHub::new(
         bus.clone(),
@@ -190,21 +187,20 @@ async fn main() -> anyhow::Result<()> {
         "-qm",
         "init",
     ]);
-    if !goals_only {
-        let opts = hub.model_options("codex", None).await;
-        println!(
-            "models: {}",
-            opts["models"]
-                .as_array()
-                .map(|a| a
-                    .iter()
-                    .filter_map(|m| m["id"].as_str())
-                    .collect::<Vec<_>>()
-                    .join(", "))
-                .unwrap_or_default()
-        );
-        println!("permission modes: {}", opts["permissionModes"]);
-    }
+    let opts = hub.model_options("codex", None).await;
+    println!(
+        "models: {}",
+        opts["models"]
+            .as_array()
+            .map(|a| a
+                .iter()
+                .filter_map(|m| m["id"].as_str())
+                .collect::<Vec<_>>()
+                .join(", "))
+            .unwrap_or_default()
+    );
+    println!("permission modes: {}", opts["permissionModes"]);
+
     let s = hub
         .create_managed(CreateSession {
             agent: "codex".into(),
@@ -220,9 +216,6 @@ async fn main() -> anyhow::Result<()> {
     let s = match s {
         Ok(s) => s,
         Err(e) => {
-            if goals_only {
-                anyhow::bail!("create failed: {e}")
-            }
             println!("CREATE FAILED: {e}");
             return Ok(());
         }
@@ -245,45 +238,6 @@ async fn main() -> anyhow::Result<()> {
             .as_array()
             .is_some_and(|a| a.contains(&json!("commands"))),
     );
-
-    if goals_only {
-        anyhow::ensure!(d["codexGoalControls"] == true, "goal controls unavailable");
-        for (cmd, status, budget) in [
-            ("/goal", None, None),
-            (
-                "/goal --budget 700 Check the scratch notes",
-                Some("active"),
-                Some(700),
-            ),
-            ("/goal pause", Some("paused"), Some(700)),
-            (
-                "/goal --budget 900 Edited scratch goal",
-                Some("paused"),
-                Some(900),
-            ),
-            ("/goal status", Some("paused"), Some(900)),
-            ("/goal resume", Some("active"), Some(900)),
-            ("/goal --budget off", Some("active"), None),
-            ("/goal clear", None, None),
-        ] {
-            hub.send_message(&run.id, cmd, None)
-                .await
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
-            let detail = hub
-                .detail(&run.id)
-                .await
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
-            let goal = &detail["codexGoal"];
-            if goal["status"].as_str() != status || goal["tokenBudget"].as_i64() != budget {
-                anyhow::bail!("{cmd}: unexpected goal {goal}");
-            }
-            if cmd.contains("Edited") {
-                anyhow::ensure!(goal["objective"] == "Edited scratch goal");
-            }
-            println!("PASS {cmd}");
-        }
-        return Ok(());
-    }
 
     // 1. untrusted: a command that writes asks first.
     let (k, a) = run

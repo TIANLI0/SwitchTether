@@ -9,7 +9,7 @@
 //! derived from OpenCode's own ids, so a part seen again (history then live, or a re-read row)
 //! updates its event in place.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use serde_json::{json, Value};
 
@@ -188,8 +188,8 @@ pub struct OcMapper {
     messages: HashMap<String, MessageInfo>,
     /// User message id → its visible text parts (part id, text), in order.
     user_texts: HashMap<String, Vec<(String, String)>>,
-    /// A full part can be replayed from history or republished on the event stream.
-    user_images: HashMap<String, HashSet<String>>,
+    /// User message id → number of attached images.
+    user_images: HashMap<String, usize>,
     /// Text / reasoning part id → (kind, message id, text so far), for deltas.
     texts: HashMap<String, (&'static str, String, String)>,
     /// Tool call id → (part id, message id, last status).
@@ -413,7 +413,7 @@ impl OcMapper {
                     .join("\n\n")
             })
             .unwrap_or_default();
-        let images = self.user_images.get(msg).map_or(0, HashSet::len);
+        let images = self.user_images.get(msg).copied().unwrap_or(0);
         if text.trim().is_empty() && images == 0 {
             return;
         }
@@ -488,9 +488,7 @@ impl OcMapper {
                 self.emit_text("reasoning", &pid, &msg, &text, !done, log, publish);
             }
             "file" if user && s(part, "/mime").is_some_and(|m| m.starts_with("image/")) => {
-                if !self.user_images.entry(msg.clone()).or_default().insert(pid) {
-                    return;
-                }
+                *self.user_images.entry(msg.clone()).or_default() += 1;
                 self.user_message(&msg, log, publish);
             }
             "tool" => self.tool(part, &pid, &msg, &turn, log, publish),

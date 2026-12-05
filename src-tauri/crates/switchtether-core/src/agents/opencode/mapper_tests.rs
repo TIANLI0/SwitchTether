@@ -51,21 +51,6 @@ fn kinds(log: &SessionLog) -> Vec<String> {
 }
 
 #[test]
-fn replaying_an_image_part_counts_it_only_once() {
-    let mut log = SessionLog::new("opencode:test", None);
-    let mut mapper = OcMapper::new(None);
-    mapper.message(&json!({"id":"m","role":"user"}), &mut log, false);
-    for id in ["a", "a", "b"] {
-        mapper.part(
-            &json!({"id":id,"messageID":"m","type":"file","mime":"image/png"}),
-            &mut log,
-            true,
-        );
-    }
-    assert_eq!(log.get("ocu:m").unwrap().data["images"], 2);
-}
-
-#[test]
 fn recorded_turn_with_permission_question_and_abort() {
     let log = replay(&fixture("sse_permission_question_abort.jsonl"), None);
     let k = kinds(&log);

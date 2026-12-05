@@ -195,15 +195,6 @@ fn dsh_observed_status(turn: &DshTurnState, since_write: Duration) -> Option<&'s
     }
 }
 
-fn sync_rollout_goal(path: &Path, native: &str, log: &Arc<Mutex<SessionLog>>) {
-    if let Some(home) = codex::goal_store::rollout_home(path) {
-        if let Some(store) = codex::goal_store::GoalStore::open(home) {
-            store.sync(native, &mut log.lock(), false);
-        }
-        codex::goal_store::sync_queue(home, native, &mut log.lock(), false);
-    }
-}
-
 pub(crate) struct Tail {
     path: PathBuf,
     /// Bytes of the file consumed so far (compressed bytes for a zstd log).
@@ -221,7 +212,6 @@ struct Loaded {
     tail: Option<Tail>,
     last_access: Instant,
     dsh_liveness: Option<Liveness>,
-    last_goal_sync: Instant,
     /// OpenCode sessions are rows in its database, not a file: followed by their own tail.
     oc: Option<opencode::db::OcTail>,
 }
@@ -594,17 +584,8 @@ impl AgentHub {
             "agy" => Box::new(agy::transcript::AgyParser::new()),
             _ => Box::new(ClaudeParser::new()),
         };
-        match if agent == "codex" {
-            codex::history::load(&path, native_id, log)
-        } else {
-            load_file(&path, parser, log)
-        } {
-            Ok(t) => {
-                if agent == "codex" {
-                    sync_rollout_goal(&path, native_id, log);
-                }
-                Some(t)
-            }
+        match load_file(&path, parser, log) {
+            Ok(t) => Some(t),
             Err(e) => {
                 log::warn!("[agents] could not preload history: {}", e.message);
                 None
@@ -2058,11 +2039,7 @@ impl AgentHub {
                         .filter(|p| is_rollout_file(p) && p.exists())
                         .or_else(|| find_codex_rollout(&native_id))
                     {
-                        Some(p) => {
-                            let tail = codex::history::load(&p, &native_id, &log_bg)?;
-                            sync_rollout_goal(&p, &native_id, &log_bg);
-                            Some(tail)
-                        }
+                        Some(p) => Some(load_file(&p, Box::new(CodexParser::new()), &log_bg)?),
                         None => None,
                     },
                     "dsh" => match dsh_path {
@@ -2133,7 +2110,6 @@ impl AgentHub {
                 tail,
                 last_access: Instant::now(),
                 dsh_liveness: (s.agent == "dsh").then_some(s.liveness),
-                last_goal_sync: Instant::now(),
                 oc: oc_tail,
             })),
         );
@@ -2161,20 +2137,7 @@ impl AgentHub {
         let mut v = json!(s);
         v["capabilities"] = json!(self.capabilities_for(&s));
         v["pendingRequests"] = json!(pending);
-        {
-            let log = log.lock();
-            v["eventCount"] = json!(log.len());
-            if s.agent == "codex" {
-                // A rolling event keeps its original seq and can be outside the newest page.
-                if let Some(queue) = log.get("cx-desktop-queue") {
-                    v["codexQueue"] = json!(queue);
-                }
-                if let Some(event) = log.get("goal:current") {
-                    v["codexGoal"] = event.data["goal"].clone();
-                    v["codexGoalTs"] = json!(event.ts);
-                }
-            }
-        }
+        v["eventCount"] = json!(log.lock().len());
         if let Some((_, m)) = self
             .find_managed(id)
             .filter(|(_, m)| m.liveness() == Liveness::Live)
@@ -2187,9 +2150,6 @@ impl AgentHub {
             // Other agents' session tools (Codex): the actions `claude_tool` answers for them.
             if !m.session_tools().is_empty() {
                 v["sessionTools"] = json!(m.session_tools());
-                if m.agent() == "codex" && m.session_tools().contains(&"commands") {
-                    v["codexGoalControls"] = json!(true);
-                }
             }
             if m.can_change_permission_mode() {
                 v["permissionMode"] = json!(m.permission_mode());
@@ -2349,7 +2309,6 @@ impl AgentHub {
                         tail: Some(tail),
                         last_access: Instant::now(),
                         dsh_liveness: None,
-                        last_goal_sync: Instant::now(),
                         oc: None,
                     })),
                 );
@@ -3006,7 +2965,7 @@ impl AgentHub {
                     SessionLog::new(format!("{}|{agent_id}", s.id), None)
                         .with_attachments(self.attachments().ok()),
                 ));
-                codex::history::load(&path, agent_id, &child)?;
+                load_file(&path, Box::new(CodexParser::new()), &child)?;
                 events = child.lock().iter().cloned().collect();
             }
         }
@@ -3104,7 +3063,6 @@ impl AgentHub {
                         tail: Some(tail),
                         last_access: Instant::now(),
                         dsh_liveness: None,
-                        last_goal_sync: Instant::now(),
                         oc: None,
                     })),
                 );
@@ -3192,7 +3150,6 @@ impl AgentHub {
                         tail: None,
                         last_access: Instant::now(),
                         dsh_liveness: None,
-                        last_goal_sync: Instant::now(),
                         oc: Some(opencode::db::OcTail::new(agent_id, row.directory.clone())),
                     }))
                 })
@@ -3307,7 +3264,6 @@ impl AgentHub {
                         tail: Some(tail),
                         last_access: Instant::now(),
                         dsh_liveness: None,
-                        last_goal_sync: Instant::now(),
                         oc: None,
                     })),
                 );
@@ -4380,14 +4336,7 @@ impl AgentHub {
             ));
         }
         if let Some(c) = client_id.filter(|c| !c.is_empty() && c.len() <= 128) {
-            let reply = if m.agent() == "codex" {
-                codex::rollout::question_reply(text).map(|(text, _)| text)
-            } else {
-                None
-            };
-            m.log()
-                .lock()
-                .expect_user_message(reply.as_deref().unwrap_or(text), c);
+            m.log().lock().expect_user_message(text, c);
         }
         m.send_message_with_images(text, images).await?;
         // A Claude Code message SwitchTether sent carries this id: cancel it while it is queued.
@@ -4947,7 +4896,6 @@ impl AgentHub {
         };
         let mut agy_loaded: Vec<(String, Arc<Mutex<SessionLog>>)> = Vec::new();
         let oc_db = self.oc_db();
-        let mut goal_stores = HashMap::new();
         for (id, entry) in snapshot {
             let mut l = entry.lock();
             let log = l.log.clone();
@@ -4957,55 +4905,12 @@ impl AgentHub {
                     log::debug!("[opencode] tail error: {e}");
                 }
             }
-            let refresh_goal = l.last_goal_sync.elapsed() >= Duration::from_secs(4);
             if let Some(t) = l.tail.as_mut() {
-                if refresh_goal {
-                    if let Some((native, home)) = id
-                        .strip_prefix("codex:")
-                        .zip(codex::goal_store::rollout_home(&t.path))
-                    {
-                        if let Some(active) =
-                            codex::history::active_path(home, native).filter(|path| {
-                                std::fs::canonicalize(&t.path).as_ref().ok() != Some(path)
-                            })
-                        {
-                            let snapshot = Arc::new(Mutex::new(log.lock().empty_snapshot()));
-                            if let Ok(next) = codex::history::load(&active, native, &snapshot) {
-                                sync_rollout_goal(&active, native, &snapshot);
-                                log.lock().install_snapshot(
-                                    Arc::try_unwrap(snapshot)
-                                        .ok()
-                                        .expect("private snapshot")
-                                        .into_inner(),
-                                );
-                                *t = next;
-                            }
-                        }
-                    }
-                }
-                let previous_offset = t.offset;
                 if let Err(e) = tail_file(t, &log, true) {
                     log::debug!("[agents] tail error: {e}");
                 }
                 if id.starts_with("claude:") {
                     add_running_subagents(&t.path, &log, true);
-                }
-                if let Some((native, home)) = id
-                    .strip_prefix("codex:")
-                    .zip(codex::goal_store::rollout_home(&t.path))
-                {
-                    if refresh_goal || previous_offset != t.offset {
-                        if let Some(store) = goal_stores
-                            .entry(home.to_owned())
-                            .or_insert_with(|| codex::goal_store::GoalStore::open(home))
-                        {
-                            store.sync(native, &mut log.lock(), true);
-                        }
-                        if refresh_goal {
-                            codex::goal_store::sync_queue(home, native, &mut log.lock(), true);
-                            l.last_goal_sync = Instant::now();
-                        }
-                    }
                 }
             }
             if let Some(native) = id.strip_prefix("agy:") {
@@ -5849,8 +5754,7 @@ fn find_codex_rollout(thread_id: &str) -> Option<PathBuf> {
         return None;
     }
     let home = codex::codex_home();
-    codex::history::active_path(&home, thread_id)
-        .or_else(|| find_rollout_in(&home.join("sessions"), thread_id))
+    find_rollout_in(&home.join("sessions"), thread_id)
         .or_else(|| find_rollout_in(&home.join("archived_sessions"), thread_id))
 }
 

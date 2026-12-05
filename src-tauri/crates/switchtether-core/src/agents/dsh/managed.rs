@@ -22,7 +22,7 @@ use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::oneshot;
 
 use super::DshParser;
-use crate::agents::managed::{ImageAttachment, ManagedSession};
+use crate::agents::managed::ManagedSession;
 use crate::agents::model::{EventDraft, Liveness};
 use crate::agents::store::SessionLog;
 use crate::error::{ApiError, ApiResult};
@@ -41,45 +41,15 @@ struct PendingPermission {
 }
 
 struct State {
-    image_prompts: bool,
     status: &'static str,
     liveness: Liveness,
     session_id: Option<String>,
     title: Option<String>,
     created_at_ms: i64,
     last_active_at_ms: i64,
-    // dsh sends the tool details before an approval that only carries its call id.
-    active_tools: HashMap<String, Value>,
 }
 
 type ReplyMap = HashMap<u64, oneshot::Sender<Result<Value, Value>>>;
-
-struct DshPrompt {
-    text: String,
-    images: Vec<ImageAttachment>,
-}
-
-impl DshPrompt {
-    fn content(&self) -> Vec<Value> {
-        let mut blocks = Vec::new();
-        if !self.text.is_empty() {
-            blocks.push(json!({"type":"text","text": self.text}));
-        }
-        blocks.extend(self.images.iter().map(
-            |image| json!({"type":"image","mimeType":image.media_type,"data":image.data_base64}),
-        ));
-        blocks
-    }
-}
-
-pub(super) struct PendingTurnError {
-    pub(super) id: String,
-    pub(super) message: String,
-    pub(super) sent: i64,
-    pub(super) received: i64,
-}
-
-pub(super) type PendingTurnErrors = Arc<Mutex<VecDeque<PendingTurnError>>>;
 
 pub struct ManagedDsh {
     #[allow(dead_code)]
@@ -99,8 +69,7 @@ pub struct ManagedDsh {
     /// A `session/prompt` is in flight (ACP allows one per session).
     prompting: Arc<AtomicBool>,
     /// Messages sent while a prompt is in flight; drained FIFO once each turn settles.
-    queued: Arc<Mutex<VecDeque<DshPrompt>>>,
-    turn_errors: PendingTurnErrors,
+    queued: Arc<Mutex<VecDeque<String>>>,
 }
 
 /// Tails a dsh session's persisted log into `log` (published live) while `alive()` holds,
@@ -108,26 +77,33 @@ pub struct ManagedDsh {
 pub async fn follow_session_log(
     sid: String,
     log: Arc<Mutex<SessionLog>>,
-    parser: DshParser,
+    meta: Arc<Mutex<super::DshMeta>>,
     alive: impl Fn() -> bool + Send + 'static,
 ) {
+    let mut tail: Option<crate::agents::Tail> = None;
     let started = std::time::Instant::now();
-    let mut tail = loop {
-        if let Some(path) = super::find_session_dir(&sid).and_then(|d| super::session_file(&d)) {
-            break crate::agents::Tail::new(path, Box::new(parser));
-        }
-        if !alive() || started.elapsed() > Duration::from_secs(120) {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    };
     loop {
         let live = alive();
-        if let Err(e) = crate::agents::tail_file(&mut tail, &log, true) {
-            log::debug!("[dsh] {sid}: tail failed: {e}");
-        }
-        if !live {
-            break;
+        match tail.as_mut() {
+            Some(t) => {
+                if let Err(e) = crate::agents::tail_file(t, &log, true) {
+                    log::debug!("[dsh] {sid}: tail failed: {e}");
+                }
+                if !live {
+                    break;
+                }
+            }
+            None => {
+                let file = super::find_session_dir(&sid).and_then(|d| super::session_file(&d));
+                if let Some(path) = file {
+                    let parser = DshParser::controlled(meta.clone());
+                    tail = Some(crate::agents::Tail::new(path, Box::new(parser)));
+                    continue;
+                }
+                if !live || started.elapsed() > Duration::from_secs(120) {
+                    break;
+                }
+            }
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
@@ -159,27 +135,33 @@ pub fn find_dsh_bin() -> Option<PathBuf> {
 
 /// ACP permission option for a SwitchTether decision (`allow`, `allow_session`, `deny`).
 pub(crate) fn option_for(options: &[Value], decision: &str) -> Option<String> {
-    let kind = match decision {
-        "allow" | "answer" => "allow_once",
-        "allow_session" => "allow_always",
-        "deny" => "reject_once",
+    let kinds: &[&str] = match decision {
+        "allow" | "answer" => &["allow_once", "allow_always"],
+        "allow_session" => &["allow_always", "allow_once"],
+        "deny" => &["reject_once", "reject_always"],
         _ => return None,
     };
-    options.iter().filter(|o| o["kind"] == kind).find_map(|o| {
-        o["optionId"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
+    kinds.iter().find_map(|k| {
+        options
+            .iter()
+            .find(|o| o.get("kind").and_then(Value::as_str) == Some(k))
+            .and_then(|o| o.get("optionId").and_then(Value::as_str))
+            .map(str::to_string)
     })
 }
 
 /// SwitchTether approval options from the ACP ones.
 pub(crate) fn approval_options(options: &[Value]) -> Vec<Value> {
     let mut out = Vec::new();
-    if option_for(options, "allow").is_some() {
+    let has = |k: &str| {
+        options
+            .iter()
+            .any(|o| o.get("kind").and_then(Value::as_str) == Some(k))
+    };
+    if has("allow_once") || has("allow_always") {
         out.push(json!({ "id": "allow", "label": "Allow" }));
     }
-    if option_for(options, "allow_session").is_some() {
+    if has("allow_always") {
         out.push(json!({ "id": "allow_session", "label": "Always allow" }));
     }
     out.push(json!({ "id": "deny", "label": "Deny" }));
@@ -225,19 +207,16 @@ impl ManagedDsh {
             pending: Mutex::new(HashMap::new()),
             resolved: Mutex::new(HashMap::new()),
             state: Arc::new(Mutex::new(State {
-                image_prompts: false,
                 status: "idle",
                 liveness: Liveness::Live,
                 session_id: None,
                 title: None,
                 created_at_ms: now,
                 last_active_at_ms: now,
-                active_tools: HashMap::new(),
             })),
             meta: Arc::new(Mutex::new(super::DshMeta::default())),
             prompting: Arc::new(AtomicBool::new(false)),
             queued: Arc::new(Mutex::new(VecDeque::new())),
-            turn_errors: Default::default(),
         });
         let reader = me.clone();
         tokio::spawn(async move {
@@ -261,17 +240,9 @@ impl ManagedDsh {
                 Duration::from_secs(60),
             )
             .await;
-        match init {
-            Ok(result) => {
-                me.state.lock().image_prompts = result
-                    .pointer("/agentCapabilities/promptCapabilities/image")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false)
-            }
-            Err(e) => {
-                me.kill();
-                anyhow::bail!("dsh ACP server did not initialize: {e}");
-            }
+        if let Err(e) = init {
+            me.kill();
+            anyhow::bail!("dsh ACP server did not initialize: {e}");
         }
         let cwd = me.options.cwd.to_string_lossy().to_string();
         let opened = match &me.options.resume_session {
@@ -309,10 +280,7 @@ impl ManagedDsh {
         tokio::spawn(follow_session_log(
             sid,
             me.log.clone(),
-            DshParser {
-                acp_errors: Some(me.turn_errors.clone()),
-                ..DshParser::controlled(me.meta.clone())
-            },
+            me.meta.clone(),
             move || state.lock().liveness == Liveness::Live,
         ));
         Ok(me)
@@ -392,22 +360,8 @@ impl ManagedDsh {
                 if m == "session/update" {
                     let mut st = self.state.lock();
                     st.last_active_at_ms = crate::util::now_ms();
-                    let update = &v["params"]["update"];
-                    if let Some(call) = update["toolCallId"].as_str() {
-                        match update["sessionUpdate"].as_str() {
-                            Some("tool_call") => {
-                                st.active_tools.insert(call.to_owned(), update.clone());
-                            }
-                            Some("tool_call_update")
-                                if matches!(
-                                    update["status"].as_str(),
-                                    Some("completed" | "failed")
-                                ) =>
-                            {
-                                st.active_tools.remove(call);
-                            }
-                            _ => {}
-                        }
+                    if st.status == "idle" {
+                        st.status = "busy";
                     }
                 }
             }
@@ -421,11 +375,7 @@ impl ManagedDsh {
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        let tool = &p["toolCall"];
-        let cached = tool["toolCallId"]
-            .as_str()
-            .and_then(|id| self.state.lock().active_tools.get(id).cloned())
-            .unwrap_or(Value::Null);
+        let tool = p.get("toolCall").cloned().unwrap_or(Value::Null);
         let rid = format!(
             "dsh-perm-{}",
             rpc_id
@@ -433,53 +383,28 @@ impl ManagedDsh {
                 .map(|n| n.to_string())
                 .unwrap_or_else(|| rpc_id.to_string())
         );
-        let d = Self::permission_card(&rid, &self.options.cwd, tool, &cached, &options);
-        self.pending.lock().insert(
-            rid,
-            PendingPermission {
-                rpc_id,
-                options,
-                event_id: d.id.clone(),
-            },
-        );
-        self.state.lock().status = "waiting";
-        self.log.lock().upsert(d, true);
-    }
-
-    fn permission_card(
-        rid: &str,
-        cwd: &std::path::Path,
-        tool: &Value,
-        cached: &Value,
-        options: &[Value],
-    ) -> EventDraft {
-        let name = tool["title"].as_str().or_else(|| cached["title"].as_str());
-        let kind = match (
-            tool["kind"].as_str().or_else(|| cached["kind"].as_str()),
-            super::tool_category_of(name.unwrap_or("")),
-        ) {
-            (Some("execute"), _) | (_, "shell") => "command",
-            (Some("edit" | "delete" | "move"), _) | (_, "edit" | "write") => "file_change",
-            (Some("fetch"), _) | (_, "web") => "network",
+        let event_id = format!("perm:{rid}");
+        let kind = match tool.get("kind").and_then(Value::as_str) {
+            Some("execute") => "command",
+            Some("edit" | "delete" | "move") => "file_change",
+            Some("fetch") => "network",
             _ => "tool",
         };
-        let input = super::parse_args(
-            tool.get("rawInput")
-                .or_else(|| cached.get("rawInput"))
-                .unwrap_or(&Value::Null),
-        );
-        let title = name
-            .map(|n| crate::redact::redact_text(&super::tool_title(n, &input)))
+        let input = tool.get("rawInput").cloned().unwrap_or(Value::Null);
+        let title = tool
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::to_string)
             .unwrap_or_else(|| "Permission request".into());
         let mut d = EventDraft::new(
-            format!("perm:{rid}"),
+            &event_id,
             "approval_request",
             crate::util::now_rfc3339(),
             json!({
                 "requestId": rid, "kind": kind, "title": title,
-                "toolName": name.map(crate::redact::redact_text), "command": input.get("command"),
-                "cwd": cwd.to_string_lossy(), "input": input,
-                "options": approval_options(options), "resolved": false,
+                "toolName": tool.get("kind"), "command": input.get("command"),
+                "cwd": self.options.cwd.to_string_lossy(), "input": input,
+                "options": approval_options(&options), "resolved": false,
                 "toolUseId": tool.get("toolCallId"),
             }),
         );
@@ -487,7 +412,16 @@ impl ManagedDsh {
             .get("toolCallId")
             .and_then(Value::as_str)
             .map(|c| format!("tc:{c}"));
-        d
+        self.log.lock().upsert(d, true);
+        self.pending.lock().insert(
+            rid,
+            PendingPermission {
+                rpc_id,
+                options,
+                event_id,
+            },
+        );
+        self.state.lock().status = "waiting";
     }
 
     fn on_exit(&self) {
@@ -513,90 +447,18 @@ impl ManagedDsh {
     }
 }
 
-fn prompt_error(log: &Mutex<SessionLog>, message: &str) {
-    log.lock().upsert(
-        EventDraft::new(
-            format!("dsh-error:{}", crate::util::new_id()),
-            "error",
-            crate::util::now_rfc3339(),
-            json!({ "message": crate::redact::redact_text(message) }),
-        ),
-        true,
-    );
-}
-
-fn acp_prompt_error(
-    log: Arc<Mutex<SessionLog>>,
-    pending: PendingTurnErrors,
-    error: Value,
-    sent: i64,
-    after: u64,
-) {
-    let detail = error["data"]
-        .as_str()
-        .or_else(|| error["message"].as_str())
-        .unwrap_or("the prompt failed");
-    let Some(reason) = detail
-        .strip_prefix("Internal error: ")
-        .unwrap_or(detail)
-        .strip_prefix("turn failed: ")
-    else {
-        prompt_error(&log, detail);
-        return;
-    };
-    let received = crate::util::now_ms();
-    let message = crate::redact::redact_text(reason);
-    tokio::spawn(async move {
-        // Give the durable rows their original order. A delayed log still replaces the RPC
-        // fallback by id, and an unrecorded transport failure remains visible.
-        tokio::time::sleep(Duration::from_millis(600)).await;
-        let mut log = log.lock();
-        let found = log.iter().any(|e| {
-            e.seq > after
-                && e.kind == "error"
-                && e.id.starts_with("turn-end:")
-                && e.data["message"] == message
-                && chrono::DateTime::parse_from_rfc3339(&e.ts)
-                    .is_ok_and(|t| (sent..=received).contains(&t.timestamp_millis()))
-        });
-        if !found {
-            let id = format!("dsh-error:{}", crate::util::new_id());
-            let mut errors = pending.lock();
-            if errors.len() >= 128 {
-                errors.pop_front();
-            }
-            errors.push_back(PendingTurnError {
-                id: id.clone(),
-                message: message.clone(),
-                sent,
-                received,
-            });
-            log.upsert(
-                EventDraft::new(
-                    id,
-                    "error",
-                    crate::util::ms_to_rfc3339(received),
-                    json!({"message":message}),
-                ),
-                true,
-            );
-        }
-    });
-}
-
 async fn write_dsh_prompt(
     stdin: &tokio::sync::Mutex<Option<ChildStdin>>,
     next_id: &AtomicU64,
     replies: &Mutex<ReplyMap>,
     state: &Mutex<State>,
     sid: &str,
-    prompt: &DshPrompt,
+    text: &str,
 ) -> ApiResult<oneshot::Receiver<Result<Value, Value>>> {
     {
         let mut st = state.lock();
         // Title from the user's own words, never from the attachment path block.
-        let own = crate::agents::attachments::split(&prompt.text)
-            .map_or_else(|| prompt.text.clone(), |(t, _)| t);
+        let own = crate::agents::attachments::split(text).map_or(text.to_string(), |(t, _)| t);
         if st.title.is_none() && !own.trim().is_empty() {
             st.title = Some(own.chars().take(80).collect());
         }
@@ -608,7 +470,7 @@ async fn write_dsh_prompt(
     replies.lock().insert(id, tx);
     let payload = json!({
         "jsonrpc": "2.0", "id": id, "method": "session/prompt",
-        "params": { "sessionId": sid, "prompt": prompt.content() },
+        "params": { "sessionId": sid, "prompt": [{ "type": "text", "text": text }] },
     });
     let write_res = async {
         let mut g = stdin.lock().await;
@@ -693,65 +555,45 @@ impl ManagedSession for ManagedDsh {
     }
 
     async fn send_message(&self, text: &str) -> ApiResult<()> {
-        self.send_message_with_images(text, &[]).await
-    }
-
-    fn supports_images(&self) -> bool {
-        self.state.lock().image_prompts
-    }
-
-    async fn send_message_with_images(
-        &self,
-        text: &str,
-        images: &[ImageAttachment],
-    ) -> ApiResult<()> {
-        if !images.is_empty() && !self.supports_images() {
-            return Err(ApiError::unavailable_capability(
-                "BLOCKED",
-                "This dsh session does not support image input.",
-            ));
+        if self.state.lock().liveness != Liveness::Live {
+            return Err(ApiError::conflict("the dsh process has exited"));
         }
-        let prompt = DshPrompt {
-            text: text.to_owned(),
-            images: images.to_vec(),
-        };
         // ACP allows one `session/prompt` in flight at a time. Queue mid-turn messages FIFO
         // so sending while DeepSeek Harness is busy succeeds and runs as soon as the turn settles.
-        let sid = {
+        {
             let mut q = self.queued.lock();
-            let st = self.state.lock();
-            if st.liveness != Liveness::Live {
-                return Err(ApiError::conflict("the dsh process has exited"));
-            }
-            let sid = st
-                .session_id
-                .as_ref()
-                .ok_or_else(|| ApiError::conflict("the dsh session is not open yet"))?;
             if self.prompting.swap(true, Ordering::SeqCst) {
                 if q.len() >= 16 {
                     return Err(ApiError::conflict(
                         "Too many messages queued for DeepSeek Harness; wait for the current turn to finish",
                     ));
                 }
-                q.push_back(prompt);
+                q.push_back(text.to_string());
                 return Ok(());
             }
-            sid.clone()
+        }
+        let sid = match self.state.lock().session_id.clone() {
+            Some(s) => s,
+            None => {
+                self.prompting.store(false, Ordering::SeqCst);
+                return Err(ApiError::conflict("the dsh session is not open yet"));
+            }
         };
-        let mut sent = crate::util::now_ms();
-        let mut after = self.log.lock().last_seq();
-        let (mut reply, accepted) = match write_dsh_prompt(
+        let mut rx = match write_dsh_prompt(
             &self.stdin,
             &self.next_id,
             &self.replies,
             &self.state,
             &sid,
-            &prompt,
+            text,
         )
         .await
         {
-            Ok(rx) => (Some(rx), Ok(())),
-            Err(e) => (None, Err(e)),
+            Ok(rx) => rx,
+            Err(e) => {
+                self.prompting.store(false, Ordering::SeqCst);
+                return Err(e);
+            }
         };
         // The prompt settles when the whole turn (and its sub-agents) is done; the phone's request
         // returns as soon as it is accepted.
@@ -762,56 +604,73 @@ impl ManagedSession for ManagedDsh {
         let next_id = self.next_id.clone();
         let replies = self.replies.clone();
         let queued = self.queued.clone();
-        let turn_errors = self.turn_errors.clone();
         tokio::spawn(async move {
             loop {
-                if let Some(rx) = reply.take() {
-                    if let Ok(Err(e)) = rx.await {
-                        acp_prompt_error(log.clone(), turn_errors.clone(), e, sent, after);
-                    }
+                let r = rx.await;
+                if let Ok(Err(e)) = r {
+                    let msg = e
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("the prompt failed")
+                        .to_string();
+                    log.lock().upsert(
+                        EventDraft::new(
+                            format!("dsh-error:{}", crate::util::now_ms()),
+                            "error",
+                            crate::util::now_rfc3339(),
+                            json!({ "message": msg }),
+                        ),
+                        true,
+                    );
                 }
-                let next_prompt = {
+                let next = {
                     let mut q = queued.lock();
-                    let mut st = state.lock();
-                    st.active_tools.clear();
-                    if st.liveness != Liveness::Live {
-                        q.clear();
-                        prompting.store(false, Ordering::SeqCst);
-                        break;
-                    }
-                    if let Some(next) = q.pop_front() {
-                        next
+                    if state.lock().liveness == Liveness::Live {
+                        q.pop_front()
                     } else {
-                        // Release ownership while holding the sender's queue lock. A concurrent
-                        // send must either be consumed here or start its own prompt.
-                        st.status = "idle";
-                        st.last_active_at_ms = crate::util::now_ms();
-                        drop(st);
-                        prompting.store(false, Ordering::SeqCst);
-                        if !super::log_turn_running(&log) {
-                            log.lock().upsert(
-                                EventDraft::new(
-                                    super::ROLLING_STATUS_ID,
-                                    "status",
-                                    crate::util::now_rfc3339(),
-                                    json!({ "state": "idle" }),
-                                ),
-                                true,
-                            );
-                        }
-                        break;
+                        q.clear();
+                        None
                     }
                 };
-                sent = crate::util::now_ms();
-                after = log.lock().last_seq();
-                match write_dsh_prompt(&stdin, &next_id, &replies, &state, &sid, &next_prompt).await
-                {
-                    Ok(rx) => reply = Some(rx),
-                    Err(e) => prompt_error(&log, &e.message),
+                if let Some(next_text) = next {
+                    match write_dsh_prompt(&stdin, &next_id, &replies, &state, &sid, &next_text)
+                        .await
+                    {
+                        Ok(next_rx) => {
+                            rx = next_rx;
+                            continue;
+                        }
+                        Err(e) => {
+                            log::warn!("[dsh] failed to dispatch queued prompt: {}", e.message);
+                        }
+                    }
                 }
+                prompting.store(false, Ordering::SeqCst);
+                {
+                    let mut st = state.lock();
+                    if st.liveness == Liveness::Live && st.status != "waiting" {
+                        st.status = "idle";
+                    }
+                    st.last_active_at_ms = crate::util::now_ms();
+                }
+                // The prompt settled (finished, cancelled or failed). Unless the log still shows the
+                // turn open (its `turn/end` arrives with the next tail and publishes itself), say so
+                // now: the status relay refreshes the phone's summary on this event.
+                if !super::log_turn_running(&log) {
+                    log.lock().upsert(
+                        EventDraft::new(
+                            super::ROLLING_STATUS_ID,
+                            "status",
+                            crate::util::now_rfc3339(),
+                            json!({ "state": "idle" }),
+                        ),
+                        true,
+                    );
+                }
+                break;
             }
         });
-        accepted
+        Ok(())
     }
 
     async fn interrupt(&self) -> ApiResult<()> {
@@ -851,9 +710,6 @@ impl ManagedSession for ManagedDsh {
         };
         let outcome = match decision {
             "abort" | "cancel" => json!({ "outcome": "cancelled" }),
-            "deny" if option_for(&pending.options, "deny").is_none() => {
-                json!({ "outcome": "cancelled" })
-            }
             d => match option_for(&pending.options, d) {
                 Some(option_id) => json!({ "outcome": "selected", "optionId": option_id }),
                 None => {
@@ -862,23 +718,10 @@ impl ManagedSession for ManagedDsh {
                 }
             },
         };
-        if let Err(e) = self.write_line(
+        self.write_line(
             &json!({ "jsonrpc": "2.0", "id": pending.rpc_id, "result": { "outcome": outcome } }),
         )
-        .await {
-            let mut open = self.pending.lock();
-            if self.state.lock().liveness == Liveness::Live {
-                open.insert(request_id.to_owned(), pending);
-            } else {
-                self.log.lock().update(&pending.event_id, true, |e| {
-                    e.data["resolved"] = json!(true);
-                    e.data["decision"] = json!("cancelled");
-                    e.data["by"] = json!("agent");
-                });
-                self.resolved.lock().insert(request_id.to_owned(), "agent".into());
-            }
-            return Err(e);
-        }
+        .await?;
         self.resolved
             .lock()
             .insert(request_id.to_string(), by.to_string());
@@ -888,10 +731,7 @@ impl ManagedSession for ManagedDsh {
             e.data["by"] = json!(by);
         });
         if self.pending.lock().is_empty() {
-            let mut st = self.state.lock();
-            if st.liveness == Liveness::Live {
-                st.status = "busy";
-            }
+            self.state.lock().status = "busy";
         }
         if decision == "abort" {
             let _ = self.interrupt().await;
@@ -903,107 +743,5 @@ impl ManagedSession for ManagedDsh {
         if let Some(mut c) = self.child.lock().take() {
             let _ = c.start_kill();
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn image_only_prompts_and_saved_image_refs_remain_visible() {
-        let image = ImageAttachment {
-            name: None,
-            media_type: "image/png".into(),
-            data_base64: "bytes".into(),
-        };
-        let prompt = DshPrompt {
-            text: String::new(),
-            images: vec![image],
-        };
-        assert_eq!(
-            prompt.content(),
-            vec![json!({"type":"image","mimeType":"image/png","data":"bytes"})]
-        );
-        let mut parser = DshParser::new();
-        let saved = parser.feed(&json!({"type":"user/message","data":{"source":{"kind":"user"},"id":"image-only","content":[{"type":"image","attachment":{"attachmentId":"private-ref","mediaType":"image/png"}}]}}));
-        assert_eq!(saved.len(), 1);
-        assert_eq!(saved[0].kind, "user_message");
-        assert_eq!(saved[0].data["images"], 1);
-        assert!(parser.title.is_none());
-        assert!(!saved[0].data.to_string().contains("private-ref"));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn acp_and_durable_turn_errors_converge_in_either_order() {
-        for durable_first in [false, true] {
-            let log = Arc::new(Mutex::new(SessionLog::new("dsh:test", None)));
-            let pending = PendingTurnErrors::default();
-            let mut parser = DshParser {
-                acp_errors: Some(pending.clone()),
-                ..Default::default()
-            };
-            let time = crate::util::now_ms();
-            let record = json!({"type":"turn/end","seq":8,"time":time,"data":{"turn":1,"reason":{"kind":"error","error":{"message":"Provider unavailable","code":"API"}}}});
-            let mut replay = || {
-                for event in parser.feed(&record) {
-                    log.lock().upsert(event, false);
-                }
-            };
-            if durable_first {
-                replay();
-            }
-            acp_prompt_error(
-                log.clone(),
-                pending.clone(),
-                json!({"code":-32603,"message":"Internal error: turn failed: Provider unavailable"}),
-                time - 1,
-                0,
-            );
-            tokio::task::yield_now().await;
-            tokio::time::advance(Duration::from_secs(1)).await;
-            tokio::task::yield_now().await;
-            if !durable_first {
-                replay();
-            }
-            let stored = log.lock();
-            assert_eq!(stored.iter().filter(|e| e.kind == "error").count(), 1);
-            assert_eq!(
-                stored.iter().find(|e| e.kind == "error").unwrap().data["code"],
-                "API"
-            );
-            assert!(pending.lock().is_empty());
-        }
-    }
-
-    #[test]
-    fn id_only_acp_permission_uses_the_advertised_call_and_exact_scope() {
-        let options = [
-            json!({"kind":"allow_once","optionId":"allow-once"}),
-            json!({"kind":"reject_once","optionId":"reject"}),
-        ];
-        let cached = json!({"sessionUpdate":"tool_call","kind":"other","title":"pwsh","toolCallId":"c1","rawInput":{"command":"echo API_KEY=secret","token":"private"}});
-        let card = ManagedDsh::permission_card(
-            "r",
-            std::path::Path::new("."),
-            &json!({"toolCallId":"c1"}),
-            &cached,
-            &options,
-        );
-        assert_eq!(card.parent_id.as_deref(), Some("tc:c1"));
-        assert_eq!(card.data["kind"], "command");
-        assert_eq!(card.data["command"], "echo [REDACTED]");
-        assert_eq!(card.data["title"], card.data["command"]);
-        assert!(!card.data.to_string().contains("private"));
-        assert_eq!(card.data["options"].as_array().unwrap().len(), 2);
-        assert_eq!(option_for(&options, "allow").as_deref(), Some("allow-once"));
-        assert_eq!(option_for(&options, "allow_session"), None);
-        let remember = [json!({"kind":"allow_always","optionId":"remember"})];
-        assert_eq!(option_for(&remember, "allow"), None);
-        assert_eq!(option_for(&remember, "deny"), None);
-        assert_eq!(
-            option_for(&remember, "allow_session").as_deref(),
-            Some("remember")
-        );
     }
 }

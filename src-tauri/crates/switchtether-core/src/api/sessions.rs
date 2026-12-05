@@ -684,7 +684,6 @@ async fn approve(
             .agents
             .respond(&id, &request_id, &body.decision, body.message, body.updated_input, None, "phone")
             .await?;
-        let decision = r["decision"].as_str().unwrap_or(&body.decision);
         c.registry.audit(
             Some(dev.id()),
             "session.approval",
@@ -692,10 +691,10 @@ async fn approve(
             &body.decision,
             Some(&request_id),
         );
-        c.stats.approval(dev.id(), &id, decision);
+        c.stats.approval(dev.id(), &id, &body.decision);
         c.events.publish(
             "approval.resolved",
-            json!({ "sessionId": id, "requestId": request_id, "decision": decision, "by": "phone" }),
+            json!({ "sessionId": id, "requestId": request_id, "decision": body.decision, "by": "phone" }),
         );
         Ok(r)
     })

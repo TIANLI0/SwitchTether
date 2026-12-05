@@ -336,28 +336,10 @@ fn tool_category(name: &str) -> &'static str {
 }
 
 fn parse_args(raw: &Value) -> Value {
-    let mut value = match raw {
+    match raw {
         Value::String(s) => serde_json::from_str(s).unwrap_or_else(|_| json!({ "raw": s })),
         other => other.clone(),
-    };
-    crate::redact::redact_json(&mut value);
-    fn redact_strings(value: &mut Value) {
-        match value {
-            Value::Object(fields) => {
-                for (key, value) in fields {
-                    // Opaque native tool and agent IDs are required for navigation.
-                    if key != "id" && !key.ends_with("Id") && !key.ends_with("_id") {
-                        redact_strings(value);
-                    }
-                }
-            }
-            Value::Array(items) => items.iter_mut().for_each(redact_strings),
-            Value::String(text) => *text = crate::redact::redact_text(text),
-            _ => {}
-        }
     }
-    redact_strings(&mut value);
-    value
 }
 
 fn tool_title(name: &str, input: &Value) -> String {
@@ -509,9 +491,8 @@ pub fn meta_line(line: &[u8]) -> bool {
 #[derive(Default)]
 pub struct DshParser {
     seen_messages: std::collections::HashSet<String>,
-    calls: HashMap<String, DshTool>,
-    /// Surface sequence referenced when dsh shortens a tool result in the model context.
-    result_calls: HashMap<u64, String>,
+    /// callId -> (event id, data) of tool calls, to update their status.
+    calls: HashMap<String, (String, Value)>,
     /// child session id -> (event id, data) of sub-agent rows.
     subagents: HashMap<String, (String, Value)>,
     pub title: Option<String>,
@@ -526,8 +507,6 @@ pub struct DshParser {
     /// Title / model / effort from the log; mirrored into `meta_sink` when set.
     pub meta: DshMeta,
     meta_sink: Option<std::sync::Arc<parking_lot::Mutex<DshMeta>>>,
-    // ACP may report a turn failure before its durable turn/end reaches the tail.
-    acp_errors: Option<managed::PendingTurnErrors>,
     /// The session is controlled through ACP or the bridge plugin, which raise their own
     /// approval cards: approvals recorded in the log are not shown a second time.
     controlled: bool,
@@ -535,33 +514,6 @@ pub struct DshParser {
     turn: Option<u64>,
     /// Approvals asked in the log and not yet decided: id -> (tool, call id, reason).
     asked: HashMap<String, (String, Option<String>, Option<String>)>,
-}
-
-struct DshTool {
-    event: EventDraft,
-    // Foreground shells also register a job. Show it as background work only if
-    // requested at launch or if the foreground wait actually timed out.
-    job: Option<DshJob>,
-}
-
-struct DshJob {
-    id: String,
-    status: &'static str,
-    finished_at: Option<String>,
-    summary: Option<String>,
-}
-
-impl DshTool {
-    fn show_job(&mut self) {
-        if let Some(job) = &self.job {
-            let data = &mut self.event.data;
-            data["background"] = json!(true);
-            data["taskId"] = json!(job.id);
-            data["status"] = json!(job.status);
-            data["finishedAt"] = json!(job.finished_at);
-            data["backgroundSummary"] = json!(job.summary);
-        }
-    }
 }
 
 /// Rolling status event of a session (hidden from the timeline, drives busy / idle).
@@ -605,15 +557,6 @@ impl DshParser {
     }
 
     pub fn feed(&mut self, rec: &Value) -> Vec<EventDraft> {
-        if rec["type"] == "tool/result" {
-            if let (Some(seq), Some(call)) = (
-                rec["seq"].as_u64(),
-                rec.pointer("/data/message/toolCallId")
-                    .and_then(Value::as_str),
-            ) {
-                self.result_calls.insert(seq, call.to_owned());
-            }
-        }
         if rec.pointer("/surfaceOp/op").and_then(Value::as_str) == Some("replace") {
             return vec![];
         }
@@ -676,33 +619,16 @@ impl DshParser {
                         .and_then(Value::as_str)
                         .unwrap_or("the turn failed")
                         .to_string();
-                    let message = crate::redact::redact_text(&message);
-                    let pending = self.acp_errors.as_ref().and_then(|errors| {
-                        let time = rec["time"].as_i64()?;
-                        let mut errors = errors.lock();
-                        let at = errors.iter().position(|e| {
-                            e.message == message && e.sent <= time && time <= e.received
-                        })?;
-                        errors.remove(at)
-                    });
                     out.push(EventDraft::new(
-                        pending.map_or_else(|| format!("turn-end:{seq}"), |e| e.id),
+                        format!("turn-end:{seq}"),
                         "error",
                         ts.clone(),
                         json!({
-                            "message": message,
+                            "message": crate::redact::redact_text(&message),
                             "code": data.pointer("/reason/error/code"),
                             "turn": turn,
                         }),
                     ));
-                }
-                if is_stopped(&kind) || kind == "error" {
-                    for call in self.calls.values_mut().filter(|c| {
-                        c.event.data["status"] == "running" && c.event.data["background"] != true
-                    }) {
-                        call.event.data["status"] = json!("interrupted");
-                        out.push(call.event.clone());
-                    }
                 }
                 self.last_end = Some(kind);
                 // Approvals still open when the turn ended were withdrawn.
@@ -799,9 +725,6 @@ impl DshParser {
                 self.subagent_row(child, None, label, &ts)
             }
             "todo/write" => todo_plan(&data, &ts).into_iter().collect(),
-            kind @ ("job/registered" | "job/settled") => {
-                self.job_update(kind, &data, &ts).into_iter().collect()
-            }
             "command/run" => command_run(&data, &ts).into_iter().collect(),
             "command/done" => {
                 let text = data.get("text").and_then(Value::as_str).unwrap_or_default();
@@ -820,45 +743,6 @@ impl DshParser {
                     json!({ "subtype": "command", "text": p }),
                 )]
             }
-            kind @ ("compaction/start" | "compaction/end") => {
-                let Some(id) = data["compactionId"].as_str().filter(|id| !id.is_empty()) else {
-                    return vec![];
-                };
-                let (state, text) = if kind == "compaction/start" {
-                    ("running", "Compacting conversation")
-                } else if !data["error"].is_null() {
-                    ("failed", "Conversation compaction failed")
-                } else {
-                    ("completed", "Conversation compacted")
-                };
-                let mut event = EventDraft::new(
-                    format!("compact:{id}"),
-                    "system",
-                    ts,
-                    json!({"subtype":if state == "completed" { "compacted" } else { "compaction" },"status":state,"text":text}),
-                );
-                if let Some(error) = data["error"].as_str() {
-                    event.data["detail"] = json!(clip(&crate::redact::redact_text(error), 600).0);
-                }
-                vec![event]
-            }
-            "compaction/prune" => {
-                let Some(seqs) = data["shadowedSeqs"].as_array() else {
-                    return vec![];
-                };
-                let mut out = Vec::new();
-                for seq in seqs.iter().filter_map(Value::as_u64) {
-                    if let Some(call) = self
-                        .result_calls
-                        .get(&seq)
-                        .and_then(|id| self.calls.get_mut(id))
-                    {
-                        call.event.data["contextPruned"] = json!(true);
-                        out.push(call.event.clone());
-                    }
-                }
-                out
-            }
             "compaction/summary" => {
                 let id = data
                     .get("compactionId")
@@ -871,7 +755,7 @@ impl DshParser {
                         format!("compact:{id}"),
                         "system",
                         ts.clone(),
-                        json!({ "subtype": "compacted", "status":"completed", "text": "Conversation compacted" }),
+                        json!({ "subtype": "compacted", "text": "Conversation compacted" }),
                     ),
                     EventDraft::new(
                         format!("compact:{id}:summary"),
@@ -966,12 +850,6 @@ impl DshParser {
             return vec![];
         }
         let text = content_text(data.get("content").unwrap_or(&Value::Null));
-        let image_count = data["content"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|block| block["type"] == "image")
-            .count();
         let kind = data
             .pointer("/source/kind")
             .and_then(Value::as_str)
@@ -982,21 +860,17 @@ impl DshParser {
             id
         };
         match kind {
-            "user" if !text.trim().is_empty() || image_count > 0 => {
-                if self.title.is_none() && !text.trim().is_empty() {
+            "user" if !text.trim().is_empty() => {
+                if self.title.is_none() {
                     self.title = Some(clip(&crate::redact::redact_text(&text), 120).0);
                 }
                 let (p, truncated) = clip(&text, 64 * 1024);
-                let mut user = EventDraft::new(
+                vec![EventDraft::new(
                     id,
                     "user_message",
                     ts,
                     json!({ "text": p, "truncated": truncated }),
-                );
-                if image_count > 0 {
-                    user.data["images"] = json!(image_count);
-                }
-                vec![user]
+                )]
             }
             "agent-message" => {
                 let (p, _) = clip(&text, 4 * 1024);
@@ -1086,68 +960,11 @@ impl DshParser {
             "status": "running",
         });
         let id = format!("tc:{call_id}");
+        self.calls
+            .insert(call_id.to_string(), (id.clone(), data.clone()));
         let mut d = EventDraft::new(id, "tool_call", ts.to_string(), data);
         d.parent_id = parent_call.map(|p| format!("tc:{p}"));
-        self.calls.insert(
-            call_id.to_owned(),
-            DshTool {
-                event: d.clone(),
-                job: None,
-            },
-        );
         vec![d]
-    }
-
-    fn job_update(&mut self, kind: &str, data: &Value, ts: &str) -> Option<EventDraft> {
-        let id = data["jobId"].as_str()?.trim();
-        let call = self
-            .calls
-            .get_mut(data.pointer("/toolCall/callId")?.as_str()?)?;
-        if id.is_empty() {
-            return None;
-        }
-        let status = if kind == "job/registered" {
-            if call
-                .job
-                .as_ref()
-                .is_some_and(|j| j.id == id && j.finished_at.is_some())
-            {
-                return None;
-            }
-            "running"
-        } else {
-            match data["status"].as_str()? {
-                "completed" => "completed",
-                "killed" | "cancelled" => "interrupted",
-                "failed" => "failed",
-                _ => return None,
-            }
-        };
-        call.job = Some(DshJob {
-            id: id.to_owned(),
-            status,
-            finished_at: (status != "running").then(|| {
-                data["finishedAt"]
-                    .as_i64()
-                    .map(crate::util::ms_to_rfc3339)
-                    .unwrap_or_else(|| ts.to_owned())
-            }),
-            summary: data["detail"]
-                .as_str()
-                .map(|s| clip(&crate::redact::redact_text(s), 600).0),
-        });
-        if call
-            .event
-            .data
-            .pointer("/input/run_in_background")
-            .and_then(Value::as_bool)
-            == Some(true)
-            || call.event.data["background"] == true
-        {
-            call.show_job();
-            return Some(call.event.clone());
-        }
-        None
     }
 
     fn tool_result(
@@ -1161,24 +978,12 @@ impl DshParser {
             return vec![];
         }
         let mut out = Vec::new();
-        let parent = self.calls.get(call_id).map(|call| call.event.id.clone());
-        if let Some(call) = self.calls.get_mut(call_id) {
-            let promoted = text
-                .trim_end()
-                .strip_suffix(']')
-                .and_then(|s| s.rsplit_once("; moved to background job "))
-                .map(|(_, id)| id);
-            if call.event.data["background"] == true
-                || call
-                    .job
-                    .as_ref()
-                    .is_some_and(|j| promoted == Some(j.id.as_str()))
-            {
-                call.show_job();
-            } else {
-                call.event.data["status"] = json!(if is_error { "failed" } else { "completed" });
-            }
-            out.push(call.event.clone());
+        let parent = self.calls.get(call_id).map(|(id, _)| id.clone());
+        if let Some((id, data)) = self.calls.get_mut(call_id) {
+            data["status"] = json!(if is_error { "failed" } else { "completed" });
+            let d = EventDraft::new(id.clone(), "tool_call", ts.to_string(), data.clone());
+            // Keep the original nesting: re-emitting must not lose the parent link.
+            out.push(d);
         }
         let (p, truncated) = clip(text, 16 * 1024);
         let mut r = EventDraft::new(
@@ -1393,117 +1198,6 @@ mod tests {
 
     fn feed_all(p: &mut DshParser, recs: &[Value]) -> Vec<EventDraft> {
         recs.iter().flat_map(|r| p.feed(r)).collect()
-    }
-
-    #[test]
-    fn background_jobs_follow_the_native_shell_past_its_tool_result() {
-        let mut p = DshParser::new();
-        let start = |id, background| json!({"type":"tool/ptc-dispatch-start","time":1000,"data":{"parentCallId":"root","subCallId":id,"name":"pwsh","arguments":{"run_in_background":background}}});
-        let job = |kind, call, id, status| json!({"type":kind,"time":2000,"data":{"jobId":id,"toolCall":{"callId":call},"status":status,"finishedAt":2000,"detail":"done"}});
-        let result = |call, text| json!({"type":"tool/ptc-dispatch","data":{"subCallId":call,"name":"pwsh","content":[{"type":"text","text":text}]}});
-        p.feed(&start("bg", true));
-        let running = p.feed(&job("job/registered", "bg", "j1", ""));
-        let active = &running[0];
-        assert_eq!(active.data["background"], true);
-        assert_eq!(active.parent_id.as_deref(), Some("tc:root"));
-        assert_eq!(
-            p.feed(&result("bg", "started job j1"))[0].data["status"],
-            "running"
-        );
-        p.feed(&start("fg", false));
-        assert!(p.feed(&job("job/registered", "fg", "j2", "")).is_empty());
-        assert!(p
-            .feed(&job("job/settled", "fg", "j2", "completed"))
-            .is_empty());
-        let foreground = p.feed(&result("fg", "ok"));
-        assert_eq!(foreground[0].data["status"], "completed");
-        assert!(foreground[0].data["background"].is_null());
-        p.feed(&start("stopped", false));
-        let stop = p.feed(&json!({"type":"turn/end","data":{"reason":{"kind":"aborted"}}}));
-        assert!(stop
-            .iter()
-            .any(|e| e.id == "tc:stopped" && e.data["status"] == "interrupted"));
-        assert!(stop.iter().all(|e| e.id != "tc:bg"));
-        let settled = p.feed(&job("job/settled", "bg", "j1", "killed"));
-        assert_eq!(settled[0].ts, active.ts);
-        assert_eq!(settled[0].data["status"], "interrupted");
-        assert_eq!(
-            settled[0].data["finishedAt"],
-            crate::util::ms_to_rfc3339(2000)
-        );
-        assert!(p.feed(&job("job/registered", "bg", "j1", "")).is_empty());
-        assert_eq!(
-            p.feed(&result("bg", "started job j1"))[0].data["status"],
-            "interrupted"
-        );
-        p.feed(&start("promoted", false));
-        p.feed(&job("job/registered", "promoted", "j3", ""));
-        p.feed(&job("job/settled", "promoted", "j3", "failed"));
-        let promoted = p.feed(&result(
-            "promoted",
-            "[still running after 30000ms; moved to background job j3]",
-        ));
-        assert_eq!(promoted[0].data["taskId"], "j3");
-        assert_eq!(promoted[0].data["status"], "failed");
-    }
-
-    #[test]
-    fn result_pruning_and_job_settlement_update_the_original_phone_card() {
-        let expected: Vec<crate::agents::model::AgentEvent> = serde_json::from_str(include_str!(
-            "../../../../../../protocol/fixtures/dsh_activity.json"
-        ))
-        .unwrap();
-        let mut parser = DshParser::new();
-        let rows = feed_all(
-            &mut parser,
-            &[
-                json!({"type":"tool/call","seq":1,"time":1000,"data":{"callId":"c1","name":"pwsh","arguments":{"command":"Write-Output ok","run_in_background":true}}}),
-                json!({"type":"job/registered","seq":2,"data":{"jobId":"j1","toolCall":{"callId":"c1"}}}),
-                json!({"type":"tool/result","seq":3,"data":{"message":{"toolCallId":"c1","content":[{"type":"text","text":"full output"}]}}}),
-                json!({"type":"job/settled","seq":4,"time":2000,"data":{"jobId":"j1","toolCall":{"callId":"c1"},"status":"completed","finishedAt":2000,"detail":"done"}}),
-                json!({"type":"compaction/prune","seq":5,"data":{"shadowedSeqs":[3],"shadowedTokenCount":2000}}),
-                json!({"type":"tool/result","seq":6,"surfaceOp":{"op":"replace","startSeq":3,"endSeq":3},"data":{"message":{"toolCallId":"c1","content":[{"type":"text","text":"short"}]}}}),
-                json!({"type":"compaction/end","seq":7,"time":3000,"data":{"compactionId":"k1","error":"Provider unavailable"}}),
-            ],
-        );
-        for wire in expected {
-            let row = rows.iter().rev().find(|e| e.id == wire.id).unwrap();
-            assert_eq!(row.ts, wire.ts);
-            assert_eq!(row.data, wire.data);
-        }
-        let results: Vec<_> = rows.iter().filter(|e| e.kind == "tool_result").collect();
-        assert_eq!(results.len(), 1);
-        assert_eq!(results[0].data["text"], "full output");
-    }
-
-    #[test]
-    fn compaction_lifecycle_preserves_its_summary_and_failure_reason() {
-        let mut p = DshParser::new();
-        let events = feed_all(
-            &mut p,
-            &[
-                json!({"type":"compaction/start","data":{"compactionId":"k1"}}),
-                json!({"type":"compaction/summary","data":{"compactionId":"k1","summary":[{"type":"text","text":"summary"}]}}),
-                json!({"type":"compaction/end","data":{"compactionId":"k1"}}),
-                json!({"type":"compaction/start","data":{"compactionId":"k2"}}),
-                json!({"type":"compaction/end","data":{"compactionId":"k2","error":"API_KEY=private failed"}}),
-            ],
-        );
-        assert_eq!(
-            events
-                .iter()
-                .filter(|e| e.id == "compact:k1")
-                .map(|e| &e.data["status"])
-                .collect::<Vec<_>>(),
-            ["running", "completed", "completed"]
-        );
-        assert!(events
-            .iter()
-            .any(|e| e.id == "compact:k1:summary" && e.data["text"] == "summary"));
-        let failed = events.last().unwrap();
-        assert_eq!(failed.id, "compact:k2");
-        assert_eq!(failed.data["status"], "failed");
-        assert_eq!(failed.data["detail"], "[REDACTED] failed");
     }
 
     #[test]
