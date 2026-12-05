@@ -106,12 +106,70 @@
       "questions": [
         {
           "title": "Which platform?",
+          "questionItemId": "[\"request_user_input_async\",\"ask\",0]",
           "options": [
             "Android",
             "Windows"
           ]
         }
       ]
+    }
+  },
+  {
+    "id": "cx-item-reply",
+    "seq": 8,
+    "sessionId": "codex:fixture",
+    "turnId": "t2",
+    "ts": "2026-12-05T00:01:00Z",
+    "kind": "user_message",
+    "data": {
+      "text": "Which platform? — Android",
+      "images": 0,
+      "imageItems": [],
+      "source": "unknown",
+      "questionAnswers": { "[\"request_user_input_async\",\"ask\",0]": "Android" }
+    }
+  },
+  {
+    "id": "req:cx-policy",
+    "seq": 9,
+    "sessionId": "codex:fixture",
+    "ts": "2026-12-05T00:02:00Z",
+    "kind": "approval_request",
+    "data": {
+      "requestId": "cx-policy", "kind": "command", "title": "Network request",
+      "options": [{ "id": "deny_host:0", "label": "Always deny host: repo.example", "ruleTarget": "repo.example" }],
+      "resolved": true, "by": "desktop", "decision": "deny_rule", "selectedOptionId": "deny_host:0"
+    }
+  },
+  {
+    "id": "req:cx-rules",
+    "seq": 10,
+    "sessionId": "codex:fixture",
+    "turnId": "t3",
+    "ts": "2026-12-06T00:00:00Z",
+    "kind": "approval_request",
+    "data": {
+      "requestId": "cx-rules", "kind": "command", "title": "Run command", "resolved": false,
+      "options": [
+        { "id": "allow", "label": "Allow" },
+        { "id": "allow_prefix:1", "label": "Always allow command prefix: [\"git\",\"status\"]", "ruleTarget": "[\"git\",\"status\"]" },
+        { "id": "deny_host:2", "label": "Always deny host: repo.example", "ruleTarget": "repo.example" },
+        { "id": "abort", "label": "Deny and stop" }
+      ]
+    }
+  },
+  {
+    "id": "plan:t3@child",
+    "seq": 11,
+    "sessionId": "codex:fixture",
+    "parentId": "cx-sa-child",
+    "turnId": "t3",
+    "ts": "2026-12-06T00:01:00Z",
+    "kind": "plan",
+    "data": {
+      "explanation": "The mobile tests depend on this change.",
+      "items": [{ "text": "Update the adapter", "status": "in_progress" }]
     }
   }
 ]

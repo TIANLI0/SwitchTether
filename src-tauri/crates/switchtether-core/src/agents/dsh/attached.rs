@@ -154,7 +154,7 @@ impl AttachedDsh {
         tokio::spawn(super::managed::follow_session_log(
             session_id,
             log,
-            me.meta.clone(),
+            super::DshParser::controlled(me.meta.clone()),
             move || state.lock().liveness == Liveness::Live,
         ));
         me

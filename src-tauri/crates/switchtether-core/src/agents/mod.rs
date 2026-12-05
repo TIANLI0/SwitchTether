@@ -4380,7 +4380,14 @@ impl AgentHub {
             ));
         }
         if let Some(c) = client_id.filter(|c| !c.is_empty() && c.len() <= 128) {
-            m.log().lock().expect_user_message(text, c);
+            let reply = if m.agent() == "codex" {
+                codex::rollout::question_reply(text).map(|(text, _)| text)
+            } else {
+                None
+            };
+            m.log()
+                .lock()
+                .expect_user_message(reply.as_deref().unwrap_or(text), c);
         }
         m.send_message_with_images(text, images).await?;
         // A Claude Code message SwitchTether sent carries this id: cancel it while it is queued.

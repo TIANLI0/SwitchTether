@@ -149,14 +149,15 @@ pub(super) fn voice_transcript(item: &Value, ts: &str, done: bool) -> Option<Eve
     Some(draft)
 }
 
-/// Async questions are suggestions delivered with an assistant message. They have no
-/// request id; the user's response goes through the ordinary conversation composer.
+/// Async questions have no pending RPC. Codex associates a normal user message with
+/// the original item and question index, including when earlier entries were filtered out.
 pub(super) fn async_questions(item: &Value) -> Vec<Value> {
     item["questions"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter_map(|q| {
+        .enumerate()
+        .filter_map(|(index, q)| {
             let title = q["title"].as_str()?.trim();
             if title.is_empty() {
                 return None;
@@ -168,7 +169,17 @@ pub(super) fn async_questions(item: &Value) -> Vec<Value> {
                 .filter_map(Value::as_str)
                 .map(crate::redact::redact_text)
                 .collect();
-            Some(json!({ "title": crate::redact::redact_text(title), "options": options }))
+            let mut question =
+                json!({ "title": crate::redact::redact_text(title), "options": options });
+            let accepts_reply = matches!(item["delivery"].as_str(), None | Some("async"));
+            if let Some(id) = item["id"]
+                .as_str()
+                .filter(|id| accepts_reply && !id.is_empty())
+            {
+                question["questionItemId"] =
+                    json!(json!(["request_user_input_async", id, index]).to_string());
+            }
+            Some(question)
         })
         .collect()
 }
@@ -219,6 +230,27 @@ pub(super) fn auto_review(id: &str, review: &Value, ts: &str) -> Option<EventDra
     ))
 }
 
+pub(super) fn plan(id: String, params: &Value, ts: &str) -> Option<EventDraft> {
+    let items: Vec<Value> = params["plan"]
+        .as_array()?
+        .iter()
+        .map(|step| {
+            json!({
+                "text": step["step"].as_str().map(crate::redact::redact_text),
+                "status": super::managed::plan_status(step.get("status"))
+            })
+        })
+        .collect();
+    let mut data = json!({ "items": items });
+    if let Some(explanation) = params["explanation"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+    {
+        data["explanation"] = json!(crate::redact::redact_text(explanation));
+    }
+    Some(EventDraft::new(id, "plan", ts, data))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -235,6 +267,72 @@ mod tests {
             "../../../../../../protocol/fixtures/codex_activity.json"
         ))
         .unwrap()
+    }
+
+    #[test]
+    fn child_plans_patches_and_errors_stay_with_their_thread() {
+        let log = Arc::new(Mutex::new(SessionLog::new("codex:fixture", None)));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let th = ManagedCodex::attached(
+            "codex:fixture".into(),
+            CodexConn::new(tx, "desktop_app", PathBuf::from(".")),
+            "parent".into(),
+            PathBuf::from("."),
+            log.clone(),
+        );
+        let msg = json!({"turnId":"t3","plan":[{"step":"Update the adapter","status":"inProgress"}],"explanation":"The mobile tests depend on this change."});
+        let expected = fixture()
+            .into_iter()
+            .find(|e| e.id == "plan:t3@child")
+            .unwrap();
+        th.on_notification("turn/plan/updated", json!({"turnId":"t3","plan":[]}));
+        th.on_subagent_notification("child", "turn/plan/updated", msg.clone());
+        let saved = CodexParser::new().feed(&json!({"type":"response_item","payload":{"type":"function_call","name":"update_plan","call_id":"plan","arguments":msg.to_string()}}));
+        assert_eq!(
+            saved.iter().find(|e| e.kind == "plan").unwrap().data,
+            expected.data
+        );
+        for (thread, path) in [("parent", "root.txt"), ("child", "child.txt")] {
+            let params = json!({"turnId":"t3","itemId":"patch","changes":[{"path":path,"kind":{"type":"update"},"diff":"-a\n+b"}]});
+            if thread == "child" {
+                th.on_subagent_notification(thread, "item/fileChange/patchUpdated", params);
+            } else {
+                th.on_notification("item/fileChange/patchUpdated", params);
+            }
+        }
+        for retry in [true, true, false] {
+            th.on_subagent_notification(
+                "child",
+                "error",
+                json!({"turnId":"t3","error":{"message":"Failed"},"willRetry":retry}),
+            );
+        }
+        let lg = log.lock();
+        let plan = lg.get(&expected.id).unwrap();
+        assert_eq!(plan.data, expected.data);
+        assert_eq!(plan.parent_id, expected.parent_id);
+        assert_eq!(lg.get("plan:t3").unwrap().data["items"], json!([]));
+        assert_eq!(
+            lg.get("fc:patch:0@child").unwrap().data["callId"],
+            "patch@child"
+        );
+        assert_eq!(
+            lg.get("fc:patch:0@child").unwrap().data["path"],
+            "child.txt"
+        );
+        assert_eq!(lg.get("fc:patch:0").unwrap().data["path"], "root.txt");
+        assert_eq!(
+            lg.iter()
+                .find(|e| e.kind == "error" && e.parent_id == expected.parent_id)
+                .unwrap()
+                .turn_id
+                .as_deref(),
+            Some("t3")
+        );
+        assert_eq!(
+            lg.get("retry:t3@child").unwrap().parent_id,
+            expected.parent_id
+        );
     }
 
     #[test]
@@ -272,10 +370,49 @@ mod tests {
         let questions = json!([{"title":"Which platform?","options":["Android","Windows"]}]);
         session.on_notification("item/completed", json!({"turnId":"t","item":{"type":"agentMessage","id":"ask","text":"","questions":questions}}));
         let saved = parser.feed(&json!({"type":"event_msg","payload":{"type":"item_completed","item":{"type":"AgentMessage","id":"ask","content":[],"questions":questions}}}));
-        assert_eq!(saved[0].data["questions"], questions);
+        let wire_questions = &expected
+            .iter()
+            .find(|e| e.id == "cx-item-ask")
+            .unwrap()
+            .data["questions"];
+        assert_eq!(&saved[0].data["questions"], wire_questions);
+        let history = parser.feed(&json!({"type":"event_msg","payload":{"type":"item_completed","item":{"type":"agentMessage","text":"A saved response","id":"plain"}}}));
+        assert_eq!(history[0].data["text"], "A saved response");
+        let with_gap = async_questions(
+            &json!({"id":"ask","delivery":"async","questions":[{},{"title":"Notes?"}]}),
+        );
+        assert_eq!(
+            with_gap[0]["questionItemId"],
+            r#"["request_user_input_async","ask",1]"#
+        );
+        let key = &wire_questions[0]["questionItemId"];
+        let body = json!([{"questionItemId":key,"question":"Which platform?","answer":"Android"}]);
+        let reply = format!(
+            "<send_user_message_question_reply>\n{body}\n</send_user_message_question_reply>"
+        );
+        let input = json!([{"type":"text","text":reply}]);
+        session.on_notification(
+            "item/completed",
+            json!({"turnId":"t2","item":{"type":"userMessage","id":"reply","content":input}}),
+        );
+        let replay = parser
+            .feed(&json!({"type":"event_msg","payload":{"type":"user_message","message":reply}}));
+        let expected_reply = &expected
+            .iter()
+            .find(|e| e.id == "cx-item-reply")
+            .unwrap()
+            .data;
+        assert_eq!(
+            log.lock().get("cx-item-reply").unwrap().data,
+            *expected_reply
+        );
+        assert_eq!(
+            replay[0].data["questionAnswers"],
+            expected_reply["questionAnswers"]
+        );
         assert_eq!(
             log.lock().get("cx-item-ask").unwrap().data["questions"],
-            questions
+            *wire_questions
         );
         assert_eq!(
             log.lock().get("cx-item-ask").unwrap().data,

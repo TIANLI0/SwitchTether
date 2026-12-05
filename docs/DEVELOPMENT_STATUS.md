@@ -4,6 +4,17 @@ Last updated: 2026-11-17. Statuses: **DONE** (implemented and covered by passing
 tests or recorded live verification), **PARTIAL**, **BLOCKED** (upstream limitation, evidence
 in docs/research), **UNTESTED**, **TODO**.
 
+## Codex and dsh event adapters (2026-12-06)
+
+- With Codex CLI 0.173.0 and an isolated local Responses provider, Remote Core selected a native `git status` prefix rule, received the tool result, cancelled a synchronous question in plan mode and received the final answer. A separate native run confirmed that Codex saved the rule in its temporary home. Network allow/deny proposals are covered by protocol tests.
+- An idle app-server returned JSON-RPC `-32600` for both steering and interruption in the native test. Regression tests exercise one new turn after a rejected steer, duplicate-send prevention, mode selection across a failed turn start, and routing child plans, file patches and errors to the correct thread.
+- On this Windows host the broader local-provider smoke passed review, compaction, interruption, full-access file creation and same-thread resume. The approved directory creation under `untrusted` failed. Direct Codex app-server also returned `CreateProcessAsUserW failed: 5` when starting the PowerShell process in its unelevated sandbox after approval.
+- Codex async questions retain their native item and index. A phone can answer a subset and continue writing its existing draft. Live and saved user replies expose the same per-question answers. Approvals resolved in Codex Desktop distinguish saved allow and deny rules. Empty permission grants remain denials.
+- dsh projects compaction progress, failure reasons and background shell job registration and settlement. When the model context shortens a tool result, the expanded tool card explains the change and keeps the full output available. Foreground shell registration stays off the background-task list until dsh actually promotes the job.
+- dsh ACP permission requests can refer to an earlier tool update by ID. The card shows that call's command or file target and offers the permission scopes the agent advertised. Managed prompts drain in send order across turn boundaries. A reported turn failure and its durable error share one row. An image-capable ACP profile accepts inline images, including in a queued prompt.
+- A local Responses API test with Codex CLI 0.173.0 exercised the structured reply through a managed session and the Remote Core message echo. Live async question generation is fixture-tested. A read-only replay of 24 dsh logs yielded 33 background jobs (23 completed, 10 interrupted).
+- Real dsh 0.2.2-rc.1 received three queued messages in order through Remote Core with a local test provider. The image-capable test profile delivered a PNG on the second turn. A separate run with unavailable credentials produced exactly three error rows for three failed turns.
+
 ## Repository / fork
 
 | Item | Status | Evidence |
@@ -729,7 +740,7 @@ on this machine, the phone UI on a device.
 
 - Rollout `user` messages that Codex writes itself are no longer shown as the user's: besides
   `<environment_context>` / AGENTS.md / permissions, also `<turn_aborted>`, `<recommended_plugins>`,
-  `<external_codex_apps_open_page>`, `<send_user_message_question_reply>`, `<heartbeat>`,
+  `<external_codex_apps_open_page>`, malformed `<send_user_message_question_reply>` frames, `<heartbeat>`,
   `<realtime_delegation>`, image wrappers, and any message that is one whole `<snake_case …>…</…>` block.
   Codex Desktop's "# Files mentioned by the user:" / `<in-app-browser-context>` wrappers are reduced to the
   text after "## My request for Codex:" (mentioned files listed under it); the same applies to live

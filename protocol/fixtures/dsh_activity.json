@@ -1,0 +1,35 @@
+[
+  {
+    "id": "tc:c1",
+    "seq": 1,
+    "sessionId": "dsh:fixture",
+    "ts": "1970-01-01T00:00:01.000Z",
+    "kind": "tool_call",
+    "data": {
+      "callId": "c1",
+      "name": "pwsh",
+      "title": "Write-Output ok",
+      "category": "shell",
+      "input": { "command": "Write-Output ok", "run_in_background": true },
+      "background": true,
+      "taskId": "j1",
+      "status": "completed",
+      "finishedAt": "1970-01-01T00:00:02.000Z",
+      "backgroundSummary": "done",
+      "contextPruned": true
+    }
+  },
+  {
+    "id": "compact:k1",
+    "seq": 2,
+    "sessionId": "dsh:fixture",
+    "ts": "1970-01-01T00:00:03.000Z",
+    "kind": "system",
+    "data": {
+      "subtype": "compaction",
+      "status": "failed",
+      "text": "Conversation compaction failed",
+      "detail": "Provider unavailable"
+    }
+  }
+]

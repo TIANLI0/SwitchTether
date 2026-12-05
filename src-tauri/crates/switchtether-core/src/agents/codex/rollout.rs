@@ -185,8 +185,50 @@ pub(crate) fn strip_ide_context(text: &str) -> String {
     }
 }
 
+/// Native Codex replies are user input embedded in a tagged JSON block. Only
+/// display well-formed question replies, and keep other internal frames hidden.
+pub(crate) fn question_reply(text: &str) -> Option<(String, Value)> {
+    let body = text
+        .trim()
+        .strip_prefix("<send_user_message_question_reply>")?
+        .strip_suffix("</send_user_message_question_reply>")?;
+    let entries: Vec<Value> = serde_json::from_str(body).ok()?;
+    let mut lines = Vec::new();
+    let mut answers = serde_json::Map::new();
+    for entry in entries {
+        let key: (String, String, u64) =
+            serde_json::from_str(entry["questionItemId"].as_str()?).ok()?;
+        if key.0 != "request_user_input_async" || key.1.is_empty() {
+            return None;
+        }
+        let answer = entry["answer"].as_str()?;
+        let question = entry["question"].as_str().unwrap_or_default();
+        answers.insert(
+            json!([key.0, key.1, key.2]).to_string(),
+            json!(crate::redact::redact_text(answer)),
+        );
+        lines.push(if question.is_empty() {
+            answer.to_owned()
+        } else {
+            format!("{question} — {answer}")
+        });
+    }
+    (!lines.is_empty()).then(|| {
+        (
+            crate::redact::redact_text(&lines.join("\n")),
+            Value::Object(answers),
+        )
+    })
+}
+
 /// The text to show for a user message, or `None` when it is injected context.
 pub(crate) fn user_display_text(text: &str) -> Option<String> {
+    if text
+        .trim_start()
+        .starts_with("<send_user_message_question_reply>")
+    {
+        return question_reply(text).map(|(text, _)| text);
+    }
     if is_injected_context(text) {
         return None;
     }
@@ -535,7 +577,11 @@ impl CodexParser {
         record: UserRecord,
         ts: &str,
     ) -> Vec<EventDraft> {
-        let text = user_display_text(&text).unwrap_or_default();
+        let reply = question_reply(&text);
+        let (text, answers) = match reply {
+            Some((text, answers)) => (text, Some(answers)),
+            None => (user_display_text(&text).unwrap_or_default(), None),
+        };
         if text.is_empty() && image_count == 0 {
             return vec![];
         }
@@ -577,7 +623,13 @@ impl CodexParser {
                 if native_turn {
                     last.draft.turn_id = self.current_turn.clone();
                 }
-                if canonical_text || update_images || native_turn {
+                let update_answers = answers
+                    .as_ref()
+                    .is_some_and(|a| last.draft.data.get("questionAnswers") != Some(a));
+                if let Some(answers) = answers {
+                    last.draft.data["questionAnswers"] = answers;
+                }
+                if canonical_text || update_images || native_turn || update_answers {
                     return vec![last.draft.clone()];
                 }
                 return vec![];
@@ -594,6 +646,9 @@ impl CodexParser {
             json!({ "text": p, "images": image_count, "imageItems": images, "source": "unknown", "truncated": truncated }),
         );
         d.turn_id = self.current_turn.clone();
+        if let Some(answers) = answers {
+            d.data["questionAnswers"] = answers;
+        }
         self.last_user = Some(UserMessage {
             records: vec![record],
             draft: d.clone(),
@@ -603,7 +658,9 @@ impl CodexParser {
 
     fn assistant_message(&mut self, item: &Value, ts: &str) -> Vec<EventDraft> {
         self.last_user = None;
-        let text = message_text(item.get("content").unwrap_or(&Value::Null));
+        let text = s(item, "text")
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| message_text(&item["content"]));
         let questions = super::activity::async_questions(item);
         if text.trim().is_empty() && questions.is_empty() {
             return vec![];
@@ -754,17 +811,8 @@ impl CodexParser {
             self.spawn_inputs.insert(call_id.clone(), input.clone());
         }
         if name == "update_plan" {
-            if let Some(items) = input.get("plan").and_then(|v| v.as_array()) {
-                let items: Vec<Value> = items
-                    .iter()
-                    .map(|i| json!({ "text": i.get("step"), "status": super::managed::plan_status(i.get("status")) }))
-                    .collect();
-                out.push(EventDraft::new(
-                    format!("cx-plan-{call_id}"),
-                    "plan",
-                    ts,
-                    json!({ "items": items }),
-                ));
+            if let Some(plan) = super::activity::plan(format!("cx-plan-{call_id}"), &input, ts) {
+                out.push(plan);
             }
         }
         if name == "apply_patch" {
@@ -1642,6 +1690,21 @@ mod tests {
         ] {
             assert_eq!(user_display_text(t).as_deref(), Some(t), "{t}");
         }
+    }
+
+    #[test]
+    fn native_async_replies_survive_history_without_the_transport_wrapper() {
+        let entries = json!([
+            {"questionItemId": r#"["request_user_input_async","ask",0]"#, "question":"OS?", "answer":"Android"},
+            {"questionItemId": r#"["request_user_input_async","ask",2]"#, "question":"Notes?", "answer":"A, B\nC"}
+        ]);
+        let frame = format!(
+            "<send_user_message_question_reply>\n{entries}\n</send_user_message_question_reply>"
+        );
+        let mut parser = CodexParser::new();
+        let row = parser.feed(&json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":frame}]}}));
+        assert_eq!(row[0].data["text"], "OS? — Android\nNotes? — A, B\nC");
+        assert!(user_display_text(&frame.replace("request_user_input_async", "unknown")).is_none());
     }
 
     #[test]

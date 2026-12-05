@@ -363,7 +363,7 @@ secret is ≥ 16 chars). The redaction reuses CC Switch's sensitive-key classifi
   `model/list`, `source: "agent"`); otherwise the aliases every installation accepts (`source: "builtin"`).
 - Attachments (feature `attachments`; any file type, ≤ 1 GiB each, ≤ 10 per message; an unfinished upload is dropped after 6 h; same device and session only): `POST /v1/sessions/{id}/attachments` `{name, size, mediaType?}` → `AttachmentView` `{attachmentId, name, size, received, complete, mediaType}` (fixture `attachment_view.json`), then `PUT /v1/sessions/{id}/attachments/{attachmentId}?offset=` raw chunks ≤ 8 MiB in order (wrong offset → 409 with `details.received`), `DELETE …/{attachmentId}` discards it. Refused for sessions the phone cannot send to. Files are stored under the desktop's data directory (`<data dir>/attachments/<date>/<id>/<name>`, kept 7 days, 4 GiB cap) — never in the project. Every agent receives them the same way: the message text gets a block starting `[SwitchTether attachments: …]` with one absolute path per line; images ≤ 3 MiB are also inlined for agents that accept images (Claude Code, Codex). SwitchTether-started Claude Code sessions get `--add-dir <attachments dir>`; other agents may ask for permission to read the path.
 - `POST /v1/sessions/{id}/interrupt` `{commandId}`
-- `POST /v1/sessions/{id}/approvals/{requestId}` `{commandId, decision: "allow"|"allow_session"|"deny"|"abort", message?, updatedInput?}`
+- `POST /v1/sessions/{id}/approvals/{requestId}` `{commandId, decision, message?, updatedInput?}`. Send the selected `options[].id` from that request. Common values are `allow`, `allow_session`, `deny` and `abort`.
   - `409 conflict` with `details.resolvedBy` if the request was already answered (by the desktop or another device).
 - `POST /v1/sessions/{id}/answers/{requestId}` `{commandId, answers?, action?: "submit"|"cancel"|"decline"}` — Agent questions & elicitations (single-select, multi-select, free text, cancel/decline).
   `answers` is keyed by question `id` (fallback: question text). Codex multi-select values are arrays of strings;
@@ -371,7 +371,7 @@ secret is ≥ 16 chars). The redaction reuses CC Switch's sensitive-key classifi
   Option `value`, when present, is submitted instead of its display label. See `agent_question.json`.
   **MCP elicitations** (an MCP server asks the user something; Codex `mcpServer/elicitation/request`, Claude Code's
   `elicitation` control request in a session SwitchTether started) arrive as the same `question` event with
-  `cancellable: true`, `elicitationMode` (`form` | `url` | null), `serverName`, `message` (Claude Code) and, for a URL
+  `cancellable: true`, `elicitationMode` (`form` | `url` | null), `serverName`, optional `message` and, for a URL
   elicitation, `url`. A form has one question per property of the requested schema (`id` = property name; `enum` /
   `oneOf` → options, boolean → `true` / `false`, array of enum → multi-select, anything else free text; `required`
   from the schema); for Claude Code the server's message is the text of a single question, or leads the first of
@@ -924,7 +924,29 @@ this change used `managed:<random>` ids that disappeared with the process.
     `hook_run` (one row per run id), `auto_review` (one row per review id, status and rationale in `detail`),
     `strict_review`, `auth_recovery` (provider, user-facing message, running or completed), `voice_transcript` (canonical realtime frames/segments with user or assistant role and streaming text), and `terminal_input` (a nonempty stdin write happened, scoped to the command). See
     [the shared activity fixture](../protocol/fixtures/codex_activity.json). Assistant messages may carry `questions`,
-    an array of `{title, options: [string]}`. An async question can be answered in the composer during or after the turn.
+    an array of `{title, options: [string], questionItemId?}`. The optional opaque key identifies one question
+    in the native item. For a writable root conversation, a client can send any answered subset as one ordinary
+    user message containing `<send_user_message_question_reply>`, a JSON array of `{questionItemId, question, answer}`,
+    and `</send_user_message_question_reply>`. A projected reply carries readable `text` and a `questionAnswers`
+    object keyed by the original question IDs. Scope the keys to their conversation and parent. Older question
+    rows without keys support drafting a text reply.
+    Codex command approvals can offer persistent command-prefix and network-host rules. Their request-scoped
+    option IDs start with `allow_prefix:`, `allow_host:` or `deny_host:`. Display the supplied label, or localize
+    it with the optional `ruleTarget` (the exact argument vector as JSON, or a host). Quick actions must be
+    among the offered IDs. The core sends the original proposal to Codex and records `allow_rule` or `deny_rule`
+    for the outcome. `selectedOptionId` identifies the saved rule among the card's options when available.
+    A Desktop response with an unrecognized native outcome records `resolved`.
+    Cancelling a synchronous Codex question sends the native empty answer map. Child turns scope plan,
+    patch, retry and error updates to their own timeline, including when they reuse a root item ID.
+  - dsh compaction updates one `system` row per native compaction ID. It carries `subtype: compaction` and
+    `status: running | failed` (with optional redacted `detail` on failure), or `subtype: compacted` and
+    `status: completed`. The summary keeps its own `compact_summary` row. A dsh shell job that runs in the
+    background updates its original `tool_call` with `background`, `taskId`, `status` and, on settlement,
+    `finishedAt` and optional `backgroundSummary`. Its initial tool result can arrive while the job is still running.
+    `contextPruned: true` on a tool call indicates that dsh shortened its result in the model context.
+    The timeline retains the original result and full-payload link.
+    Managed dsh sessions send image prompt blocks when ACP advertises `agentCapabilities.promptCapabilities.image`.
+    Saved dsh user messages report their native image count in `data.images`, including image-only messages.
   - A Codex session detail can include a `codexQueue` event with the stable id `cx-desktop-queue`.
     Its `desktop_queue` data contains `entries: [{text, attachments}]` (up to 30) and `hasMore`.
     An empty list clears a previously displayed queue. Each entry counts image/audio attachments without transmitting their contents or local paths.
@@ -956,8 +978,8 @@ this change used `managed:<random>` ids that disappeared with the process.
 | `tool_call` | `{ callId, name, title, category, input, status, server?, tool?, files?, background?, taskId?, backgroundSummary?, exitCode?, finishedAt? }` — `files`: `[{ path, offset?, limit? }]`, the files the step is about when `input` does not name them the Claude Code way (`input.file_path`): a Codex shell command that reads files (from Codex's `commandActions` / `parsed_cmd`, its `unknown` entries — most PowerShell — parsed again by the core) is `category: "read"` titled by the file, one that only lists or searches is `search`, anything else stays `shell` and still lists the files it clearly read; a Codex patch (`fileChange`, `apply_patch`) lists the files it changes. `offset` is 1-based, `limit` a line count, as in Claude Code's Read. Plan steps (`plan` items) use Claude Code's `pending` / `in_progress` / `completed` for every agent. — `category`: `shell`,`edit`,`write`,`read`,`search`,`web`,`mcp`,`task`,`todo`,`question`,`plan`,`other`; `status`: `pending`,`running`,`completed`,`failed`,`denied`,`interrupted`. A background shell (Claude Code `Bash` with `run_in_background`; `background: true`, `taskId` = its `backgroundTaskId`) stays `running` after its "started" `tool_result` and is updated in place by its task notification (`completed`, or `failed` for a non-zero exit code, with `backgroundSummary`/`exitCode`), or set `interrupted` when a `TaskStop`/`KillShell` result names it |
 | `tool_result` | `{ callId, isError, text, truncated, bytes, exitCode? }` (`text` ≤ 8 KiB; full output via `…/payload`) |
 | `file_change` | `{ callId?, path, oldPath?, change: "add"|"modify"|"delete"|"rename", diff, additions, deletions, truncated }` — for a Codex rename, `path` is the destination and `oldPath` is the source. |
-| `plan` | `{ items: [{ text, status: "pending"|"in_progress"|"completed" }] }` |
-| `approval_request` | `{ requestId, kind: "command"|"file_change"|"tool"|"network"|"other", title, detail, command?, cwd?, toolName?, input?, options: [{ id, label }] , resolved: false }` |
+| `plan` | `{ items: [{ text, status: "pending"|"in_progress"|"completed" }], explanation? }` |
+| `approval_request` | `{ requestId, kind: "command"|"file_change"|"tool"|"network"|"other", title, detail, command?, cwd?, toolName?, input?, options: [{ id, label, ruleTarget? }], resolved, decision?, selectedOptionId?, by? }` |
 | `approval_resolved` | `{ requestId, decision, by: "phone"|"desktop"|"other" }` |
 | `question` | `{ requestId, cancellable?, questions: [{ id, header, question, multiSelect, required?, allowOther?, isSecret?, options: [{ label, description, value? }] }], resolved, decision?, by?, answers? }` — once answered, `answers` maps question id → the chosen value(s) (secrets masked) wherever it was answered: on the phone, in the VS Code panel (its `updatedInput.answers`), in Codex Desktop (its reply to the request), or — read from a Claude Code transcript — the AskUserQuestion result (`toolUseResult.answers`; id `q:<tool use id>`, `decision: "answer"`, next to the tool row). Approvals answered in Codex Desktop carry its decision (`allow`, `allow_session`, `deny`, `abort`) with `by: "desktop"` |
 | `subagent` | `{ agentId, description, agentType?, model?, background, status: "running"|"completed"|"failed"|"interrupted", callId, summary?, result?, resultTruncated?, tokens?, toolUses?, durationMs?, activity?, agentPath?, finishedAt? }` — id `sa:<callId>` (Claude Code; Codex: `cx-sa-<child thread id>`), `parentId` = the Agent/Task (spawn) call. Claude Code 2.1.332+ ends a sub-agent with a `SubagentHandback` call `{message}`: in the sub-agent's own steps it is an `assistant_message` with that text (its acknowledging `tool_result` is dropped); the parent's Agent result then only says where the report went, so `result` is the hand-back report (`toolUseResult.handbackReport`, or the `<agent-message from="<agentId>">[Subagent hand-back] …` the parent transcript receives as a `queued_command` / peer user turn, which ends a running row). Agent messages (`origin.kind: "peer"`, `<agent-message …>`) are never `user_message`s. `result` never carries the `<usage>` block or the `agentId: … (use SendMessage …)` line (their counters go to `tokens` / `toolUses` / `durationMs`). A sub-agent row exists from the moment the agent starts and is updated in place: live counters and `activity` from stream-json `task_progress`, the end from its task notification (transcript `<task-notification>` or stream-json `system` `task_notification`) or its result. Codex multi-agent v2 rows come from `SubAgentActivity` (rollout `item_completed` / legacy `sub_agent_activity`, app-server `subAgentActivity` items) and take the child's `FINAL_ANSWER` mail as `result`; a child rollout skips the parent history it inherited as a fork. A notification for anything else (unknown task, monitor) is a `system` event with `subtype: "task_notification"`, `{status?, text}`. Task notifications and messages the user typed while the agent was busy are read both from `user` records and from mid-turn `attachment` records (`queued_command`, `commandMode` `task-notification` / `prompt`; the latter becomes a normal `user_message`) |

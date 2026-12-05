@@ -1187,10 +1187,9 @@ impl ManagedSession for ManagedAgy {
             },
             PendingKind::PermissionQuestion => {
                 let outcome = match decision {
-                    "abort" | "cancel" | "decline" => json!({ "outcome": "cancelled" }),
+                    "abort" | "cancel" | "decline" | "deny" => json!({ "outcome": "cancelled" }),
                     d => {
-                        let mapped = option_for(&pending.options, d)
-                            .or_else(|| option_for(&pending.options, "allow"));
+                        let mapped = option_for(&pending.options, d);
                         match mapped {
                             Some(option_id) => {
                                 let mut o = json!({ "outcome": "selected", "optionId": option_id });
@@ -1199,8 +1198,15 @@ impl ManagedSession for ManagedAgy {
                                 }
                                 o
                             }
-                            None => {
+                            None if pending.options.is_empty() && d == "answer" => {
                                 json!({ "outcome": "selected", "answers": answers.clone().unwrap_or_else(|| json!({})) })
+                            }
+                            None => {
+                                self.core
+                                    .pending
+                                    .lock()
+                                    .insert(request_id.to_owned(), pending);
+                                return Err(ApiError::validation("no matching permission option"));
                             }
                         }
                     }
@@ -1210,6 +1216,9 @@ impl ManagedSession for ManagedAgy {
             PendingKind::Permission => {
                 let outcome = match decision {
                     "abort" | "cancel" => json!({ "outcome": "cancelled" }),
+                    "deny" if option_for(&pending.options, "deny").is_none() => {
+                        json!({ "outcome": "cancelled" })
+                    }
                     d => match option_for(&pending.options, d) {
                         Some(option_id) => json!({ "outcome": "selected", "optionId": option_id }),
                         None => {

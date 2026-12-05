@@ -139,6 +139,21 @@ fn redact_output(text: &str) -> String {
 }
 
 fn redact_event(draft: &mut EventDraft) {
+    fn redact_strings(v: &mut Value) {
+        match v {
+            Value::String(s) => *s = crate::redact::redact_text(s),
+            Value::Array(a) => a.iter_mut().for_each(redact_strings),
+            Value::Object(m) => m.values_mut().for_each(redact_strings),
+            _ => {}
+        }
+    }
+    if draft.kind == "approval_request"
+        && matches!(draft.data["kind"].as_str(), Some("command" | "network"))
+    {
+        if let Some(input) = draft.data.get_mut("input") {
+            redact_strings(input);
+        }
+    }
     for field in ["text", "title", "message", "detail", "command", "diff"] {
         if let Some(text) = draft.data[field].as_str() {
             let text = if field == "text" && draft.kind == "assistant_message" && !draft.streaming {

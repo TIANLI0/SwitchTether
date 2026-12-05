@@ -789,9 +789,53 @@ fn s(v: &Value, k: &str) -> Option<String> {
 }
 
 fn codex_request_error(error: &Value) -> ApiError {
-    ApiError::bad_request(crate::redact::redact_text(
+    let err = ApiError::bad_request(crate::redact::redact_text(
         error["message"].as_str().unwrap_or("codex request failed"),
-    ))
+    ));
+    match error["code"].as_i64() {
+        Some(code) => err.with_details(json!({ "rpcCode": code })),
+        None => err,
+    }
+}
+
+fn no_active_turn(err: &ApiError, operation: &str) -> bool {
+    err.details.as_ref().and_then(|v| v["rpcCode"].as_i64()) == Some(-32600)
+        && err.message == format!("no active turn to {operation}")
+}
+
+fn native_question_answers(params: &Value, answers: Option<&Value>) -> ApiResult<Value> {
+    let mut out = serde_json::Map::new();
+    let Some(answers) = answers else {
+        return Ok(Value::Object(out));
+    };
+    let answers = answers
+        .as_object()
+        .ok_or_else(|| ApiError::validation("Expected answers keyed by question id"))?;
+    let questions = params["questions"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    for (key, value) in answers {
+        if !questions.iter().enumerate().any(|(index, q)| {
+            q["id"]
+                .as_str()
+                .map_or_else(|| index.to_string() == *key, |id| id == key)
+        }) {
+            return Err(ApiError::validation("Unknown Codex question id"));
+        }
+        let values = match value {
+            Value::String(s) if s.is_empty() => json!([]),
+            Value::String(_) => json!([value]),
+            Value::Array(a) if a.iter().all(Value::is_string) => value.clone(),
+            _ => {
+                return Err(ApiError::validation(
+                    "Expected text or a list of text answers",
+                ))
+            }
+        };
+        out.insert(key.clone(), json!({ "answers": values }));
+    }
+    Ok(Value::Object(out))
 }
 
 const COMMAND_DECISIONS: [(&str, &str, &str); 4] = [
@@ -801,21 +845,87 @@ const COMMAND_DECISIONS: [(&str, &str, &str); 4] = [
     ("abort", "cancel", "Deny and stop"),
 ];
 
-fn command_options(params: &Value) -> Vec<Value> {
-    let option = |(id, _, label): &(&str, &str, &str)| json!({ "id": id, "label": label });
-    match params["availableDecisions"].as_array() {
-        Some(decisions) => decisions
-            .iter()
-            .filter_map(|decision| {
-                let native = decision.as_str()?;
-                COMMAND_DECISIONS
-                    .iter()
-                    .find(|(_, wire, _)| *wire == native)
-                    .map(option)
-            })
-            .collect(),
-        None => COMMAND_DECISIONS.iter().map(option).collect(),
+fn command_decisions(params: &Value) -> Vec<Value> {
+    if let Some(list) = params["availableDecisions"]
+        .as_array()
+        .filter(|a| !a.is_empty())
+    {
+        return list.clone();
     }
+    if !params["additionalPermissions"].is_null() {
+        return vec![json!("accept"), json!("cancel")];
+    }
+    let mut list = vec![json!("accept"), json!("acceptForSession")];
+    if let Some(prefix) = params["proposedExecpolicyAmendment"].as_array() {
+        list.push(json!({"acceptWithExecpolicyAmendment":{"execpolicy_amendment":prefix}}));
+    }
+    for amendment in params["proposedNetworkPolicyAmendments"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        list.push(json!({"applyNetworkPolicyAmendment":{"network_policy_amendment":amendment}}));
+    }
+    list.extend([json!("decline"), json!("cancel")]);
+    list
+}
+
+/// The option id selects an exact proposal on this pending RPC. Rule contents never come
+/// from the phone. Omit a rule whose full scope cannot be shown after credential redaction.
+fn command_option(index: usize, decision: &Value) -> Option<Value> {
+    if let Some(native) = decision.as_str() {
+        let (id, _, label) = COMMAND_DECISIONS
+            .iter()
+            .find(|(_, wire, _)| *wire == native)?;
+        return Some(json!({ "id": id, "label": label }));
+    }
+    let (kind, label, target) = if let Some(prefix) = decision
+        .pointer("/acceptWithExecpolicyAmendment/execpolicy_amendment")
+        .and_then(Value::as_array)
+    {
+        if prefix.is_empty()
+            || !prefix.iter().all(|v| {
+                v.as_str().is_some_and(|s| {
+                    !s.is_empty()
+                        && !s.contains(char::is_control)
+                        && crate::redact::redact_text(s) == s
+                })
+            })
+        {
+            return None;
+        }
+        (
+            "allow_prefix",
+            "Always allow command prefix",
+            serde_json::to_string(prefix).ok()?,
+        )
+    } else {
+        let rule = decision.pointer("/applyNetworkPolicyAmendment/network_policy_amendment")?;
+        let host = rule["host"].as_str()?.to_owned();
+        if host.trim().is_empty()
+            || host.contains(char::is_control)
+            || crate::redact::redact_text(&host) != host
+        {
+            return None;
+        }
+        match rule["action"].as_str()? {
+            "allow" => ("allow_host", "Always allow host", host),
+            "deny" => ("deny_host", "Always deny host", host),
+            _ => return None,
+        }
+    };
+    Some(
+        json!({ "id": format!("{kind}:{index}"), "label": format!("{label}: {target}"), "ruleTarget": target }),
+    )
+}
+
+fn chosen_rule_option(params: &Value, result: Option<&Value>) -> Option<Value> {
+    let rule = result?.get("decision")?.as_object()?;
+    let (i, decision) = command_decisions(params)
+        .into_iter()
+        .enumerate()
+        .find(|(_, offered)| offered.as_object() == Some(rule))?;
+    command_option(i, &decision)?.get("id").cloned()
 }
 
 /// Event id of a child thread's item in its parent's log. Codex item ids are per-thread
@@ -1088,10 +1198,14 @@ impl ManagedCodex {
         };
         let result = reply.get("result").filter(|_| reply.get("error").is_none());
         let (decision, answers) = desktop_choice(&pa.method, result);
+        let rule = chosen_rule_option(&pa.params, result);
         self.log.lock().update(&pa.event_id, true, |e| {
             e.data["resolved"] = json!(true);
             e.data["decision"] = json!(decision);
             e.data["by"] = json!("desktop");
+            if let Some(id) = rule {
+                e.data["selectedOptionId"] = id;
+            }
             if let Some(a) = &answers {
                 crate::agents::model::record_answers(&mut e.data, a);
             }
@@ -1496,19 +1610,31 @@ impl ManagedCodex {
         let event_id = format!("req:{request_id}");
         let mut is_question = false;
         let mut draft = match method {
-            "item/commandExecution/requestApproval" => EventDraft::new(
-                &event_id,
-                "approval_request",
-                &ts,
-                json!({
-                    "requestId": request_id, "kind": "command",
-                    "title": s(&params, "command").unwrap_or_else(|| "Run command".into()),
-                    "detail": params.get("reason"), "command": params.get("command"), "cwd": params.get("cwd"),
-                    "toolName": "shell", "input": params,
-                    "options": command_options(&params),
-                    "resolved": false,
-                }),
-            ),
+            "item/commandExecution/requestApproval" => {
+                let network = &params["networkApprovalContext"];
+                let host = network["host"]
+                    .as_str()
+                    .filter(|host| !host.trim().is_empty());
+                let title = match (host, network["protocol"].as_str()) {
+                    (Some(host), Some(protocol)) => format!("{host} ({protocol})"),
+                    (Some(host), None) => host.to_string(),
+                    _ => s(&params, "command").unwrap_or_else(|| "Run command".into()),
+                };
+                EventDraft::new(
+                    &event_id,
+                    "approval_request",
+                    &ts,
+                    json!({
+                        "requestId": request_id, "kind": if host.is_some() { "network" } else { "command" },
+                        "title": title,
+                        "detail": params.get("reason"), "command": params.get("command"), "cwd": params.get("cwd"),
+                        "toolName": "shell", "input": params,
+                        "options": command_decisions(&params).iter().enumerate()
+                            .filter_map(|(i, d)| command_option(i, d)).collect::<Vec<_>>(),
+                        "resolved": false,
+                    }),
+                )
+            }
             "item/fileChange/requestApproval" => EventDraft::new(
                 &event_id,
                 "approval_request",
@@ -1542,6 +1668,14 @@ impl ManagedCodex {
                 }),
             ),
             "item/tool/requestUserInput" => {
+                if self.remote.is_none()
+                    && params["questions"].as_array().is_some_and(Vec::is_empty)
+                {
+                    let _ = self
+                        .write(&json!({ "id": rpc_id, "result": { "answers": {} } }))
+                        .await;
+                    return;
+                }
                 is_question = true;
                 let questions: Vec<Value> = params
                     .get("questions")
@@ -1560,7 +1694,7 @@ impl ManagedCodex {
                         let is_other = q
                             .get("isOther")
                             .and_then(|b| b.as_bool())
-                            .unwrap_or(opts.is_empty());
+                            .unwrap_or(false) || opts.is_empty();
                         let is_secret =
                             q.get("isSecret").and_then(|b| b.as_bool()).unwrap_or(false);
                         json!({
@@ -1595,6 +1729,7 @@ impl ManagedCodex {
                     "questions": questions,
                     "cancellable": true,
                     "elicitationMode": params.get("mode"),
+                    "message": params.get("message"),
                     "serverName": params.get("serverName"),
                     "resolved": false,
                 });
@@ -1662,11 +1797,15 @@ impl ManagedCodex {
         match item.get("type").and_then(|t| t.as_str()) {
             Some("userMessage") => {
                 let (text, image_items, images) = super::user_content(&item["content"]);
-                let shown = super::rollout::user_display_text(&text);
+                let reply = super::rollout::question_reply(&text);
+                let (shown, answers) = match reply {
+                    Some((text, answers)) => (Some(text), Some(answers)),
+                    None => (super::rollout::user_display_text(&text), None),
+                };
                 if shown.is_none() && images == 0 {
                     return Vec::new();
                 }
-                push(EventDraft::new(
+                let mut draft = EventDraft::new(
                     eid,
                     "user_message",
                     ts,
@@ -1676,7 +1815,11 @@ impl ManagedCodex {
                         "imageItems": image_items,
                         "source": if self.remote.is_some() { "unknown" } else { "phone" },
                     }),
-                ));
+                );
+                if let Some(answers) = answers {
+                    draft.data["questionAnswers"] = answers;
+                }
+                push(draft);
             }
             Some("agentMessage") => {
                 let text = s(item, "text").unwrap_or_default();
@@ -2272,6 +2415,27 @@ impl ManagedCodex {
             return true;
         }
         let draft = match method {
+            "turn/plan/updated" => p["turnId"].as_str()
+                .and_then(|turn| activity::plan(format!("plan:{turn}"), p, &ts)),
+            "item/fileChange/patchUpdated" => {
+                if let (Some(id), Some(changes)) = (p["itemId"].as_str(), p["changes"].as_array()) {
+                    for mut draft in super::file_change_events(format!("cx-item-{id}"), id, &ts, changes, "running") {
+                        draft.turn_id = s(p, "turnId");
+                        self.publish_thread_item(draft, child);
+                    }
+                }
+                return true;
+            }
+            "error" => {
+                let msg = p.pointer("/error/message").or_else(|| p.get("message")).and_then(Value::as_str)
+                    .map(crate::redact::redact_text).unwrap_or_else(|| "Codex reported an error".into());
+                let turn = s(p, "turnId").unwrap_or_else(crate::util::new_id);
+                Some(if p["willRetry"] == true {
+                    EventDraft::new(format!("retry:{turn}"), "system", &ts, json!({ "subtype": "retry", "text": msg }))
+                } else {
+                    EventDraft::new(format!("err:{}", crate::util::new_id()), "error", &ts, json!({ "message": msg }))
+                })
+            }
             "modelProvider/authRecoveryStarted" | "modelProvider/authRecoveryCompleted" => p["turnId"].as_str()
                 .and_then(|turn| activity::auth_recovery(p, turn, &ts, method.ends_with("Completed"))),
             "thread/realtime/error" => p["message"].as_str().map(|msg| EventDraft::new(
@@ -2400,16 +2564,8 @@ impl ManagedCodex {
                     let done = method == "item/completed";
                     let turn_id = s(&p, "turnId");
                     let drafts = self.item_events(item, turn_id.as_deref(), done, Some(tid));
-                    for mut d in drafts {
-                        d.id = scope_child_id(&d.id, tid);
-                        d.parent_id = match d.parent_id.take() {
-                            None => Some(sa_id.clone()),
-                            Some(p) => Some(scope_child_id(&p, tid)),
-                        };
-                        if let Some(call_id) = d.data["callId"].as_str() {
-                            d.data["callId"] = json!(scope_child_id(call_id, tid));
-                        }
-                        self.publish_draft(d);
+                    for d in drafts {
+                        self.publish_thread_item(d, Some(tid));
                     }
                 }
             }
@@ -2579,6 +2735,21 @@ impl ManagedCodex {
     fn publish_draft(&self, mut draft: EventDraft) {
         super::redact_event(&mut draft);
         self.log.lock().upsert(draft, true);
+    }
+
+    fn publish_thread_item(&self, mut draft: EventDraft, child: Option<&str>) {
+        if let Some(tid) = child {
+            draft.id = scope_child_id(&draft.id, tid);
+            draft.parent_id = Some(
+                draft
+                    .parent_id
+                    .map_or_else(|| format!("cx-sa-{tid}"), |id| scope_child_id(&id, tid)),
+            );
+            if let Some(id) = draft.data["callId"].as_str() {
+                draft.data["callId"] = json!(scope_child_id(id, tid));
+            }
+        }
+        self.publish_draft(draft);
     }
 
     fn output_delta(&self, method: &str, params: &Value, child: Option<&str>) {
@@ -2852,40 +3023,6 @@ impl ManagedCodex {
             | "item/mcpToolCall/progress" => {
                 self.output_delta(method, &p, None);
             }
-            "item/fileChange/patchUpdated" => {
-                let (Some(id), Some(changes)) = (s(&p, "itemId"), p["changes"].as_array()) else {
-                    return;
-                };
-                for mut draft in super::file_change_events(
-                    format!("cx-item-{id}"),
-                    &id,
-                    &crate::util::now_rfc3339(),
-                    changes,
-                    "running",
-                ) {
-                    draft.turn_id = turn_id.clone();
-                    self.publish_draft(draft);
-                }
-            }
-            "turn/plan/updated" => {
-                let items: Vec<Value> = p
-                    .get("plan")
-                    .and_then(|x| x.as_array())
-                    .map(|a| {
-                        a.iter()
-                            .map(|i| json!({ "text": i.get("step"), "status": plan_status(i.get("status")) }))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let mut d = EventDraft::new(
-                    format!("plan:{}", turn_id.clone().unwrap_or_default()),
-                    "plan",
-                    crate::util::now_rfc3339(),
-                    json!({ "items": items }),
-                );
-                d.turn_id = turn_id;
-                self.log.lock().upsert(d, true);
-            }
             "thread/tokenUsage/updated" => {
                 let usage = p.get("tokenUsage").cloned().unwrap_or(p.clone());
                 let last = usage.get("last").cloned().unwrap_or(Value::Null);
@@ -2945,36 +3082,6 @@ impl ManagedCodex {
                 ));
             }
             "serverRequest/resolved" => self.on_request_resolved(&p),
-            "error" => {
-                let msg = p
-                    .get("error")
-                    .and_then(|e| s(e, "message"))
-                    .or(s(&p, "message"))
-                    .unwrap_or_else(|| p.to_string());
-                let msg = crate::redact::redact_text(&msg);
-                let will_retry = p
-                    .get("willRetry")
-                    .and_then(|w| w.as_bool())
-                    .unwrap_or(false);
-                let turn = turn_id.clone().unwrap_or_default();
-                let draft = if will_retry {
-                    // Transient: one rolling notice per turn instead of an error per attempt.
-                    EventDraft::new(
-                        format!("retry:{turn}"),
-                        "system",
-                        crate::util::now_rfc3339(),
-                        json!({ "subtype": "retry", "text": msg }),
-                    )
-                } else {
-                    EventDraft::new(
-                        format!("err:{}", crate::util::new_id()),
-                        "error",
-                        crate::util::now_rfc3339(),
-                        json!({ "message": msg }),
-                    )
-                };
-                self.log.lock().upsert(draft, true);
-            }
             _ => {}
         }
     }
@@ -3150,7 +3257,7 @@ fn desktop_choice(method: &str, result: Option<&Value>) -> (&'static str, Option
     };
     match method {
         "item/tool/requestUserInput" => match r.get("answers").and_then(Value::as_object) {
-            Some(m) => (
+            Some(m) if !m.is_empty() => (
                 "answer",
                 Some(Value::Object(
                     m.iter()
@@ -3158,7 +3265,7 @@ fn desktop_choice(method: &str, result: Option<&Value>) -> (&'static str, Option
                         .collect(),
                 )),
             ),
-            None => ("cancel", None),
+            _ => ("cancel", None),
         },
         "mcpServer/elicitation/request" => match r.get("action").and_then(Value::as_str) {
             Some("accept") => (
@@ -3169,10 +3276,17 @@ fn desktop_choice(method: &str, result: Option<&Value>) -> (&'static str, Option
             _ => ("cancel", None),
         },
         "item/permissions/requestApproval" => {
-            let granted = r
-                .get("permissions")
-                .and_then(Value::as_object)
-                .is_some_and(|m| !m.is_empty());
+            let permissions = &r["permissions"];
+            let fs = &permissions["fileSystem"];
+            let granted = permissions["network"]["enabled"] == true
+                || ["read", "write"]
+                    .iter()
+                    .any(|field| fs[field].as_array().is_some_and(|paths| !paths.is_empty()))
+                || fs["entries"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|entry| matches!(entry["access"].as_str(), Some("read" | "write")));
             match (granted, r.get("scope").and_then(Value::as_str)) {
                 (false, _) => ("deny", None),
                 (true, Some("session")) => ("allow_session", None),
@@ -3185,12 +3299,23 @@ fn desktop_choice(method: &str, result: Option<&Value>) -> (&'static str, Option
                     "accept" => "allow",
                     "acceptForSession" => "allow_session",
                     "decline" => "deny",
-                    _ => "abort",
+                    "cancel" => "abort",
+                    _ => "resolved",
                 },
                 None,
             ),
-            // Accepted together with a rule (exec policy / network amendment).
-            Some(Value::Object(_)) => ("allow_session", None),
+            Some(d @ Value::Object(_)) => {
+                let decision = match d
+                    .pointer("/applyNetworkPolicyAmendment/network_policy_amendment/action")
+                    .and_then(Value::as_str)
+                {
+                    Some("deny") => "deny_rule",
+                    Some("allow") => "allow_rule",
+                    _ if d.get("acceptWithExecpolicyAmendment").is_some() => "allow_rule",
+                    _ => "resolved",
+                };
+                (decision, None)
+            }
             _ => ("cancel", None),
         },
     }
@@ -3275,35 +3400,54 @@ impl ManagedCodex {
         }
         let input = Value::Array(inputs);
         let current_turn = self.state.lock().turn_id.clone();
-        match current_turn {
-            // A turn is running: steer it with additional input.
-            Some(turn) => {
-                self.request(
+        if let Some(turn) = current_turn {
+            let result = self
+                .request(
                     "turn/steer",
                     json!({ "threadId": thread_id, "expectedTurnId": turn, "input": input }),
                     Duration::from_secs(30),
                 )
-                .await?;
-            }
-            None => {
-                let mut params = json!({ "threadId": thread_id, "input": input });
-                let mode_sent = self.turn_overrides(&mut params);
-                let reply = self
-                    .request("turn/start", params, Duration::from_secs(60))
-                    .await;
-                match reply {
-                    Ok(reply) => self.on_turn_start_reply(&reply),
-                    Err(e) => {
-                        // The chosen mode was not applied: keep it for the next turn.
-                        if let Some(m) = mode_sent {
-                            let mut st = self.state.lock();
-                            st.next_mode.get_or_insert(m);
-                        }
+                .await;
+            match result {
+                Ok(_) => return Ok(()),
+                // Codex explicitly rejected this input before consuming it.
+                Err(e) if no_active_turn(&e, "steer") => {
+                    let mut st = self.state.lock();
+                    if st.liveness != Liveness::Live
+                        || st.turn_id.as_ref().is_some_and(|id| id != &turn)
+                    {
                         return Err(e);
                     }
+                    if st.turn_id.as_ref() == Some(&turn) {
+                        st.turn_id = None;
+                        st.finished_turn = Some(turn.clone());
+                        if st.status == "busy" {
+                            st.status = "idle";
+                            st.last_active_at_ms = crate::util::now_ms();
+                        }
+                    }
                 }
+                Err(e) => return Err(e),
+            }
+            self.finish_requests(Some(&turn), None);
+            Self::finish_streams(&mut self.log.lock(), Some(&turn), None);
+            self.after_request_resolved();
+        }
+        let mut params = json!({ "threadId": thread_id, "input": input });
+        let mode_sent = self.turn_overrides(&mut params);
+        let reply = self
+            .request("turn/start", params, Duration::from_secs(60))
+            .await?;
+        if let Some((before, sent)) = mode_sent {
+            let mut st = self.state.lock();
+            if st.mode == before {
+                st.mode = Some(sent.clone());
+            }
+            if st.next_mode.as_ref() == Some(&sent) {
+                st.next_mode = None;
             }
         }
+        self.on_turn_start_reply(&reply);
         Ok(())
     }
 
@@ -3324,9 +3468,14 @@ impl ManagedCodex {
 
     /// What the next `turn/start` carries besides its input: a model / effort / permission mode
     /// chosen from the phone (Codex keeps them for the following turns too) and plan mode, a
-    /// collaboration mode set per turn. Returns the permission mode it applied, if any.
-    fn turn_overrides(&self, params: &mut Value) -> Option<String> {
+    /// collaboration mode set per turn. Keep pending settings until Codex accepts the turn.
+    fn turn_overrides(&self, params: &mut Value) -> Option<(Option<String>, String)> {
         let mut st = self.state.lock();
+        // The user can change their mind while a start is in flight. At the next serialized
+        // start, a choice that already matches Codex needs no permission or sandbox override.
+        if st.next_mode == st.mode {
+            st.next_mode = None;
+        }
         if let Some(m) = &st.next_model {
             params["model"] = json!(m);
         }
@@ -3334,15 +3483,14 @@ impl ManagedCodex {
             params["effort"] = json!(e);
         }
         let before = st.mode.clone();
-        let applied = st.next_mode.take();
-        if let Some(mode) = &applied {
+        let applied = st.next_mode.as_deref();
+        if let Some(mode) = applied {
             let (approval, _, reviewer, _) = crate::agents::permission::codex_settings(mode);
             params["approvalPolicy"] = json!(approval);
             params["approvalsReviewer"] = json!(reviewer);
             params["sandboxPolicy"] = sandbox_policy(mode, st.workspace_sandbox.as_ref());
-            st.mode = Some(mode.clone());
         }
-        let plan = st.mode.as_deref() == Some("plan");
+        let plan = applied.or(before.as_deref()) == Some("plan");
         let leaving_plan = applied.is_some() && before.as_deref() == Some("plan") && !plan;
         if let (true, Some(model)) = (plan || leaving_plan, st.model.clone()) {
             params["collaborationMode"] = json!({
@@ -3350,7 +3498,7 @@ impl ManagedCodex {
                 "settings": { "model": model, "reasoning_effort": st.effort, "developer_instructions": null },
             });
         }
-        applied
+        applied.map(|mode| (before, mode.to_owned()))
     }
 
     /// Choose the permission mode for the following turns (applied with the next `turn/start`).
@@ -3358,7 +3506,8 @@ impl ManagedCodex {
         let mode = crate::agents::permission::normalize("codex", mode)
             .ok_or_else(|| ApiError::validation("unknown permission mode for Codex"))?;
         let mut st = self.state.lock();
-        st.next_mode = (st.mode.as_deref() != Some(mode)).then(|| mode.to_string());
+        st.next_mode =
+            (st.next_mode.is_some() || st.mode.as_deref() != Some(mode)).then(|| mode.to_string());
         Ok(mode.to_string())
     }
 
@@ -3367,13 +3516,18 @@ impl ManagedCodex {
         let Some(turn) = self.state.lock().turn_id.clone() else {
             return Err(ApiError::conflict("no turn is running"));
         };
-        self.request(
-            "turn/interrupt",
-            json!({ "threadId": thread_id, "turnId": turn }),
-            Duration::from_secs(15),
-        )
-        .await
-        .map(|_| ())
+        match self
+            .request(
+                "turn/interrupt",
+                json!({ "threadId": thread_id, "turnId": turn }),
+                Duration::from_secs(15),
+            )
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(e) if no_active_turn(&e, "interrupt") => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 
     async fn respond(
@@ -3403,32 +3557,17 @@ impl ManagedCodex {
         let reply_msg = match pending.method.as_str() {
             "item/tool/requestUserInput" => match decision {
                 "answer" | "allow" => {
-                    let ans_map = answers.as_ref().and_then(|a| a.as_object());
-                    let mut out = serde_json::Map::new();
-                    if let Some(m) = ans_map {
-                        for (k, v) in m {
-                            let arr: Vec<String> = match v {
-                                Value::Array(a) => a
-                                    .iter()
-                                    .filter_map(|x| x.as_str().map(String::from))
-                                    .collect(),
-                                Value::String(s) => {
-                                    if s.is_empty() {
-                                        vec![]
-                                    } else {
-                                        vec![s.clone()]
-                                    }
-                                }
-                                other => vec![other.to_string()],
-                            };
-                            out.insert(k.clone(), json!({ "answers": arr }));
+                    match native_question_answers(&pending.params, answers.as_ref()) {
+                        Ok(out) => json!({ "id": pending.rpc_id, "result": { "answers": out } }),
+                        Err(e) => {
+                            self.pending.lock().insert(request_id.to_string(), pending);
+                            return Err(e);
                         }
                     }
-                    json!({ "id": pending.rpc_id, "result": { "answers": Value::Object(out) } })
                 }
                 "cancel" | "deny" | "abort" => json!({
                     "id": pending.rpc_id,
-                    "error": { "code": -32000, "message": "User cancelled" }
+                    "result": { "answers": {} }
                 }),
                 other => {
                     self.pending.lock().insert(request_id.to_string(), pending);
@@ -3478,6 +3617,24 @@ impl ManagedCodex {
                     return Err(ApiError::validation(format!("unknown decision '{other}'")));
                 }
             },
+            "item/commandExecution/requestApproval" => {
+                let id = if decision == "cancel" {
+                    "abort"
+                } else {
+                    decision
+                };
+                let native = command_decisions(&pending.params)
+                    .into_iter()
+                    .enumerate()
+                    .find_map(|(i, d)| (command_option(i, &d)?["id"] == id).then_some(d));
+                let Some(native) = native else {
+                    self.pending.lock().insert(request_id.to_string(), pending);
+                    return Err(ApiError::validation(
+                        "Codex did not offer that approval decision",
+                    ));
+                };
+                json!({ "id": pending.rpc_id, "result": { "decision": native } })
+            }
             _ => {
                 let codex_decision = match decision {
                     "allow" => "accept",
@@ -3489,18 +3646,6 @@ impl ManagedCodex {
                         return Err(ApiError::validation(format!("unknown decision '{other}'")));
                     }
                 };
-                if pending.method == "item/commandExecution/requestApproval"
-                    && pending.params["availableDecisions"]
-                        .as_array()
-                        .is_some_and(|options| {
-                            !options.iter().any(|o| o.as_str() == Some(codex_decision))
-                        })
-                {
-                    self.pending.lock().insert(request_id.to_string(), pending);
-                    return Err(ApiError::validation(
-                        "Codex did not offer that approval decision",
-                    ));
-                }
                 json!({ "id": pending.rpc_id, "result": { "decision": codex_decision } })
             }
         };
@@ -3546,10 +3691,21 @@ impl ManagedCodex {
                 .with_details(json!({ "resolvedBy": "desktop" })));
             }
         }
+        let rule = reply_msg["result"]["decision"]
+            .is_object()
+            .then(|| json!(decision));
+        let decision = if pending.method == "item/commandExecution/requestApproval" {
+            desktop_choice(&pending.method, reply_msg.get("result")).0
+        } else {
+            decision
+        };
         let ev = self.log.lock().update(&pending.event_id, true, |e| {
             e.data["resolved"] = json!(true);
             e.data["decision"] = json!(decision);
             e.data["by"] = json!(by);
+            if let Some(id) = rule {
+                e.data["selectedOptionId"] = id;
+            }
             if matches!(decision, "answer" | "allow") {
                 if let Some(a) = &answers {
                     crate::agents::model::record_answers(&mut e.data, a);
@@ -4127,6 +4283,239 @@ mod title_tests {
 
 #[cfg(test)]
 mod version_tests {
+    fn injected_rpc(frame: &str) -> serde_json::Value {
+        let frame: serde_json::Value = serde_json::from_str(frame).unwrap();
+        serde_json::from_str(frame["line"].as_str().unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn command_rules_and_cancelled_questions_send_native_results() {
+        use super::*;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let conn = CodexConn::new(tx, "desktop_app", PathBuf::from("."));
+        let log = Arc::new(Mutex::new(SessionLog::new("codex:fixture", None)));
+        let th = ManagedCodex::attached(
+            "codex:fixture".into(),
+            conn.clone(),
+            "thread".into(),
+            PathBuf::from("."),
+            log.clone(),
+        );
+        let method = "item/commandExecution/requestApproval";
+        let prefix =
+            json!({"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["git","status"]}});
+        let block = json!({"applyNetworkPolicyAmendment":{"network_policy_amendment":{"host":"repo.example","action":"deny"}}});
+        th.on_server_request(
+            json!("rules"),
+            method,
+            json!({"availableDecisions":["accept",prefix,block,"cancel"]}),
+        )
+        .await;
+        let fixture: Vec<Value> = serde_json::from_str(include_str!(
+            "../../../../../../protocol/fixtures/codex_activity.json"
+        ))
+        .unwrap();
+        let expected =
+            &fixture.iter().find(|e| e["id"] == "req:cx-rules").unwrap()["data"]["options"];
+        assert_eq!(
+            log.lock().get("req:cx-rules").unwrap().data["options"],
+            *expected
+        );
+        for invalid in ["allow_session", "allow_host:2", "deny_host:1"] {
+            assert!(th
+                .respond("cx-rules", invalid, None, None, None, "phone")
+                .await
+                .is_err());
+        }
+        assert!(rx.try_recv().is_err());
+        let answer = th.respond(
+            "cx-rules",
+            "deny_host:2",
+            None,
+            Some(json!({"host":"other.example"})),
+            None,
+            "phone",
+        );
+        let check = async {
+            let frame = rx.recv().await.unwrap();
+            assert_eq!(
+                injected_rpc(&frame),
+                json!({"id":"rules","result":{"decision":block}})
+            );
+            let frame: Value = serde_json::from_str(&frame).unwrap();
+            conn.on_frame(json!({"t":"accepted","line":frame["line"]}))
+                .await;
+        };
+        let (r, ()) = tokio::join!(answer, check);
+        let event = r.unwrap();
+        assert_eq!(event["event"]["data"]["decision"], "deny_rule");
+        assert_eq!(event["event"]["data"]["selectedOptionId"], "deny_host:2");
+        assert_eq!(
+            command_decisions(
+                &json!({"availableDecisions":[],"additionalPermissions":{"network":{"enabled":true}}})
+            ),
+            vec![json!("accept"), json!("cancel")]
+        );
+        let defaults = command_decisions(
+            &json!({"proposedExecpolicyAmendment":["git","status"],"proposedNetworkPolicyAmendments":[{"action":"deny","host":"repo.example"}]}),
+        );
+        assert!(defaults.contains(&prefix) && defaults.contains(&block));
+        let host = json!({"applyNetworkPolicyAmendment":{"network_policy_amendment":{"action":"allow","host":"repo.example"}}});
+        assert_eq!(command_option(3, &host).unwrap()["id"], "allow_host:3");
+        let params = json!({"command":"git fetch","networkApprovalContext":{"host":"repo.example","protocol":"https"},"availableDecisions":[host,block]});
+        th.on_server_request(json!("desktop-rule"), method, params)
+            .await;
+        th.resolved_on_desktop("cx-desktop-rule", &json!({"result":{"decision":host}}));
+        let card = log.lock().get("req:cx-desktop-rule").unwrap().data.clone();
+        assert_eq!(card["selectedOptionId"], "allow_host:0");
+        assert_eq!(card["decision"], "allow_rule");
+        assert_eq!(card["by"], "desktop");
+        assert_eq!(card["kind"], "network");
+        assert_eq!(card["title"], "repo.example (https)");
+        assert_eq!(card["command"], "git fetch");
+        assert!(command_option(0, &json!({"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["sk-test-hidden-12345"]}})).is_none());
+
+        th.on_server_request(
+            json!(2),
+            "item/tool/requestUserInput",
+            json!({"questions":[{"id":"q","isOther":false,"options":null}]}),
+        )
+        .await;
+        assert_eq!(
+            log.lock().get("req:cx-2").unwrap().data["questions"][0]["allowOther"],
+            true
+        );
+        for bad in [json!({"other":"x"}), json!({"q":[false]})] {
+            assert!(th
+                .respond("cx-2", "answer", None, None, Some(bad), "phone")
+                .await
+                .is_err());
+        }
+        let answer = th.respond("cx-2", "cancel", None, None, None, "phone");
+        let check = async {
+            let frame = rx.recv().await.unwrap();
+            let rpc = injected_rpc(&frame);
+            assert_eq!(rpc, json!({"id":2,"result":{"answers":{}}}));
+            assert_eq!(
+                desktop_choice("item/tool/requestUserInput", rpc.get("result")),
+                ("cancel", None)
+            );
+            let frame: Value = serde_json::from_str(&frame).unwrap();
+            conn.on_frame(json!({"t":"accepted","line":frame["line"]}))
+                .await;
+        };
+        let (r, ()) = tokio::join!(answer, check);
+        assert_eq!(r.unwrap()["event"]["data"]["decision"], "cancel");
+    }
+
+    #[tokio::test]
+    async fn only_a_definite_idle_steer_rejection_starts_a_new_turn() {
+        use super::*;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let conn = CodexConn::new(tx, "desktop_app", PathBuf::from("."));
+        let log = Arc::new(Mutex::new(SessionLog::new("codex:race", None)));
+        let th = ManagedCodex::attached(
+            "codex:race".into(),
+            conn.clone(),
+            "thread".into(),
+            PathBuf::from("."),
+            log,
+        );
+        let input = vec![json!({"type":"skill","name":"check","path":"check.md"})];
+        let image = crate::agents::managed::ImageAttachment {
+            media_type: "image/png".into(),
+            data_base64: "AQ==".into(),
+            name: None,
+        };
+        let images = [image];
+        for (code, changed, starts) in [
+            (-32600, false, true),
+            (-32603, false, false),
+            (-32600, true, false),
+        ] {
+            th.on_notification("turn/started", json!({"turn":{"id":"old"}}));
+            let send = th.start_or_steer("next", input.clone(), &images);
+            let peer = async {
+                let steer = injected_rpc(&rx.recv().await.unwrap());
+                assert_eq!(steer["method"], "turn/steer");
+                assert_eq!(steer["params"]["expectedTurnId"], "old");
+                if changed {
+                    th.on_notification("turn/started", json!({"turn":{"id":"elsewhere"}}));
+                }
+                let reply = json!({"id":steer["id"],"error":{"code":code,"message":"no active turn to steer"}});
+                conn.on_frame(json!({"t":"out","line":reply.to_string()}))
+                    .await;
+                if starts {
+                    let start = injected_rpc(&rx.recv().await.unwrap());
+                    assert_eq!(start["method"], "turn/start");
+                    assert_eq!(start["params"]["input"], steer["params"]["input"]);
+                    assert_eq!(start["params"]["input"].as_array().unwrap().len(), 3);
+                    let reply = json!({"id":start["id"],"result":{"turn":{"id":"new"}}});
+                    conn.on_frame(json!({"t":"out","line":reply.to_string()}))
+                        .await;
+                }
+            };
+            let (result, ()) = tokio::join!(send, peer);
+            assert_eq!(result.is_ok(), starts);
+            if starts {
+                assert_eq!(th.state.lock().turn_id.as_deref(), Some("new"));
+            }
+            if changed {
+                assert_eq!(th.state.lock().turn_id.as_deref(), Some("elsewhere"));
+            }
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn leaving_plan_mode_survives_a_rejected_start_and_a_new_phone_choice() {
+        use super::*;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let conn = CodexConn::new(tx, "desktop_app", PathBuf::from("."));
+        let log = Arc::new(Mutex::new(SessionLog::new("codex:mode", None)));
+        let th = ManagedCodex::attached(
+            "codex:mode".into(),
+            conn.clone(),
+            "thread".into(),
+            PathBuf::from("."),
+            log,
+        );
+        th.set_model(Some("test-model"));
+        th.state.lock().mode = Some("plan".into());
+        th.set_permission_mode("default").unwrap();
+        th.set_permission_mode("plan").unwrap();
+        let mut params = json!({});
+        assert!(th.turn_overrides(&mut params).is_none());
+        assert!(params.get("sandboxPolicy").is_none());
+        th.set_permission_mode("default").unwrap();
+        for first in [true, false] {
+            let send = th.start_or_steer("go", vec![], &[]);
+            let peer = async {
+                let req = injected_rpc(&rx.recv().await.unwrap());
+                assert_eq!(req["params"]["collaborationMode"]["mode"], "default");
+                let reply = if first {
+                    json!({"id":req["id"],"error":{"code":-32602,"message":"invalid turn"}})
+                } else {
+                    th.set_permission_mode("plan").unwrap();
+                    json!({"id":req["id"],"result":{"turn":{"id":"new"}}})
+                };
+                conn.on_frame(json!({"t":"out","line":reply.to_string()}))
+                    .await;
+            };
+            let (result, ()) = tokio::join!(send, peer);
+            assert_eq!(result.is_err(), first);
+            let st = th.state.lock();
+            assert_eq!(
+                st.mode.as_deref(),
+                Some(if first { "plan" } else { "default" })
+            );
+            assert_eq!(
+                st.next_mode.as_deref(),
+                Some(if first { "default" } else { "plan" })
+            );
+        }
+    }
+
     #[test]
     fn inline_review_completes_under_the_public_review_turn_id() {
         use super::*;
@@ -4576,6 +4965,10 @@ mod version_tests {
             )
             .await;
         assert_eq!(log.lock().get("req:cx-el-1").unwrap().kind, "question");
+        assert_eq!(
+            log.lock().get("req:cx-el-1").unwrap().data["message"],
+            "Select options"
+        );
         let p3 = parent.clone();
         let cancel_task = tokio::spawn(async move {
             p3.respond("cx-el-1", "cancel", None, None, None, "phone")
@@ -4820,6 +5213,24 @@ mod version_tests {
         assert_eq!(a.data["decision"], "allow_session");
         assert_eq!(a.data["by"], "desktop");
         assert!(!th.has_pending_requests());
+    }
+
+    #[test]
+    fn desktop_policy_decisions_preserve_the_grant_scope_and_denials() {
+        use serde_json::json;
+        let command = "item/commandExecution/requestApproval";
+        for (action, expected) in [("deny", "deny_rule"), ("allow", "allow_rule")] {
+            let reply = json!({"decision":{"applyNetworkPolicyAmendment":{"network_policy_amendment":{"host":"example.org","action":action}}}});
+            assert_eq!(super::desktop_choice(command, Some(&reply)).0, expected);
+        }
+        let filesystem = "item/permissions/requestApproval";
+        let denied = json!({"scope":"session","permissions":{"network":null,"fileSystem":{"entries":[{"access":"deny"}],"read":[],"write":null}}});
+        assert_eq!(super::desktop_choice(filesystem, Some(&denied)).0, "deny");
+        let granted = json!({"scope":"session","permissions":{"network":{"enabled":true}}});
+        assert_eq!(
+            super::desktop_choice(filesystem, Some(&granted)).0,
+            "allow_session"
+        );
     }
 
     /// Reads, edits, MCP results and plans of a Codex thread look like Claude Code's on the
