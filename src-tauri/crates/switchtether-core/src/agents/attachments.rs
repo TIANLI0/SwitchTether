@@ -26,6 +26,7 @@ use crate::error::{ApiError, ApiResult, ErrorCode};
 pub const MAX_ATTACHMENT_BYTES: u64 = 1024 * 1024 * 1024;
 pub const MAX_PER_MESSAGE: usize = 10;
 pub const MAX_CHUNK_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const MAX_INLINE_UPLOAD_BYTES: u64 = 3 * 1024 * 1024;
 const KEEP_DAYS: i64 = 7;
 const MAX_TOTAL_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 /// Uploaded attachments stay addressable by id this long (a send can be retried).
@@ -106,6 +107,121 @@ impl AttachmentStore {
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Read-only exception for completed phone picture uploads in the private attachment tree.
+    pub(crate) fn image_preview_path(&self, requested: &str) -> Option<PathBuf> {
+        use crate::files::policy::dunce_canonicalize;
+        use std::io::Read;
+        use std::path::Component;
+
+        let requested = Path::new(requested);
+        let relative = requested.strip_prefix(&self.root).ok()?;
+        let components: Vec<_> = relative.components().collect();
+        let [Component::Normal(day), Component::Normal(id), Component::Normal(name)] =
+            components.as_slice()
+        else {
+            return None;
+        };
+        chrono::NaiveDate::parse_from_str(day.to_str()?, "%Y-%m-%d").ok()?;
+        let id = id.to_str()?;
+        let (first, second) = id.split_once('-')?;
+        if first.len() != 8
+            || second.len() != 4
+            || !first
+                .bytes()
+                .chain(second.bytes())
+                .all(|b| b.is_ascii_hexdigit())
+        {
+            return None;
+        }
+        let name = name.to_str()?;
+        if safe_name(name) != name || !guess_media_type(name).starts_with("image/") {
+            return None;
+        }
+        let canonical = dunce_canonicalize(requested).ok()?;
+        if canonical != dunce_canonicalize(&self.root).ok()?.join(relative) || !canonical.is_file()
+        {
+            return None;
+        }
+        let mut header = [0; 16];
+        std::fs::File::open(&canonical)
+            .ok()?
+            .read_exact(&mut header)
+            .ok()?;
+        let raster = matches!(
+            image::guess_format(&header),
+            Ok(image::ImageFormat::Png
+                | image::ImageFormat::Jpeg
+                | image::ImageFormat::Gif
+                | image::ImageFormat::WebP
+                | image::ImageFormat::Bmp
+                | image::ImageFormat::Avif
+                | image::ImageFormat::Ico)
+        );
+        let heif = guess_media_type(name).starts_with("image/hei")
+            && &header[4..8] == b"ftyp"
+            && matches!(
+                &header[8..12],
+                b"heic" | b"heix" | b"hevc" | b"hevx" | b"mif1" | b"msf1"
+            );
+        (raster || heif).then_some(canonical)
+    }
+
+    /// Remove the attachment row when the same upload is already previewable inline.
+    pub(crate) fn omit_inline_image_echoes(&self, files: &mut Vec<Value>, images: &[Value]) {
+        use base64::Engine;
+        use std::io::Read;
+
+        if files.len() > MAX_PER_MESSAGE {
+            return;
+        }
+        let inline: Vec<&str> = images
+            .iter()
+            .filter_map(|image| match image["kind"].as_str()? {
+                "base64" => image["data"].as_str(),
+                "url" => {
+                    let (mime, bytes) = image["url"].as_str()?.split_once(";base64,")?;
+                    mime.starts_with("data:image/").then_some(bytes)
+                }
+                _ => None,
+            })
+            .collect();
+        if inline.is_empty() {
+            return;
+        }
+        files.retain(|file| {
+            let Some(path) = file["path"]
+                .as_str()
+                .and_then(|p| self.image_preview_path(p))
+            else {
+                return true;
+            };
+            let Ok(file) = std::fs::File::open(path) else {
+                return true;
+            };
+            let Ok(metadata) = file.metadata() else {
+                return true;
+            };
+            if metadata.len() > MAX_INLINE_UPLOAD_BYTES
+                || !inline
+                    .iter()
+                    .any(|data| data.len() as u64 == metadata.len().div_ceil(3) * 4)
+            {
+                return true;
+            }
+            let mut bytes = Vec::new();
+            if file
+                .take(MAX_INLINE_UPLOAD_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .is_err()
+                || bytes.len() as u64 > MAX_INLINE_UPLOAD_BYTES
+            {
+                return true;
+            }
+            let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+            !inline.contains(&encoded.as_str())
+        });
     }
 
     /// Starts an upload of `size` bytes for `session_id` by `device_id`.
@@ -381,6 +497,11 @@ fn guess_media_type(name: &str) -> &'static str {
         "jpg" | "jpeg" => "image/jpeg",
         "webp" => "image/webp",
         "gif" => "image/gif",
+        "bmp" => "image/bmp",
+        "avif" => "image/avif",
+        "heic" => "image/heic",
+        "heif" => "image/heif",
+        "ico" => "image/x-icon",
         "pdf" => "application/pdf",
         "txt" | "log" | "md" => "text/plain",
         "json" => "application/json",
@@ -427,6 +548,45 @@ pub fn split(text: &str) -> Option<(String, Vec<Value>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_preview_accepts_only_an_image_in_the_upload_layout() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = AttachmentStore::new(dir.path().join("attachments"));
+        let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
+        let upload = store
+            .begin(
+                "device",
+                "session",
+                "photo.png",
+                png.len() as u64,
+                Some("image/png"),
+            )
+            .unwrap();
+        store
+            .chunk("device", "session", &upload.attachment_id, 0, png)
+            .unwrap();
+        let att = store
+            .resolve("device", "session", &[upload.attachment_id])
+            .unwrap()
+            .remove(0);
+        assert_eq!(
+            store.image_preview_path(att.path.to_str().unwrap()),
+            Some(crate::files::policy::dunce_canonicalize(&att.path).unwrap())
+        );
+        assert!(store
+            .image_preview_path(att.path.with_file_name(".upload").to_str().unwrap())
+            .is_none());
+        let outside = dir.path().join("outside.png");
+        std::fs::write(&outside, png).unwrap();
+        assert!(store
+            .image_preview_path(outside.to_str().unwrap())
+            .is_none());
+        std::fs::write(&att.path, b"not an image, even with a PNG extension").unwrap();
+        assert!(store
+            .image_preview_path(att.path.to_str().unwrap())
+            .is_none());
+    }
 
     #[test]
     fn upload_in_chunks_then_resolve_once_complete() {

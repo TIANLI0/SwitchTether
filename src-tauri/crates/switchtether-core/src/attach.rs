@@ -17,7 +17,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine as _;
-use parking_lot::Mutex;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -29,7 +28,6 @@ use crate::agents::claude::managed::ManagedClaude;
 use crate::agents::codex::managed::{CodexConn, ManagedCodex};
 use crate::agents::managed::ManagedSession;
 use crate::agents::model::Liveness;
-use crate::agents::store::SessionLog;
 use crate::agents::AgentHub;
 use crate::terminal::TerminalManager;
 
@@ -184,7 +182,7 @@ async fn serve(
         Some("opencode") => "opencode",
         _ => "claude_code",
     };
-    let new_log = |id: &str| Arc::new(Mutex::new(SessionLog::new(id, Some(hub.bus()))));
+    let new_log = |id: &str| hub.new_session_log(id);
 
     match (kind, hello.get("dialect").and_then(|d| d.as_str())) {
         ("stream", Some("claude")) => {
@@ -252,12 +250,12 @@ async fn serve(
                     .threads
                     .lock()
                     .values()
-                    .map(|t| (t.id.clone(), t.status()))
+                    .map(|t| (t.id.clone(), t.status(), t.title()))
                     .collect();
                 conn.on_frame(frame).await;
                 let threads: Vec<_> = conn.threads.lock().values().cloned().collect();
                 for t in threads {
-                    if !before.contains(&(t.id.clone(), t.status())) {
+                    if !before.contains(&(t.id.clone(), t.status(), t.title())) {
                         hub.publish_session(&t.id);
                     }
                 }

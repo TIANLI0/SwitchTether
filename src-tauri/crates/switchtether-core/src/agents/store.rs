@@ -21,6 +21,7 @@ pub struct SessionLog {
     payloads: HashMap<String, String>,
     payload_bytes: usize,
     bus: Option<Arc<EventBus>>,
+    attachments: Option<Arc<super::attachments::AttachmentStore>>,
     /// Messages sent from a phone, waiting for their `user_message` event:
     /// (normalized text, client id). The event gets `data.clientId` so the
     /// phone can replace its optimistic bubble exactly.
@@ -43,9 +44,18 @@ impl SessionLog {
             payloads: HashMap::new(),
             payload_bytes: 0,
             bus,
+            attachments: None,
             expected: Vec::new(),
             nested_cache: Mutex::new(None),
         }
+    }
+
+    pub(crate) fn with_attachments(
+        mut self,
+        store: Option<Arc<super::attachments::AttachmentStore>>,
+    ) -> Self {
+        self.attachments = store;
+        self
     }
 
     /// The session became known under its own conversation id (Codex thread, dsh session):
@@ -100,7 +110,7 @@ impl SessionLog {
             self.tag_client_id(&mut d);
         }
         if d.kind == "user_message" {
-            split_attachment_block(&mut d);
+            split_attachment_block(&mut d, self.attachments.as_deref());
             super::delegation::split_user_message(&mut d);
         }
         if let Some(p) = d.payload.take() {
@@ -371,11 +381,17 @@ impl SessionLog {
 
 /// A message sent with phone attachments carries a block of paths (see `attachments::compose`);
 /// the timeline shows the user's own text and the files as `data.attachments` instead.
-pub(crate) fn split_attachment_block(d: &mut EventDraft) {
+pub(crate) fn split_attachment_block(
+    d: &mut EventDraft,
+    store: Option<&super::attachments::AttachmentStore>,
+) {
     let Some(text) = d.data.get("text").and_then(|t| t.as_str()) else {
         return;
     };
-    if let Some((user, files)) = super::attachments::split(text) {
+    if let Some((user, mut files)) = super::attachments::split(text) {
+        if let (Some(store), Some(images)) = (store, d.data["imageItems"].as_array()) {
+            store.omit_inline_image_echoes(&mut files, images);
+        }
         d.data["text"] = json!(user);
         d.data["attachments"] = json!(files);
     }
@@ -401,6 +417,57 @@ mod tests {
         assert_eq!(ev.seq, 2);
         assert_eq!(log.len(), 2);
         assert_eq!(log.get("b").unwrap().data["status"], "completed");
+    }
+
+    #[test]
+    fn phone_upload_echo_keeps_one_inline_preview_and_other_attachments() {
+        use base64::Engine;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(super::super::attachments::AttachmentStore::new(
+            dir.path().join("attachments"),
+        ));
+        let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
+        let upload = |name: &str, bytes: &[u8]| {
+            let id = store
+                .begin("phone", "s", name, bytes.len() as u64, None)
+                .unwrap()
+                .attachment_id;
+            store.chunk("phone", "s", &id, 0, bytes).unwrap();
+            id
+        };
+        let other_png = [png.as_slice(), b"different"].concat();
+        let ids = vec![
+            upload("photo.png", png),
+            upload("other.png", &other_png),
+            upload("notes.txt", b"notes"),
+        ];
+        let files = store.resolve("phone", "s", &ids).unwrap();
+        let text = super::super::attachments::compose("Look here", &files);
+        let data_url = format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(png)
+        );
+        let images = json!([{ "kind": "url", "url": data_url }]);
+        let mut log = SessionLog::new("s", None).with_attachments(Some(store));
+        let event = log.upsert(
+            EventDraft::new(
+                "message",
+                "user_message",
+                "t",
+                json!({ "text": text, "images": 1, "imageItems": images }),
+            ),
+            false,
+        );
+        assert_eq!(event.data["text"], "Look here");
+        assert_eq!(event.data["imageItems"], images);
+        let names: Vec<_> = event.data["attachments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|file| file["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["other.png", "notes.txt"]);
     }
 
     #[test]

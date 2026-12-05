@@ -234,8 +234,11 @@ async fn thumbnail(
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct DownloadQuery {
     path: String,
+    #[serde(default)]
+    message_image: bool,
 }
 
 async fn download(
@@ -245,7 +248,19 @@ async fn download(
     Query(q): Query<DownloadQuery>,
 ) -> Response {
     let res = (|| -> Result<(PathBuf, u64, i64), FsError> {
-        let (p, class) = crate::files::policy::resolve_existing(&q.path)?;
+        use crate::files::Classification;
+        let (p, class) = match crate::files::policy::resolve_existing(&q.path) {
+            Err(PathError::Denied) if q.message_image => {
+                let path = ctx
+                    .agents
+                    .attachments()
+                    .ok()
+                    .and_then(|store| store.image_preview_path(&q.path))
+                    .ok_or(PathError::Denied)?;
+                (path, Classification::Normal)
+            }
+            other => other?,
+        };
         if class == crate::files::Classification::Sensitive {
             return Err(FsError::Path(PathError::Io(
                 "sensitive files cannot be downloaded".into(),

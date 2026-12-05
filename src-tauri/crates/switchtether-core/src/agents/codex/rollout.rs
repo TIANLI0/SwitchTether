@@ -699,12 +699,26 @@ impl CodexParser {
             return vec![];
         }
         let mut out = Vec::new();
-        let event_id = format!("cx-tc-{call_id}");
         let mut input = input;
-        let mut data = json!({
+        let image_view = name == "view_image";
+        let event_id = if image_view {
+            format!("cx-item-{call_id}")
+        } else {
+            format!("cx-tc-{call_id}")
+        };
+        let mut data = if image_view {
+            super::image_view_data(
+                &call_id,
+                input["path"].as_str().unwrap_or_default(),
+                self.cwd.as_deref(),
+                "running",
+            )
+        } else {
+            json!({
             "callId": call_id, "name": name, "title": tool_title(&name, &input),
             "category": tool_category(&name), "input": input, "status": "running",
-        });
+            })
+        };
         if SHELL_TOOLS.contains(&name.as_str()) {
             let c = self.classify_call(&name, &mut input);
             data["input"] = input.clone();
@@ -925,6 +939,10 @@ impl CodexParser {
             other => (other.to_string(), None, None),
         };
         let is_error = success == Some(false) || exit_code.is_some_and(|c| c != 0);
+        let image_view = self
+            .calls
+            .get(&call_id)
+            .is_some_and(|(_, data, _)| data["name"] == "view_image");
         let mut out = Vec::new();
         if let Some((eid, mut data, cts)) = self.calls.remove(&call_id) {
             data["status"] = json!(if is_error { "failed" } else { "completed" });
@@ -981,7 +999,19 @@ impl CodexParser {
             }
             out.push(EventDraft::new(eid, "tool_call", cts, data));
         }
-        let mut d = super::tool_result(format!("cx-res-{call_id}"), &call_id, ts, &text, is_error);
+        // The file endpoint supplies the preview. Inline image data from a tool response does
+        // not belong in the transcript or its full-output payload.
+        let text = if image_view && !is_error {
+            ""
+        } else if image_view && (raw.is_array() || raw.is_object()) {
+            raw["content"]
+                .as_str()
+                .or_else(|| raw["text"].as_str())
+                .unwrap_or_default()
+        } else {
+            &text
+        };
+        let mut d = super::tool_result(format!("cx-res-{call_id}"), &call_id, ts, text, is_error);
         d.data["exitCode"] = json!(exit_code);
         out.push(d);
         out
@@ -1077,17 +1107,26 @@ impl CodexParser {
                 }),
             ),
             Some("ImageView" | "imageView") => {
-                let Some(path) = s(item, "path") else {
+                let Some(id) = s(item, "id") else {
                     return vec![];
                 };
-                self.item_message(
-                    item,
-                    ts,
-                    json!({
-                        "text": format!("Viewed image: `{path}`"),
-                        "imageItems": [{ "kind": "local", "path": path }],
-                    }),
-                )
+                let earlier = self.calls.remove(&id);
+                if earlier.is_some() {
+                    self.hidden_calls.insert(id.clone());
+                }
+                let data = super::image_view_data(
+                    &id,
+                    item["path"].as_str().unwrap_or_default(),
+                    self.cwd.as_deref(),
+                    "completed",
+                );
+                let started_at = earlier.as_ref().map_or(ts, |(_, _, ts)| ts.as_str());
+                vec![EventDraft::new(
+                    format!("cx-item-{id}"),
+                    "tool_call",
+                    started_at,
+                    data,
+                )]
             }
             Some("EnteredReviewMode") => {
                 let id = s(item, "id").unwrap_or_else(|| self.next_id("cx-review-"));
@@ -1305,6 +1344,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn image_view_replays_as_one_tool_with_a_decoded_local_path() {
+        let expected: crate::agents::model::AgentEvent = serde_json::from_str(include_str!(
+            "../../../../../../protocol/fixtures/codex_image_view.json"
+        ))
+        .unwrap();
+        let mut parser = CodexParser::new();
+        let call = parser.feed(&json!({
+            "type": "response_item", "payload": {
+                "type": "function_call", "call_id": "look", "name": "view_image",
+                "arguments": {"path": "C:/workspace/图 + 1.png"}
+            }
+        }));
+        let viewed = parser.feed(&json!({
+            "type": "event_msg", "payload": {"type": "item_completed", "turn_id": "turn-demo",
+                "item": {"type": "ImageView", "id": "look", "path": "file:///C:/workspace/%E5%9B%BE%20%2B%201.png"}
+            }
+        }));
+        assert_eq!(call[0].id, viewed[0].id);
+        assert_eq!(viewed[0].id, expected.id);
+        assert_eq!(viewed[0].kind, expected.kind);
+        assert_eq!(viewed[0].turn_id, expected.turn_id);
+        assert_eq!(viewed[0].data, expected.data);
+        assert!(parser.feed(&json!({"type": "response_item", "payload": {
+            "type": "function_call_output", "call_id": "look", "output": [{"type": "input_image"}]
+        }})).is_empty());
+    }
+
+    #[test]
     fn codex_timeline_matches_the_shared_protocol_fixture() {
         use crate::agents::model::AgentEvent;
 
@@ -1445,6 +1512,24 @@ mod tests {
 
     /// Shapes taken from real Codex / Codex Desktop rollouts (texts shortened).
     #[test]
+    fn assistant_rollout_drops_the_internal_memory_footer() {
+        let mut parser = CodexParser::new();
+        let footer = "<oai-mem-citation>\n<citation_entries>\nMEMORY.md:1-2\n</citation_entries>\n<rollout_ids>\n</rollout_ids>\n</oai-mem-citation>";
+        let response = |text: String| {
+            json!({
+                "type":"response_item",
+                "payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":text}]}
+            })
+        };
+        let events = parser.feed(&response(format!("Answer\n\n{footer}")));
+        assert_eq!(events[0].data["text"], "Answer");
+
+        let example = format!("```xml\n{footer}\n```");
+        let events = parser.feed(&response(example.clone()));
+        assert_eq!(events[0].data["text"], example);
+    }
+
+    #[test]
     fn injected_context_is_not_a_user_message() {
         for t in [
             "<environment_context>\n  <cwd>D:\\p</cwd>\n</environment_context>",
@@ -1544,14 +1629,15 @@ mod tests {
         let legacy = parser.feed(&json!({
             "type": "event_msg", "payload": {
                 "type": "image_generation_end", "call_id": "image-call", "status": "completed",
-                "revised_prompt": "A single pixel", "result": image
+                "revised_prompt": "A single pixel", "result": image, "saved_path": "/repo/generated.png"
             }
         }));
         let extension = parser.feed(&json!({
             "type": "event_msg", "payload": {
                 "type": "item_completed", "item": {
                     "type": "Extension", "kind": "image_gen.generation", "id": "image-call",
-                    "status": "completed", "revisedPrompt": "A single pixel", "image": {"result": image}
+                    "status": "completed", "revisedPrompt": "A single pixel", "image": {"result": image},
+                    "savedPath": "/repo/generated.png"
                 }
             }
         }));
@@ -1561,7 +1647,7 @@ mod tests {
         assert_eq!(legacy[0].data["text"], "A single pixel");
         assert_eq!(
             legacy[0].data["imageItems"][0],
-            json!({"kind": "base64", "data": image})
+            json!({"kind": "base64", "data": image, "path": "/repo/generated.png"})
         );
     }
 

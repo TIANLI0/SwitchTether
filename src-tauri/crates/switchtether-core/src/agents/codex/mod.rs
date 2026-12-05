@@ -15,6 +15,28 @@ pub fn codex_home() -> PathBuf {
     dirs::home_dir().unwrap_or_default().join(".codex")
 }
 
+/// Codex tags its title worker in both app-server thread metadata and rollout headers.
+pub fn is_title_thread(metadata: &Value) -> bool {
+    ["threadSource", "thread_source"]
+        .into_iter()
+        .any(|field| metadata[field].as_str() == Some("thread_title"))
+}
+
+fn strip_memory_citation(text: &str) -> &str {
+    let Some((body, footer)) = text.trim_end().rsplit_once("<oai-mem-citation>") else {
+        return text;
+    };
+    if (body.is_empty() || body.ends_with('\n'))
+        && footer.trim_start().starts_with("<citation_entries>")
+        && footer.contains("</citation_entries>")
+        && footer.ends_with("</oai-mem-citation>")
+    {
+        body.trim_end()
+    } else {
+        text
+    }
+}
+
 /// The app-server and rollout use different spellings for the same user input.
 fn user_content(content: &Value) -> (String, Vec<Value>, usize) {
     if let Some(text) = content.as_str() {
@@ -116,6 +138,11 @@ fn redact_output(text: &str) -> String {
 fn redact_event(draft: &mut EventDraft) {
     for field in ["text", "title", "message", "detail", "command", "diff"] {
         if let Some(text) = draft.data[field].as_str() {
+            let text = if field == "text" && draft.kind == "assistant_message" && !draft.streaming {
+                strip_memory_citation(text)
+            } else {
+                text
+            };
             draft.data[field] = json!(crate::redact::redact_text(text));
         }
     }
@@ -124,6 +151,41 @@ fn redact_event(draft: &mut EventDraft) {
             crate::redact::redact_json(value);
         }
     }
+}
+
+/// Codex rollouts store a PathUri while app-server can also send a native path.
+fn image_view_data(call_id: &str, path: &str, cwd: Option<&str>, status: &str) -> Value {
+    let path = if let Some(uri) = path.strip_prefix("file://") {
+        let local = uri.strip_prefix("localhost").unwrap_or(uri);
+        local
+            .starts_with('/')
+            .then_some(local)
+            .filter(|s| !s.starts_with("//") && !s.contains(['?', '#']))
+            .and_then(|s| percent_encoding::percent_decode_str(s).decode_utf8().ok())
+            .map(|s| {
+                let bytes = s.as_bytes();
+                if bytes.get(1).is_some_and(u8::is_ascii_alphabetic)
+                    && bytes.get(2..4) == Some(b":/")
+                {
+                    s[1..].to_string()
+                } else {
+                    s.into_owned()
+                }
+            })
+    } else {
+        (!path.contains("://") && !path.trim().is_empty()).then(|| commands::resolve(path, cwd))
+    };
+    let mut data = json!({
+        "callId": call_id, "name": "view_image", "category": "read",
+        "title": "view_image", "status": status,
+    });
+    if let Some(path) =
+        path.filter(|p| !p.contains(['\0', '\n', '\r']) && crate::redact::redact_text(p) == *p)
+    {
+        data["title"] = json!(path);
+        data["files"] = json!([{ "path": path }]);
+    }
+    data
 }
 
 fn file_change_events(
@@ -265,7 +327,11 @@ fn generated_image_data(item: &Value) -> Value {
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || b"+/=".contains(&byte))
     }) {
-        vec![json!({ "kind": "base64", "data": data })]
+        let mut image = json!({ "kind": "base64", "data": data });
+        if let Some(path) = path {
+            image["path"] = json!(crate::redact::redact_text(path));
+        }
+        vec![image]
     } else if let Some(path) = path {
         vec![json!({ "kind": "local", "path": crate::redact::redact_text(path) })]
     } else {

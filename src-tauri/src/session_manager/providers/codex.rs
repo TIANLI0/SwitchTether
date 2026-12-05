@@ -2048,7 +2048,10 @@ fn parse_session_lines(
         }
         if value.get("type").and_then(Value::as_str) == Some("session_meta") {
             if let Some(payload) = value.get("payload") {
-                if is_subagent_source(payload.get("source")) {
+                let payload = payload.get("meta").unwrap_or(payload);
+                if is_subagent_source(payload.get("source"))
+                    || switchtether_core::agents::codex::is_title_thread(payload)
+                {
                     return None;
                 }
                 if session_id.is_none() {
@@ -2669,6 +2672,27 @@ mod tests {
             titles.get("thread-2").map(String::as_str),
             Some("Legacy fallback")
         );
+    }
+
+    #[test]
+    fn parse_session_skips_title_workers_but_keeps_user_threads() {
+        let path = Path::new("session.jsonl");
+        for (source, visible) in [("thread_title", false), ("user", true)] {
+            let head = serde_json::json!({
+                "type": "session_meta",
+                "payload": {"meta": {"id": "thread", "cwd": "/tmp/project", "thread_source": source}},
+                "timestamp": "2026-12-04T00:00:00Z",
+            });
+            let lines = SessionLines {
+                head: vec![head.to_string()],
+                tail: vec![],
+                fallback_last_active: None,
+            };
+            assert_eq!(
+                parse_session_lines(path, lines, &HashMap::new()).is_some(),
+                visible
+            );
+        }
     }
 
     #[test]

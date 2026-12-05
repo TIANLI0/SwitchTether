@@ -414,7 +414,7 @@ The desktop runs the terminal emulator (vt100 state machine) and streams screen 
 - `GET /v1/fs/read?path=&maxBytes=&allowSensitive=&encoding=` → `{ path, encoding, bom, text|null (binary), sha256 (of the whole file), size, truncated, modifiedMs, lineEnding, sensitive, language }`
 - `PUT /v1/fs/write` *(files_write)* `{commandId, path, text, baseSha256|null, encoding?, bom?, createOnly?}` → `200 {path, sha256, size, created}` or `409 conflict` with `details {currentSha256, currentText?, suggestedCopyPath}`
 - `POST /v1/fs/rename` `{commandId, from, to, overwrite?}` · `POST /v1/fs/delete` `{commandId, path, baseSha256?}` (moves to the OS trash) · `POST /v1/fs/mkdir` `{commandId, path}` *(files_write)*
-- `GET /v1/fs/download?path=` (streamed, single `Range` + `ETag` + `If-Range` supported for resumable downloads; invalid range → `416`; sensitive files refused) · `POST /v1/fs/upload` `{commandId, path, size, sha256?, overwrite?}` → `{uploadId}`, `GET /v1/fs/upload/{id}` *(feature `resumable_transfers`)* → current `UploadView` (`received` offset for resuming; 24 h sliding TTL persisted across restarts), then `PUT /v1/fs/upload/{id}?offset=` raw chunks ≤ 8 MiB, `DELETE /v1/fs/upload/{id}` cancels *(files_write)*
+- `GET /v1/fs/download?path=` (streamed, single `Range` + `ETag` + `If-Range` supported for resumable downloads; invalid range → `416`; sensitive files refused). With `messageImage=true`, completed image uploads in the dedicated attachment directory can also be previewed. · `POST /v1/fs/upload` `{commandId, path, size, sha256?, overwrite?}` → `{uploadId}`, `GET /v1/fs/upload/{id}` *(feature `resumable_transfers`)* → current `UploadView` (`received` offset for resuming; 24 h sliding TTL persisted across restarts), then `PUT /v1/fs/upload/{id}?offset=` raw chunks ≤ 8 MiB, `DELETE /v1/fs/upload/{id}` cancels *(files_write)*
 - `GET /v1/git/status?repo=` → `RepoStatus { root, branch, upstream, ahead, behind, entries: [StatusEntry], merging? }`;
   `StatusEntry { path, origPath, index, worktree, untracked, conflicted, added?, removed?, stagedAdded?, stagedRemoved? }`
   — the line counts come from `diff --numstat` (worktree) and `diff --cached --numstat` (index) and are left out for
@@ -945,6 +945,14 @@ this change used `managed:<random>` ids that disappeared with the process.
 | `system` | `{ subtype, text }` (compaction, retries, informational) |
 | `usage` | `{ inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, costUsd? }` |
 | `ui` | `{ component: "<namespace>.<name>", version, props }` — extensible component channel; the Android registry maps `component` to a Composable and falls back to a structured JSON card |
+
+Codex `imageView` / `ImageView` records are `tool_call` events with `name: "view_image"` and
+`category: "read"`. A local image is in `files[0].path`, normalized from Codex's native path or
+`file://` URI. Clients can open or preview it through the existing file endpoint. The live call
+keeps its event ID from start to completion.
+
+An inline generated image can also carry its desktop `path` on the same `imageItems` entry.
+This associates the preview with a Markdown reference to the saved file in the same turn.
 
 Approval `options[].id` values are what `POST …/approvals/{requestId}` accepts as `decision`.
 

@@ -1060,7 +1060,7 @@ mod tests {
         assert!(text.contains("conversation.md: that session's recent conversation; turn.diff: the changes of its last turn"));
         // Stored the way the timeline sees it: attachments first, then the delegation line.
         let mut d = EventDraft::new("u", "user_message", "t", json!({ "text": text }));
-        super::super::store::split_attachment_block(&mut d);
+        super::super::store::split_attachment_block(&mut d, None);
         split_user_message(&mut d);
         assert_eq!(d.data["text"], "Review this turn");
         assert_eq!(d.data["delegation"]["delegationId"], "d1");

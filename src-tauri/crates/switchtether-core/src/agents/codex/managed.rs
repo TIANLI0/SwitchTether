@@ -265,6 +265,7 @@ pub struct CodexConn {
     pub threads: Mutex<HashMap<String, Arc<ManagedCodex>>>,
     /// Subagent threadId -> parent threadId (routed into parent session, never listed as top-level).
     pub subagent_parents: Mutex<HashMap<String, String>>,
+    title_threads: Mutex<HashSet<String>>,
     pub origin: &'static str,
     pub cwd: PathBuf,
 }
@@ -283,6 +284,7 @@ impl CodexConn {
             verdicts: Mutex::new(HashMap::new()),
             threads: Mutex::new(HashMap::new()),
             subagent_parents: Mutex::new(HashMap::new()),
+            title_threads: Mutex::new(HashSet::new()),
             origin,
             cwd,
         })
@@ -346,7 +348,9 @@ impl CodexConn {
             return vec![];
         };
         let known = |id: &str| {
-            self.threads.lock().contains_key(id) || self.subagent_parents.lock().contains_key(id)
+            self.threads.lock().contains_key(id)
+                || self.subagent_parents.lock().contains_key(id)
+                || self.title_threads.lock().contains(id)
         };
         let mut out = Vec::new();
         // Multi-agent v2 announces a child only as a `subAgentActivity` item of its parent (no
@@ -369,7 +373,9 @@ impl CodexConn {
         // Replies to thread/start | thread/resume | thread/fork (host or ours).
         if let Some(t) = v.pointer("/result/thread") {
             if let Some(id) = s(t, "id") {
-                if let Some(parent) = Self::subagent_parent_id(t) {
+                if super::is_title_thread(t) {
+                    self.title_threads.lock().insert(id);
+                } else if let Some(parent) = Self::subagent_parent_id(t) {
                     self.subagent_parents.lock().insert(id, parent);
                 } else if !known(&id) {
                     out.push((id, s(t, "cwd").or(s(v.get("result").unwrap(), "cwd"))));
@@ -379,7 +385,9 @@ impl CodexConn {
         if s(&v, "method").as_deref() == Some("thread/started") {
             if let Some(t) = v.pointer("/params/thread") {
                 if let Some(id) = s(t, "id") {
-                    if let Some(parent) = Self::subagent_parent_id(t) {
+                    if super::is_title_thread(t) {
+                        self.title_threads.lock().insert(id);
+                    } else if let Some(parent) = Self::subagent_parent_id(t) {
                         self.subagent_parents
                             .lock()
                             .insert(id.clone(), parent.clone());
@@ -392,6 +400,18 @@ impl CodexConn {
                 }
             }
         } else if let Some(id) = v.pointer("/params/threadId").and_then(|x| x.as_str()) {
+            // Metadata notifications can precede thread/started, which identifies title workers.
+            if matches!(
+                v.get("method").and_then(Value::as_str),
+                Some(
+                    "thread/status/changed"
+                        | "thread/name/updated"
+                        | "thread/settings/updated"
+                        | "thread/closed"
+                )
+            ) {
+                return out;
+            }
             if !known(id) && !out.iter().any(|(t, _)| t == id) {
                 out.push((id.to_string(), None));
             }
@@ -1299,7 +1319,7 @@ impl ManagedCodex {
             .await
             .is_ok()
         {
-            self.state.lock().title = Some(title);
+            self.update_title(Some(title));
         }
     }
 
@@ -1930,19 +1950,18 @@ impl ManagedCodex {
                     None => push(sa),
                 }
             }
-            Some("imageView") => {
-                let path = s(item, "path").unwrap_or_default();
-                push(EventDraft::new(
-                    eid,
-                    "assistant_message",
-                    ts,
-                    json!({
-                        "text": format!("Viewed image: `{}`", path),
-                        "imageItems": [{ "kind": "local", "path": path }],
-                    }),
-                ));
+            Some("imageView") if !id.is_empty() => {
+                let data = super::image_view_data(
+                    &id,
+                    item["path"].as_str().unwrap_or_default(),
+                    self.options.cwd.to_str(),
+                    if done { "completed" } else { "running" },
+                );
+                push(EventDraft::new(eid, "tool_call", ts, data));
             }
-            Some("imageGeneration") => {
+            kind if kind == Some("imageGeneration")
+                || (kind == Some("extension") && item["kind"] == "image_gen.generation") =>
+            {
                 let data = if done {
                     super::generated_image_data(item)
                 } else {
@@ -2264,11 +2283,23 @@ impl ManagedCodex {
         if let Some(title) =
             s(thread, "name").and_then(|t| crate::agents::claude::transcript::clean_title(Some(t)))
         {
-            self.state.lock().title = Some(title);
-            self.system("Conversation title updated");
+            self.update_title(Some(title));
         }
         if let Some(status) = thread.get("status") {
             self.on_attached_status(status);
+        }
+    }
+
+    fn update_title(&self, title: Option<String>) {
+        let mut state = self.state.lock();
+        if state.title == title {
+            return;
+        }
+        state.title = title;
+        drop(state);
+        if self.remote.is_none() {
+            // Refresh the session summary through the status relay without adding a chat row.
+            self.log.lock().update("status:current", true, |_| {});
         }
     }
 
@@ -2784,8 +2815,9 @@ impl ManagedCodex {
             }
             "skills/changed" => self.state.lock().skills = None,
             "thread/name/updated" => {
-                self.state.lock().title = s(&p, "name").or(s(&p, "threadName"));
-                self.system("Conversation title updated");
+                self.update_title(crate::agents::claude::transcript::clean_title(
+                    s(&p, "name").or(s(&p, "threadName")),
+                ));
             }
             "serverRequest/resolved" => self.on_request_resolved(&p),
             "error" => {
@@ -4024,6 +4056,43 @@ mod version_tests {
     }
 
     #[test]
+    fn discovery_ignores_title_threads_and_their_later_frames() {
+        use super::*;
+
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let conn = CodexConn::new(tx, "desktop_app", PathBuf::from("."));
+        let frame = |value: serde_json::Value| json!({"t":"out", "line":value.to_string()});
+        let changed = |thread| {
+            frame(json!({
+                "method":"thread/status/changed", "params":{"threadId":thread,"status":{"type":"active"}}
+            }))
+        };
+        assert!(conn.discover(&changed("title")).is_empty());
+        assert!(conn
+            .discover(&frame(json!({
+                "method":"thread/started",
+                "params":{"thread":{"id":"title","threadSource":"thread_title","ephemeral":true}}
+            })))
+            .is_empty());
+        assert!(conn
+            .discover(&frame(json!({
+                "id":1,"result":{"thread":{"id":"title-reply","threadSource":"thread_title"}}
+            })))
+            .is_empty());
+        for thread in ["title", "title-reply"] {
+            assert!(conn.discover(&frame(json!({
+                "method":"item/completed", "params":{"threadId":thread,"item":{"type":"agentMessage"}}
+            }))).is_empty());
+        }
+        assert_eq!(
+            conn.discover(&frame(json!({
+                "method":"thread/started", "params":{"thread":{"id":"user","threadSource":"user"}}
+            }))),
+            vec![("user".to_string(), None)]
+        );
+    }
+
+    #[test]
     fn subagent_source_accepts_both_wire_spellings() {
         for key in ["subagent", "subAgent"] {
             let thread = serde_json::json!({"source": {key: {"thread_spawn": {"parent_thread_id": "parent"}}}});
@@ -4203,6 +4272,7 @@ mod version_tests {
             json!({"threadId":"th-parent", "threadName":"Renamed task"}),
         );
         assert_eq!(parent.title().as_deref(), Some("Renamed task"));
+        assert!(log.lock().iter().all(|event| event.kind != "system"));
 
         // 1. Subagent thread discovered via thread/started is NOT returned as a top-level thread.
         let sub_frame = json!({
@@ -4628,6 +4698,28 @@ mod version_tests {
         assert_eq!(
             tc.data["input"]["command"],
             "/bin/zsh -lc \"sed -n '10,19p' src/lib.rs\""
+        );
+        th.on_notification(
+            "item/started",
+            item(json!({
+                "type": "imageView", "id": "look", "path": "/repo/picture.png"
+            })),
+        );
+        let looking = log.lock().get("cx-item-look").cloned().unwrap();
+        assert_eq!(looking.data["status"], "running");
+        th.on_notification(
+            "item/completed",
+            item(json!({
+                "type": "imageView", "id": "look", "path": "/repo/picture.png"
+            })),
+        );
+        let viewed = log.lock().get("cx-item-look").cloned().unwrap();
+        assert_eq!(viewed.seq, looking.seq);
+        assert_eq!(viewed.kind, "tool_call");
+        assert_eq!(viewed.data["status"], "completed");
+        assert_eq!(
+            viewed.data["files"],
+            json!([{ "path": "/repo/picture.png" }])
         );
 
         // Codex leaves PowerShell reads `unknown`; they are recognized here.

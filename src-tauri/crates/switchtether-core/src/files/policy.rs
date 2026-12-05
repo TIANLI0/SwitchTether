@@ -2,8 +2,8 @@
 //!
 //! Two tiers:
 //! - **Denied**: credential stores, key material, keychains, browser profiles and
-//!   SwitchTether/CC Switch's own data. Never readable/writable through the file
-//!   API (the remote shell still has the user's real permissions — this policy
+//!   SwitchTether/CC Switch's own data. The download handler has a narrow read-only
+//!   exception for uploaded photos (the remote shell still has the user's real permissions — this policy
 //!   limits accidental exposure through the browser, it is not a sandbox).
 //! - **Sensitive**: files that commonly hold project secrets (`.env`, `*.pem`…).
 //!   Listed with a `sensitive` flag; reading requires an explicit

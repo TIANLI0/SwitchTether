@@ -339,7 +339,7 @@ pub struct AgentHub {
     managed: RwLock<HashMap<String, Arc<dyn ManagedSession>>>,
     /// Coordinates starting, sending to and reaping the same conversation.
     conversation_locks: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
-    codex_bin: Option<PathBuf>,
+    codex_bin: RwLock<Option<PathBuf>>,
     dsh_bin: Option<PathBuf>,
     agy_bin: Option<PathBuf>,
     opencode_bin: RwLock<Option<PathBuf>>,
@@ -419,7 +419,7 @@ impl AgentHub {
             claude,
             managed: RwLock::new(HashMap::new()),
             conversation_locks: Mutex::new(HashMap::new()),
-            codex_bin: codex::managed::find_codex_bin(),
+            codex_bin: RwLock::new(codex::managed::find_codex_bin()),
             dsh_bin: dsh::managed::find_dsh_bin(),
             // Unit and sandboxed integration tests never depend on (or start) an agy on the machine.
             agy_bin: if sandboxed { None } else { agy::find_agy_bin() },
@@ -497,6 +497,12 @@ impl AgentHub {
 
     pub fn bus(&self) -> Arc<EventBus> {
         self.bus.clone()
+    }
+
+    pub(crate) fn new_session_log(&self, id: impl Into<String>) -> Arc<Mutex<SessionLog>> {
+        Arc::new(Mutex::new(
+            SessionLog::new(id, Some(self.bus.clone())).with_attachments(self.attachments().ok()),
+        ))
     }
 
     /// Register a session of a user-started process SwitchTether is attached to
@@ -848,7 +854,7 @@ impl AgentHub {
             "claudeDir": self.claude.claude_dir.exists(),
             "codexHome": codex::codex_home().exists(),
             "managedSessions": self.managed.read().len(),
-            "codexBin": self.codex_bin.as_ref().map(|p| p.to_string_lossy().into_owned()),
+            "codexBin": self.codex_bin.read().as_ref().map(|p| p.to_string_lossy().into_owned()),
             "dshBin": self.dsh_bin.as_ref().map(|p| p.to_string_lossy().into_owned()),
             "dshHome": dsh::dsh_home().exists(),
             "agyBin": self.agy_bin.as_ref().map(|p| p.to_string_lossy().into_owned()),
@@ -1983,10 +1989,7 @@ impl AgentHub {
             l.last_access = Instant::now();
             return Ok(l.log.clone());
         }
-        let log = Arc::new(Mutex::new(SessionLog::new(
-            s.id.clone(),
-            Some(self.bus.clone()),
-        )));
+        let log = self.new_session_log(s.id.clone());
         let agent = s.agent.clone();
         let source_path = s.source_path.clone();
         let cwd = s.cwd.clone();
@@ -2958,10 +2961,10 @@ impl AgentHub {
         };
         if events.is_empty() && s.agent == "codex" {
             if let Some(path) = find_codex_rollout(agent_id) {
-                let child = Arc::new(Mutex::new(SessionLog::new(
-                    format!("{}|{agent_id}", s.id),
-                    None,
-                )));
+                let child = Arc::new(Mutex::new(
+                    SessionLog::new(format!("{}|{agent_id}", s.id), None)
+                        .with_attachments(self.attachments().ok()),
+                ));
                 load_file(&path, Box::new(CodexParser::new()), &child)?;
                 events = child.lock().iter().cloned().collect();
             }
@@ -3428,6 +3431,29 @@ impl AgentHub {
         self.start_managed(req, false).await
     }
 
+    async fn codex_executable(&self) -> Option<PathBuf> {
+        let cached = self.codex_bin.read().clone()?;
+        if cached.is_file() {
+            return Some(cached);
+        }
+
+        // Codex Desktop updates replace its versioned MSIX directory while SwitchTether
+        // can stay running in the tray. Discovery invokes PowerShell and version probes.
+        let found = tokio::task::spawn_blocking(codex::managed::find_codex_bin)
+            .await
+            .ok()
+            .flatten();
+        let mut cached = self.codex_bin.write();
+        if let Some(current) = cached.as_ref().filter(|path| path.is_file()) {
+            return Some(current.clone());
+        }
+        // Keep the stale entry if discovery ran during the update so the next request can retry.
+        if let Some(path) = &found {
+            *cached = Some(path.clone());
+        }
+        found
+    }
+
     fn conversation_lock(&self, key: String) -> Arc<tokio::sync::Mutex<()>> {
         let mut locks = self.conversation_locks.lock();
         locks.retain(|_, lock| lock.strong_count() != 0);
@@ -3564,10 +3590,7 @@ impl AgentHub {
             // Codex / dsh name a new conversation when it starts; the session is re-keyed then.
             (_, None) => format!("starting:{}", crate::util::new_id()),
         };
-        let log = Arc::new(Mutex::new(SessionLog::new(
-            id.clone(),
-            Some(self.bus.clone()),
-        )));
+        let log = self.new_session_log(id.clone());
         if let Some((s, _)) = &continue_from {
             // Show the whole conversation on the phone, not just the new turns.
             let history = match s.agent.as_str() {
@@ -3715,7 +3738,7 @@ impl AgentHub {
                     Some((s, false)) => Some(s.native_id.clone()),
                     None => None,
                 };
-                let bin = self.codex_bin.clone().ok_or_else(|| {
+                let bin = self.codex_executable().await.ok_or_else(|| {
                     ApiError::validation("Codex (`codex`) was not found on this computer")
                 })?;
                 let permission_mode = permission::normalize(
@@ -3723,20 +3746,30 @@ impl AgentHub {
                     req.permission_mode.as_deref().unwrap_or("default"),
                 )
                 .ok_or_else(|| ApiError::validation("unknown permissionMode for Codex"))?;
-                ManagedCodex::spawn(
-                    id.clone(),
-                    ManagedCodexOptions {
-                        codex_bin: bin,
-                        cwd,
-                        model: req.model.clone(),
-                        permission_mode: permission_mode.into(),
-                        resume_thread,
-                        effort: req.effort.clone(),
-                    },
-                    log.clone(),
-                )
-                .await
-                .map_err(|e| {
+                let mut options = ManagedCodexOptions {
+                    codex_bin: bin,
+                    cwd,
+                    model: req.model.clone(),
+                    permission_mode: permission_mode.into(),
+                    resume_thread,
+                    effort: req.effort.clone(),
+                };
+                let mut started =
+                    ManagedCodex::spawn(id.clone(), options.clone(), log.clone()).await;
+                // An update can remove the executable between discovery and spawning.
+                // Retry only when the process never started.
+                if started.as_ref().is_err_and(|e| {
+                    e.downcast_ref::<std::io::Error>()
+                        .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                }) && !options.codex_bin.is_file()
+                {
+                    let replacement = self.codex_executable().await.ok_or_else(|| {
+                        ApiError::validation("Codex (`codex`) was not found on this computer")
+                    })?;
+                    options.codex_bin = replacement;
+                    started = ManagedCodex::spawn(id.clone(), options, log.clone()).await;
+                }
+                started.map_err(|e| {
                     let msg = format!("{e:#}");
                     if msg.contains("active writer") {
                         // Codex enforces a single writer per thread.
@@ -3956,7 +3989,7 @@ impl AgentHub {
         }
         let installed = match s.agent.as_str() {
             "claude_code" => self.claude.claude_bin.is_some(),
-            "codex" => self.codex_bin.is_some(),
+            "codex" => self.codex_bin.read().is_some(),
             "dsh" => self.dsh_bin.is_some(),
             "agy" => self.agy_bin.is_some(),
             "opencode" => self.opencode_bin.read().is_some(),
@@ -4125,8 +4158,8 @@ impl AgentHub {
                 Some(b) => model_probe::claude_models(b).await,
                 None => None,
             },
-            "codex" => match &self.codex_bin {
-                Some(b) => model_probe::codex_models(b).await,
+            "codex" => match self.codex_executable().await {
+                Some(b) => model_probe::codex_models(&b).await,
                 None => None,
             },
             // Agents this crate does not launch: the desktop asks them (e.g. `agy models`).
@@ -4257,7 +4290,7 @@ impl AgentHub {
             use base64::Engine;
             for a in atts
                 .iter()
-                .filter(|a| a.is_image() && a.size <= 3 * 1024 * 1024)
+                .filter(|a| a.is_image() && a.size <= attachments::MAX_INLINE_UPLOAD_BYTES)
             {
                 if images.len() >= 4 {
                     break;
@@ -7450,7 +7483,7 @@ mod tests {
             agy: agy::live::AgyObserver::new(vec![root]),
             managed: RwLock::new(HashMap::new()),
             conversation_locks: Mutex::new(HashMap::new()),
-            codex_bin: None,
+            codex_bin: RwLock::new(None),
             dsh_bin: None,
             agy_bin: None,
             opencode_bin: RwLock::new(None),

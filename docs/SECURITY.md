@@ -91,8 +91,9 @@ Data already stored on a lost phone cannot be wiped remotely. The app stores no 
 persistently: the offline snapshot persists bounded session list metadata, recent conversation
 events, and last-known quota/usage summaries per computer, all sealed with a non-exportable
 Keystore AES-GCM key that is destroyed (along with the encrypted cache files) on unpair, revoke,
-or "clear cache" (docs/ANDROID_UI.md §33). Previewed and downloaded files are
-the exception the user chose (ANDROID_UI.md §13.13). Two small app-private stores hold no content and
+or "clear cache" (docs/ANDROID_UI.md §33). Timeline image downloads use the same sealed cache,
+keyed by computer, session, event and file path, with a separate size limit. Files opened or
+downloaded explicitly follow the storage rules in ANDROID_UI.md §13.13. Two small app-private stores hold no content and
 no secrets: the transfer journal (`filesDir/transfers/journal.json`: kind, file name, size, start
 time and the ids needed to clean up a transfer cut by process death; empty when nothing runs,
 ANDROID_UI.md §36) and the diagnostics log (`filesDir/diagnostics/exits.json`: the last 50

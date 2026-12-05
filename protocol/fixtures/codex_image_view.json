@@ -1,0 +1,16 @@
+{
+  "id": "cx-item-look",
+  "seq": 1,
+  "sessionId": "codex:demo",
+  "turnId": "turn-demo",
+  "ts": "2026-12-03T10:00:00Z",
+  "kind": "tool_call",
+  "data": {
+    "callId": "look",
+    "name": "view_image",
+    "title": "C:/workspace/图 + 1.png",
+    "category": "read",
+    "status": "completed",
+    "files": [{ "path": "C:/workspace/图 + 1.png" }]
+  }
+}
