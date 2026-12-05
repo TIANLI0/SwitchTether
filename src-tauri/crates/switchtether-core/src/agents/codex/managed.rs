@@ -49,6 +49,9 @@ struct PendingApproval {
     turn_id: Option<String>,
 }
 
+#[path = "thread_updates.rs"]
+mod thread_updates;
+
 struct State {
     status: &'static str,
     liveness: Liveness,
@@ -94,6 +97,8 @@ pub struct ManagedCodex {
     response_lock: tokio::sync::Mutex<()>,
     child_threads: Mutex<HashSet<String>>,
     state: Mutex<State>,
+    updates: Mutex<thread_updates::Updates>,
+    host_activity: Arc<Mutex<thread_updates::HostActivity>>,
     /// Attached mode: the thread lives in a Codex process the user started
     /// (Codex Desktop via switchtether-shim); requests go through `conn`.
     remote: Option<Arc<CodexConn>>,
@@ -263,6 +268,7 @@ pub struct CodexConn {
     replies: Mutex<HashMap<String, oneshot::Sender<Result<Value, Value>>>>,
     verdicts: Mutex<HashMap<String, oneshot::Sender<bool>>>,
     pub threads: Mutex<HashMap<String, Arc<ManagedCodex>>>,
+    host_activity: Arc<Mutex<thread_updates::HostActivity>>,
     /// Subagent threadId -> parent threadId (routed into parent session, never listed as top-level).
     pub subagent_parents: Mutex<HashMap<String, String>>,
     title_threads: Mutex<HashSet<String>>,
@@ -283,6 +289,7 @@ impl CodexConn {
             replies: Mutex::new(HashMap::new()),
             verdicts: Mutex::new(HashMap::new()),
             threads: Mutex::new(HashMap::new()),
+            host_activity: Default::default(),
             subagent_parents: Mutex::new(HashMap::new()),
             title_threads: Mutex::new(HashSet::new()),
             origin,
@@ -400,7 +407,8 @@ impl CodexConn {
                 }
             }
         } else if let Some(id) = v.pointer("/params/threadId").and_then(|x| x.as_str()) {
-            // Metadata notifications can precede thread/started, which identifies title workers.
+            // Desktop can notify about changes to inactive threads, or before thread/started
+            // identifies a title helper. These frames update known threads without opening one.
             if matches!(
                 v.get("method").and_then(Value::as_str),
                 Some(
@@ -408,6 +416,18 @@ impl CodexConn {
                         | "thread/name/updated"
                         | "thread/settings/updated"
                         | "thread/closed"
+                        | "thread/deleted"
+                        | "thread/archived"
+                        | "thread/unarchived"
+                        | "thread/queue/changed"
+                        | "thread/readState/changed"
+                        | "thread/section/changed"
+                        | "thread/project/updated"
+                        | "thread/attachment/updated"
+                        | "thread/environment/connected"
+                        | "thread/environment/disconnected"
+                        | "thread/prediction/updated"
+                        | "thread/reverted"
                 )
             ) {
                 return out;
@@ -445,6 +465,15 @@ impl CodexConn {
             Some("out") => {
                 let Some(v) = Self::parse(&frame) else { return };
                 let method = s(&v, "method");
+                if v.get("id").is_none()
+                    && v.pointer("/params/threadId")
+                        .and_then(Value::as_str)
+                        .is_none()
+                {
+                    if let Some(method) = method.as_deref() {
+                        self.host_activity.lock().observe(method, &v["params"]);
+                    }
+                }
                 match (v.get("id"), method) {
                     (Some(id), None) => {
                         if let Some(thread) = v.pointer("/result/thread") {
@@ -864,6 +893,8 @@ impl ManagedCodex {
             options,
             remote: None,
             title_job: Mutex::new(None),
+            host_activity: Default::default(),
+            updates: Mutex::new(thread_updates::Updates::default()),
             title_requested: std::sync::atomic::AtomicBool::new(false),
         });
         let reader = me.clone();
@@ -954,6 +985,18 @@ impl ManagedCodex {
                 st.workspace_sandbox = Some(sb.clone());
             }
         }
+        if let Some(thread) = &me.options.resume_thread {
+            me.refresh_desktop_queue(thread);
+            // Resume notifications can arrive before thread/resume has identified the thread.
+            let _ = me
+                .goal_request(
+                    "thread/goal/get",
+                    json!({"threadId":thread}),
+                    false,
+                    Duration::from_secs(3),
+                )
+                .await;
+        }
         me.system(&format!(
             "Codex thread started{}",
             me.state
@@ -975,6 +1018,7 @@ impl ManagedCodex {
         log: Arc<Mutex<SessionLog>>,
     ) -> Arc<Self> {
         let now = crate::util::now_ms();
+        let host_activity = conn.host_activity.clone();
         Arc::new(Self {
             id,
             options: ManagedCodexOptions {
@@ -1019,6 +1063,8 @@ impl ManagedCodex {
             }),
             remote: Some(conn),
             title_job: Mutex::new(None),
+            host_activity,
+            updates: Mutex::new(thread_updates::Updates::default()),
             title_requested: std::sync::atomic::AtomicBool::new(false),
         })
     }
@@ -1355,12 +1401,17 @@ impl ManagedCodex {
             .ok_or_else(|| ApiError::conflict("codex thread not started"))
     }
 
-    async fn on_message(&self, v: Value) {
+    async fn on_message(self: &Arc<Self>, v: Value) {
         let has_id = v.get("id").is_some();
         let method = s(&v, "method");
         let params = v.get("params").unwrap_or(&Value::Null);
         let thread = params.get("thread");
         let thread_id = s(params, "threadId").or_else(|| thread.and_then(|t| s(t, "id")));
+        if !has_id && thread_id.is_none() {
+            if let Some(m) = method.as_deref() {
+                self.host_activity.lock().observe(m, params);
+            }
+        }
         // The ephemeral title thread shares this process: its events are not this conversation's.
         if let (Some(m), Some(tid)) = (method.as_deref(), thread_id.as_deref()) {
             if self.on_title_thread(tid, m, params) {
@@ -1629,15 +1680,15 @@ impl ManagedCodex {
             }
             Some("agentMessage") => {
                 let text = s(item, "text").unwrap_or_default();
-                if text.trim().is_empty() {
+                let questions = super::activity::async_questions(item);
+                if text.trim().is_empty() && questions.is_empty() {
                     return out;
                 }
-                let mut d = EventDraft::new(
-                    eid,
-                    "assistant_message",
-                    ts,
-                    json!({ "text": text, "model": self.state.lock().model, "phase": item.get("phase") }),
-                );
+                let mut data = json!({ "text": text, "model": self.state.lock().model, "phase": item.get("phase") });
+                if !questions.is_empty() {
+                    data["questions"] = json!(questions);
+                }
+                let mut d = EventDraft::new(eid, "assistant_message", ts, data);
                 d.streaming = !done;
                 push(d);
             }
@@ -1676,7 +1727,8 @@ impl ManagedCodex {
                     push(d);
                 } else if done {
                     // Streamed deltas (if any) stay as they were, no longer streaming.
-                    if let Some(e) = self.log.lock().get(&eid).cloned() {
+                    let key = child.map_or_else(|| eid.clone(), |tid| scope_child_id(&eid, tid));
+                    if let Some(e) = self.log.lock().get(&key).cloned() {
                         let mut d = EventDraft::new(eid, "reasoning", e.ts, e.data);
                         d.streaming = false;
                         push(d);
@@ -1971,17 +2023,21 @@ impl ManagedCodex {
                 draft.streaming = !done;
                 push(draft);
             }
-            Some("webSearch") => push(EventDraft::new(
-                eid,
-                "tool_call",
-                ts,
-                json!({
-                    "callId": id, "name": "web_search", "title": s(item, "query").unwrap_or_else(|| "web search".into()),
-                    "category": "web", "input": item, "status": if done { "completed" } else { "running" },
-                }),
-            )),
+            kind if kind == Some("webSearch")
+                || (kind == Some("extension") && item["kind"] == "web.search") =>
+            {
+                push(EventDraft::new(
+                    eid,
+                    "tool_call",
+                    ts,
+                    json!({
+                        "callId": id, "name": "web_search", "title": s(item, "query").unwrap_or_else(|| "web search".into()),
+                        "category": "web", "input": item, "status": if done { "completed" } else { "running" },
+                    }),
+                ))
+            }
             Some("contextCompaction") => push(EventDraft::new(
-                eid,
+                turn_id.map_or(eid, |t| format!("cx-compact-{t}")),
                 "system",
                 ts,
                 json!({ "subtype": "compacted", "text": "Conversation compacted" }),
@@ -2066,7 +2122,44 @@ impl ManagedCodex {
                     ));
                 }
             }
-            // Output of a call shown by its own row; an idle wait has nothing to show.
+            Some("functionCallOutput") if done => {
+                // Structured calls already carry the public result. Raw-only outputs may instead
+                // contain Responses input_text / image items. Keep only a bounded text preview.
+                let log = self.log.lock();
+                let represented = log
+                    .get(&child.map_or_else(|| eid.clone(), |tid| scope_child_id(&eid, tid)))
+                    .is_some_and(|e| matches!(e.kind.as_str(), "tool_call" | "tool_result"));
+                drop(log);
+                if !represented {
+                    let body = &item["output"];
+                    let text = body.as_str().map(str::to_owned).unwrap_or_else(|| {
+                        body.as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter(|x| x["type"] == "input_text")
+                            .filter_map(|x| x["text"].as_str())
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    });
+                    let (shown, truncated) = super::preview(&text, super::PREVIEW_LIMIT);
+                    let shown =
+                        crate::redact::redact_text(&crate::redact::redact_config_text(&shown));
+                    let images = body
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter(|x| x["type"] == "input_image")
+                        .count();
+                    if !shown.is_empty() || images > 0 {
+                        push(EventDraft::new(
+                            eid,
+                            "system",
+                            ts,
+                            json!({"subtype":"raw_output","name":crate::redact::redact_text(item["name"].as_str().unwrap_or("")),"detail":shown,"images":images,"truncated":truncated,"text":"Tool output"}),
+                        ));
+                    }
+                }
+            }
             Some("functionCallOutput" | "sleep") => {}
             Some(other) => push(EventDraft::new(
                 eid,
@@ -2117,7 +2210,128 @@ impl ManagedCodex {
         log.upsert(d, true);
     }
 
-    pub(crate) fn on_subagent_notification(&self, tid: &str, method: &str, p: Value) {
+    /// These events have the same shape on the parent and child notification streams.
+    fn activity_notification(&self, method: &str, p: &Value, child: Option<&str>) -> bool {
+        use super::activity;
+        let ts = crate::util::now_rfc3339();
+        if matches!(
+            method,
+            "item/reasoning/summaryTextDelta"
+                | "item/reasoning/textDelta"
+                | "item/reasoning/summaryPartAdded"
+                | "item/plan/delta"
+        ) {
+            if let Some(id) = p["itemId"].as_str() {
+                let eid = format!("cx-item-{id}");
+                let plan = method == "item/plan/delta";
+                let delta = if method == "item/reasoning/summaryPartAdded" {
+                    let key = child.map_or_else(|| eid.clone(), |tid| scope_child_id(&eid, tid));
+                    self.log
+                        .lock()
+                        .get(&key)
+                        .and_then(|e| e.data["text"].as_str())
+                        .filter(|t| !t.is_empty())
+                        .map(|_| "\n\n")
+                } else {
+                    p["delta"].as_str()
+                };
+                if let Some(delta) = delta {
+                    self.append_delta(
+                        &eid,
+                        if plan {
+                            "assistant_message"
+                        } else {
+                            "reasoning"
+                        },
+                        delta,
+                        if plan {
+                            json!({"proposedPlan":true,"model":self.state.lock().model})
+                        } else {
+                            json!({"summary":method != "item/reasoning/textDelta"})
+                        },
+                        s(p, "turnId"),
+                        child,
+                    );
+                }
+            }
+            return true;
+        }
+        if matches!(method, "thread/realtime/started" | "thread/realtime/closed") {
+            let parent = child.map(|tid| format!("cx-sa-{tid}"));
+            let mut log = self.log.lock();
+            let open: Vec<_> = log
+                .iter()
+                .filter(|e| {
+                    e.streaming && e.parent_id == parent && e.data["subtype"] == "voice_transcript"
+                })
+                .map(|e| e.id.clone())
+                .collect();
+            for id in open {
+                log.update(&id, true, |e| e.streaming = false);
+            }
+            return true;
+        }
+        let draft = match method {
+            "modelProvider/authRecoveryStarted" | "modelProvider/authRecoveryCompleted" => p["turnId"].as_str()
+                .and_then(|turn| activity::auth_recovery(p, turn, &ts, method.ends_with("Completed"))),
+            "thread/realtime/error" => p["message"].as_str().map(|msg| EventDraft::new(
+                format!("cx-voice-error-{}", crate::util::new_id()), "error", &ts,
+                json!({"message":crate::redact::redact_text(msg),"source":"realtime"}),
+            )),
+            "thread/goal/updated" => activity::goal(&p["goal"], &ts),
+            "thread/goal/cleared" => Some(activity::cleared_goal(&ts)),
+            "autoApprovalReview/strictReviewRequired" => p["turnId"].as_str().map(|turn| EventDraft::new(
+                format!("cx-strict-review-{turn}"), "system", &ts,
+                json!({ "subtype": "strict_review", "text": "Strict approval review required" }),
+            )),
+            "turn/diff/updated" => p["diff"]
+                .as_str()
+                .zip(p["turnId"].as_str())
+                .map(|(diff, turn)| activity::diff(diff, turn, &ts)),
+            "hook/started" | "hook/completed" => activity::hook(&p["run"], &ts),
+            "item/autoApprovalReview/started" | "item/autoApprovalReview/completed" => p
+                ["reviewId"]
+                .as_str()
+                .and_then(|id| activity::auto_review(id, &p["review"], &ts)),
+            "item/commandExecution/terminalInteraction" => p["itemId"]
+                .as_str()
+                .zip(p["stdin"].as_str())
+                .and_then(|(id, input)| activity::terminal_input(id, input, &ts)),
+            _ => return false,
+        };
+        if let Some(mut draft) = draft {
+            draft.turn_id = s(p, "turnId");
+            let is_goal = draft.id == activity::GOAL_ID;
+            if let Some(tid) = child {
+                draft.id = scope_child_id(&draft.id, tid);
+                draft.parent_id = Some(
+                    draft
+                        .parent_id
+                        .map_or_else(|| format!("cx-sa-{tid}"), |id| scope_child_id(&id, tid)),
+                );
+            }
+            let mut log = self.log.lock();
+            // Resume emits a clear for threads that have never had a goal.
+            let existing = log.get(&draft.id);
+            if existing.is_some_and(|e| e.data == draft.data && e.streaming == draft.streaming)
+                || (is_goal && draft.data["goal"].is_null() && existing.is_none())
+                || (draft.data["subtype"] == "turn_diff"
+                    && draft.data["diff"] == ""
+                    && existing.is_none())
+            {
+                return true;
+            }
+            log.upsert(draft, true);
+        }
+        true
+    }
+
+    pub(crate) fn on_subagent_notification(self: &Arc<Self>, tid: &str, method: &str, p: Value) {
+        if self.thread_update(method, &p, Some(tid))
+            || self.activity_notification(method, &p, Some(tid))
+        {
+            return;
+        }
         let sa_id = format!("cx-sa-{tid}");
         match method {
             "thread/status/changed" => {
@@ -2217,10 +2431,12 @@ impl ManagedCodex {
         delta: &str,
         extra: Value,
         turn_id: Option<String>,
+        child: Option<&str>,
     ) {
+        let eid = child.map_or_else(|| eid.to_owned(), |tid| scope_child_id(eid, tid));
         let mut log = self.log.lock();
         let mut data = log
-            .get(eid)
+            .get(&eid)
             .map(|e| e.data.clone())
             .unwrap_or_else(|| json!({ "text": "" }));
         let text = format!("{}{delta}", data["text"].as_str().unwrap_or(""));
@@ -2233,6 +2449,7 @@ impl ManagedCodex {
         let mut d = EventDraft::new(eid, kind, crate::util::now_rfc3339(), data);
         d.streaming = true;
         d.turn_id = turn_id;
+        d.parent_id = child.map(|tid| format!("cx-sa-{tid}"));
         super::redact_event(&mut d);
         log.upsert(d, true);
     }
@@ -2469,7 +2686,10 @@ impl ManagedCodex {
         }
     }
 
-    pub(crate) fn on_notification(&self, method: &str, p: Value) {
+    pub(crate) fn on_notification(self: &Arc<Self>, method: &str, p: Value) {
+        if self.thread_update(method, &p, None) || self.activity_notification(method, &p, None) {
+            return;
+        }
         let turn_id = s(&p, "turnId");
         match method {
             "thread/status/changed" => self.on_attached_status(&p["status"]),
@@ -2691,79 +2911,7 @@ impl ManagedCodex {
                 d.turn_id = turn_id;
                 self.publish_draft(d);
             }
-            "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
-                let (Some(item_id), Some(delta)) = (s(&p, "itemId"), s(&p, "delta")) else {
-                    return;
-                };
-                self.append_delta(
-                    &format!("cx-item-{item_id}"),
-                    "reasoning",
-                    &delta,
-                    json!({ "summary": method.ends_with("summaryTextDelta") }),
-                    turn_id,
-                );
-            }
-            "item/reasoning/summaryPartAdded" => {
-                if let Some(item_id) = s(&p, "itemId") {
-                    let eid = format!("cx-item-{item_id}");
-                    let has_text = self
-                        .log
-                        .lock()
-                        .get(&eid)
-                        .and_then(|e| e.data["text"].as_str().map(|t| !t.is_empty()))
-                        .unwrap_or(false);
-                    if has_text {
-                        self.append_delta(
-                            &eid,
-                            "reasoning",
-                            "\n\n",
-                            json!({ "summary": true }),
-                            turn_id,
-                        );
-                    }
-                }
-            }
-            "item/plan/delta" => {
-                let (Some(item_id), Some(delta)) = (s(&p, "itemId"), s(&p, "delta")) else {
-                    return;
-                };
-                let eid = format!("cx-item-{item_id}");
-                let text = format!(
-                    "{}{delta}",
-                    self.log
-                        .lock()
-                        .get(&eid)
-                        .and_then(|e| e.data["text"].as_str().map(String::from))
-                        .unwrap_or_default()
-                );
-                let item = json!({ "type": "plan", "id": item_id, "text": text });
-                let mut log = self.log.lock();
-                for mut d in self.item_events(&item, turn_id.as_deref(), false, None) {
-                    d.streaming = true;
-                    super::redact_event(&mut d);
-                    log.upsert(d, true);
-                }
-            }
             "thread/settings/updated" => self.on_thread_settings(&p),
-            // Codex reports "cleared" when a thread without a goal is resumed: nothing to say.
-            "thread/goal/cleared" if self.log.lock().get("goal:current").is_none() => {}
-            "thread/goal/updated" | "thread/goal/cleared" => {
-                let text = match p.get("goal") {
-                    Some(g) if method == "thread/goal/updated" => format!(
-                        "Goal ({}): {}",
-                        s(g, "status").unwrap_or_default(),
-                        s(g, "objective").unwrap_or_default()
-                    ),
-                    _ => "Goal cleared".to_string(),
-                };
-                let d = EventDraft::new(
-                    "goal:current",
-                    "system",
-                    crate::util::now_rfc3339(),
-                    json!({ "subtype": "goal", "text": crate::redact::redact_text(&text), "goal": p.get("goal") }),
-                );
-                self.log.lock().upsert(d, true);
-            }
             "model/rerouted" => {
                 let text = format!(
                     "Model rerouted: {} → {}",
@@ -2789,29 +2937,6 @@ impl ManagedCodex {
                 if !text.is_empty() {
                     self.notice("warning", &text);
                 }
-            }
-            "item/autoApprovalReview/completed" => {
-                let status = p
-                    .pointer("/review/status")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                let rationale = p
-                    .pointer("/review/rationale")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                let text = match status {
-                    "approved" => format!("Auto review approved. {rationale}"),
-                    "denied" => format!("Auto review denied. {rationale}"),
-                    other => format!("Auto review: {other}. {rationale}"),
-                };
-                let id = s(&p, "reviewId").unwrap_or_else(crate::util::new_id);
-                let d = EventDraft::new(
-                    format!("review:{id}"),
-                    "system",
-                    crate::util::now_rfc3339(),
-                    json!({ "subtype": "auto_review", "text": crate::redact::redact_text(text.trim()), "status": status }),
-                );
-                self.log.lock().upsert(d, true);
             }
             "skills/changed" => self.state.lock().skills = None,
             "thread/name/updated" => {
@@ -3113,8 +3238,8 @@ const CODEX_COMMANDS: &[(&str, &str, &str)] = &[
     ),
     (
         "goal",
-        "Set a goal Codex keeps working toward; clear, pause or resume it.",
-        "<objective> | clear | pause | resume",
+        "View or set the thread goal, change its budget, pause, resume or clear it.",
+        "[objective | status | pause | resume | clear | --budget <tokens|off> [objective]]",
     ),
     (
         "plan",
@@ -3461,7 +3586,7 @@ impl ManagedCodex {
                 format!("cmd:{}", crate::util::new_id()),
                 "user_message",
                 crate::util::now_rfc3339(),
-                json!({ "text": text.trim(), "images": 0, "source": "phone" }),
+                json!({ "text": crate::redact::redact_text(text.trim()), "images": 0, "source": "phone" }),
             ),
             true,
         );
@@ -3477,6 +3602,91 @@ impl ManagedCodex {
             ),
             true,
         );
+    }
+
+    async fn goal_command(&self, thread: &str, args: &str) -> ApiResult<()> {
+        let mut params = json!({ "threadId": thread, "origin": "user" });
+        let method = match args {
+            "" | "status" => "thread/goal/get",
+            "clear" => "thread/goal/clear",
+            "pause" | "resume" => {
+                params["status"] = json!(if args == "pause" { "paused" } else { "active" });
+                "thread/goal/set"
+            }
+            _ => {
+                if args.split_whitespace().next() == Some("--budget") {
+                    let rest = args["--budget".len()..].trim_start();
+                    let (limit, objective) =
+                        rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+                    params["tokenBudget"] = match limit {
+                        "off" => Value::Null,
+                        limit => json!(limit.parse::<i64>().ok().filter(|n| *n > 0).ok_or_else(
+                            || ApiError::validation(
+                                "usage: /goal --budget <positive tokens | off> [objective]"
+                            )
+                        )?),
+                    };
+                    if !objective.trim().is_empty() {
+                        params["objective"] = json!(objective.trim());
+                    }
+                } else {
+                    params["objective"] = json!(args);
+                    params["status"] = json!("active");
+                }
+                "thread/goal/set"
+            }
+        };
+        if method == "thread/goal/get" {
+            params = json!({ "threadId": thread });
+        }
+        self.goal_request(method, params, true, Duration::from_secs(30))
+            .await
+    }
+
+    async fn goal_request(
+        &self,
+        method: &str,
+        params: Value,
+        report: bool,
+        timeout: Duration,
+    ) -> ApiResult<()> {
+        // Replies and notifications share a stream, but the awaiting task may run later.
+        // Only use the reply as a fallback if no update arrived during the request.
+        let before = self.log.lock().get(super::activity::GOAL_ID).cloned();
+        let reply = self.request(method, params, timeout).await?;
+        let ts = crate::util::now_rfc3339();
+        let mut log = self.log.lock();
+        let existing = log.get(super::activity::GOAL_ID);
+        if existing.map(|e| (&e.ts, &e.data)) == before.as_ref().map(|e| (&e.ts, &e.data)) {
+            let draft =
+                if method == "thread/goal/clear" || reply.get("goal").is_some_and(Value::is_null) {
+                    existing.map(|_| super::activity::cleared_goal(&ts))
+                } else {
+                    super::activity::goal(&reply["goal"], &ts)
+                };
+            if let Some(draft) = draft.filter(|d| existing.is_none_or(|e| e.data != d.data)) {
+                log.upsert(draft, true);
+            }
+        }
+        if report
+            && (method == "thread/goal/get"
+                || (method == "thread/goal/clear" && reply["cleared"] == false))
+        {
+            // Place the answer next to the command even when the rolling goal is on an older page.
+            let mut data = log
+                .get(super::activity::GOAL_ID)
+                .map(|e| e.data.clone())
+                .unwrap_or_else(|| json!({ "goal": null }));
+            data["subtype"] = json!("goal_status");
+            if data["goal"].is_null() {
+                data["text"] = json!("No current goal");
+            }
+            log.upsert(
+                EventDraft::new(format!("sys:{}", crate::util::new_id()), "system", ts, data),
+                true,
+            );
+        }
+        Ok(())
     }
 
     /// Run `/name args` typed on the phone the way Codex's own clients do: the commands through
@@ -3545,32 +3755,7 @@ impl ManagedCodex {
                 .await
                 .map(|reply| self.on_turn_start_reply(&reply))
             }
-            "goal" => {
-                let (method, params) = match args {
-                    "" => {
-                        return Some(PhoneCommand::Done(Err(ApiError::validation(
-                            "usage: /goal <objective> | clear | pause | resume",
-                        ))))
-                    }
-                    "clear" => (
-                        "thread/goal/clear",
-                        json!({ "threadId": thread_id, "origin": "user" }),
-                    ),
-                    "pause" => (
-                        "thread/goal/set",
-                        json!({ "threadId": thread_id, "origin": "user", "status": "paused" }),
-                    ),
-                    "resume" => (
-                        "thread/goal/set",
-                        json!({ "threadId": thread_id, "origin": "user", "status": "active" }),
-                    ),
-                    objective => (
-                        "thread/goal/set",
-                        json!({ "threadId": thread_id, "origin": "user", "objective": objective, "status": "active" }),
-                    ),
-                };
-                self.request(method, params, short).await.map(|_| ())
-            }
+            "goal" => self.goal_command(&thread_id, args).await,
             "rename" if args.is_empty() => Err(ApiError::validation("usage: /rename <title>")),
             "rename" => self.rename(args).await.map(|_| ()),
             "status" => {
@@ -3595,6 +3780,10 @@ impl ManagedCodex {
                 .join("\n");
                 drop(st);
                 self.command_output(&text);
+                let host = self.host_activity.lock().snapshot();
+                if !host.is_empty() {
+                    self.record_state(&format!("cx-host-{}",crate::util::new_id()),json!({"subtype":"host_activity","entries":host,"text":"Codex host activity"}),None,None);
+                }
                 Ok(())
             }
             "mcp" => match self.mcp_status().await {

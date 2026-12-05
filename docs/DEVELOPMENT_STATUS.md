@@ -1142,3 +1142,28 @@ by side, delegating from a read-only (observed) session, an agent delegating by 
   interaction and the [shared timeline fixture](../protocol/fixtures/codex_timeline.json).
 - External sessions opened without the supported takeover hook remain observable through
   their rollouts. The verification used isolated Codex homes and Android Robolectric tests.
+
+## Codex goals and conversation activity (2026-12-05)
+
+- Ran native goal get, set, pause, resume, budget updates and clear in isolated homes for CLI 0.173.0
+  and the bundled Windows app-server 0.173.0-alpha.4.1. `codex_smoke --goal` also passed eight goal commands
+  through SwitchTether's message entry point using a local model stub.
+- The read-only session adapter reconciles rollout goals with the persisted Codex goal. Live activity
+  and history share fixture coverage for thread goals, cumulative diffs, hook runs, automatic reviews,
+  terminal input, voice transcripts and asynchronous questions.
+- Android emulator checks opened the turn diff, displayed its file name and changed line, and resumed
+  a paused goal from its panel. The current goal lives above the message input with a pause/resume shortcut. Live microphone and audio playback are outside this coverage.
+  See [the event inventory and remaining gaps](AGENT_COMPATIBILITY.md#codex-event-coverage-2026-12-05).
+
+## Codex queues, reverts and thread state (2026-12-06)
+
+- Native app-server probes in isolated Codex homes exercised desktop queue notifications and the paged queue response.
+  A read-only SQLite check confirmed the corresponding persisted user input. Android projects the queue above the goal and composer.
+- Probes using Windows CLI 0.173.0 and the bundled Desktop 0.173.0-alpha.4.1 exercised thread revert and retained-turn reads with a local model stub.
+  A two-revert replay compared the set of user turn IDs read by SwitchTether against Codex's native retained-turn list.
+  Regression tests also exercise compressed predecessor segments, paginated live reconciliation and events that arrive during a refresh.
+- Android emulator tests expanded a two-entry queue with an attachment, checked the goal's position above the input,
+  opened the goal panel and turn diff, and exercised the resume shortcut. The screen used injected session data.
+- The shared fixture covers workspace state, suggestions, buffering and queue data. Separate regression tests verify transcript reconciliation and the host report’s exclusion of authentication URLs and raw process output.
+  Live audio capture, transport and playback have no device verification. See [the inventory](AGENT_COMPATIBILITY.md#codex-event-coverage-2026-12-05)
+  and [the shared fixture](../protocol/fixtures/codex_thread_updates.json).

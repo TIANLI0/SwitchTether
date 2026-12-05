@@ -243,7 +243,8 @@ async fn serve(
                         .await;
                     let session =
                         ManagedCodex::attached(id.clone(), conn.clone(), thread.clone(), tcwd, log);
-                    conn.threads.lock().insert(thread, session.clone());
+                    conn.threads.lock().insert(thread.clone(), session.clone());
+                    session.refresh_desktop_queue(&thread);
                     hub.register_attached(id, session);
                 }
                 let before: Vec<_> = conn

@@ -1,6 +1,9 @@
 //! Codex adapter: rollout observation (read-only).
 
+mod activity;
 pub mod commands;
+pub(super) mod goal_store;
+pub(super) mod history;
 pub mod managed;
 pub mod rollout;
 

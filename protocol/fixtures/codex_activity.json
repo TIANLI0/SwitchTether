@@ -1,0 +1,117 @@
+[
+  {
+    "id": "goal:current",
+    "seq": 1,
+    "sessionId": "codex:fixture",
+    "turnId": "t1",
+    "ts": "2026-12-05T00:00:00Z",
+    "kind": "system",
+    "data": {
+      "subtype": "goal",
+      "text": "Goal (paused): Ship the fix",
+      "goal": {
+        "objective": "Ship the fix",
+        "status": "paused",
+        "tokensUsed": 250,
+        "tokenBudget": 1000,
+        "timeUsedSeconds": 65,
+        "createdAt": 123,
+        "updatedAt": 456
+      }
+    }
+  },
+  {
+    "id": "cx-turn-diff-t1",
+    "seq": 2,
+    "sessionId": "codex:fixture",
+    "turnId": "t1",
+    "ts": "2026-12-05T00:00:00Z",
+    "kind": "system",
+    "data": {
+      "subtype": "turn_diff",
+      "text": "Turn changes (+1 −1)",
+      "diff": "--- a/a\n+++ b/a\n@@ -1 +1 @@\n-old\n+new\n",
+      "additions": 1,
+      "deletions": 1,
+      "truncated": false
+    }
+  },
+  {
+    "id": "cx-hook-h1",
+    "seq": 3,
+    "sessionId": "codex:fixture",
+    "turnId": "t1",
+    "ts": "2026-12-05T00:00:00Z",
+    "kind": "system",
+    "data": {
+      "subtype": "hook_run",
+      "text": "stop · completed",
+      "name": "stop",
+      "status": "completed",
+      "detail": "Checks passed",
+      "truncated": false,
+      "durationMs": 120
+    }
+  },
+  {
+    "id": "review:r1",
+    "seq": 4,
+    "sessionId": "codex:fixture",
+    "turnId": "t1",
+    "ts": "2026-12-05T00:00:00Z",
+    "kind": "system",
+    "data": {
+      "subtype": "auto_review",
+      "text": "Auto review (approved)",
+      "status": "approved",
+      "detail": "Read-only command"
+    }
+  },
+  {
+    "id": "cx-stdin-c1",
+    "seq": 5,
+    "sessionId": "codex:fixture",
+    "turnId": "t1",
+    "ts": "2026-12-05T00:00:00Z",
+    "kind": "system",
+    "data": {
+      "subtype": "terminal_input",
+      "text": "Sent input to the running command"
+    },
+    "parentId": "cx-item-c1"
+  },
+  {
+    "id": "cx-voice-v1",
+    "seq": 6,
+    "sessionId": "codex:fixture",
+    "ts": "2026-12-05T00:00:00Z",
+    "kind": "system",
+    "data": {
+      "subtype": "voice_transcript",
+      "role": "user",
+      "text": "Hello"
+    }
+  },
+  {
+    "id": "cx-item-ask",
+    "seq": 7,
+    "sessionId": "codex:fixture",
+    "turnId": "t",
+    "ts": "2026-12-05T00:00:00Z",
+    "kind": "assistant_message",
+    "data": {
+      "text": "",
+      "model": null,
+      "phase": null,
+      "questions": [
+        {
+          "title": "Which platform?",
+          "options": [
+            "Android",
+            "Windows"
+          ]
+        }
+      ]
+    }
+  }
+]

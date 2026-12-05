@@ -86,7 +86,7 @@ or rewriting transcript files.
 | Answer AskUserQuestion | UNTESTED (implemented via `updatedInput.answers`) | Implemented (`item/tool/requestUserInput`), unit-tested |
 | Interrupt | VERIFIED (status `interrupted`) | VERIFIED (live: `turn/interrupt` during a running command → `interrupted`) |
 | Permission modes at start and mid-session | VERIFIED (live, 2026-11-25, `claude_modes_smoke`: `default` asked → switched to `bypassPermissions` mid-session → no approval, command ran → `auto` → `default` asked again) | VERIFIED (live: `untrusted` asked; `plan` ran a planning turn without approvals or edits; `bypassPermissions` (full access) ran without approvals; `auto` / `readOnly` unit-tested only) |
-| Slash commands from the phone | see below | VERIFIED (live: `/status`, `/compact` → compaction, `/review` → review turn with findings, `/mcp`; `/goal`, `/rename`, `/plan`, skills unit-tested) |
+| Slash commands from the phone | see below | VERIFIED (live: `/status`, `/compact` → compaction, `/review` → review turn with findings, `/mcp`; goal lifecycle through a real app-server with a loopback model; `/rename`, `/plan`, skills unit-tested) |
 | Context usage / MCP status tools | VERIFIED | VERIFIED (live: `context_usage` from token usage, `mcp_status` from `mcpServerStatus/list`) |
 | Files attached from the phone | PARTIAL — `attachments_reach_the_agent_as_paths_and_images_inline` (fake agent); not yet run with a real agent | Same for every agent (Claude Code, Codex, DeepSeek Harness; managed or taken over): absolute paths in a marked block of the message (PROTOCOL §sessions). Claude Code managed: `--add-dir` for the attachments folder; images ≤ 3 MiB also inline for Claude Code / Codex. Taken-over sessions and dsh may ask for permission to read the path (the request reaches the phone). |
 | Slash commands (`/compact`, `/clear`, custom commands, skills, plugin commands) | PARTIAL — the list comes from the process's `initialize` response (`commands`: `name`, `description`, `argumentHint`, `aliases`) plus `slash_commands` of `system`/`init`, replaced by `system`/`commands_changed`, served by the `commands` session tool; a command is run by sending `/name args` as a message. Verified only by unit tests with a fake agent (`commands_tool_lists_what_the_agent_reported`, `initialize_response_and_init_message_fill_the_command_list`, `commands_changed_replaces_the_command_list`, `slash_commands_and_their_local_output`, `stream_json_slash_command_records`, `attached_slash_command_replay_is_not_a_second_bubble`). Read from the Claude Code VS Code extension 2.1.331 (host and webview code), not a live run: the schema it validates the `initialize` response with (`commands: [{name, description, argumentHint, aliases?, builtin?, plugin?}]`, names without a leading slash; `aliases` is passed on, `builtin` / `plugin` are not); `commands_changed` with `commands` in that shape; a slash command is sent as the text of an ordinary user message (the extension checks for a text block starting with `/`); a replayed user message (`isReplay`) keeps the `uuid` it was sent with and its text may change (the webview replaces its bubble's text, and rereads the transcript after a slash command); local output is a user message starting with `<local-command-stdout>` / `<local-command-stderr>` (no `local_command_output` subtype exists in the extension); `isSynthetic` is the stream's `isMeta`. NOT verified with a live Claude Code process: the exact sequence of records a real process emits for `/compact`, a prompt command or a skill. Taken-over VS Code panels: a list only if the IDE's `initialize` response or an `init` message passed through switchtether-shim while attached, else `source: "none"` | n/a (no such list is read from Codex) |
@@ -129,6 +129,29 @@ tool_call          "Bash" ["completed"] …
 assistant_message  DONE
 status             "idle"
 ```
+
+### Codex event coverage (2026-12-05)
+
+Compared the 87 server notifications and 19 thread item variants emitted by the experimental schema generators
+in CLI 0.173.0 and the Windows desktop bundle 0.173.0-alpha.4.1. These counts describe each installed
+schema. Queue, reverted history and host activity coverage was updated on 2026-12-06.
+
+| Event family | Phone behavior and remaining gaps |
+|---|---|
+| Goals | A compact row above the message input shows status, the objective and numerical usage or elapsed time. Its button pauses or resumes the goal. Slash commands use native get/set/clear. Session detail restores the goal outside the newest event page. Observed threads also reconcile the read-only goals table because a rollout's last status can be stale. |
+| Turn and tool activity | A cumulative turn diff opens with file names, hunks, rename/mode and binary change summaries. Hook runs and automatic approval reviews replace their initial row on completion. Nonempty terminal input produces an indicator. Retry notices retain the turn's latest reason. Provider authentication recovery updates a single row from start to completion. |
+| Agent messages and subagents | Asynchronous questions and choices are visible even with an empty message body. Selecting a choice drafts a reply. Child reasoning and proposed-plan deltas stay under the correct child when item IDs repeat. |
+| Realtime | The phone displays speakers, streaming transcripts, session start/end and errors. Legacy role-based and current item-based transcripts share rows when both arrive. Negotiation and available audio duration are summarized. Microphone capture, playback and SDP/media transport are outside this adapter. |
+| Thread workspace state | The desktop queue is readable above the composer, including attachment counts. Suggestions can be copied to the draft. Environment, attachment, project, section, read state, closure, archive and deletion changes update per-thread rows. These are read-only projections. |
+| Reverted turns | Managed or attached threads read every page of the native retained-turn index before pruning reverted rows and their children. Android refreshes its event page. For observed sessions the adapter follows the active rollout and the retained byte prefix of each predecessor, including compressed files. |
+| Host and model | `/status` shows the latest observed account, rate limit, MCP, sandbox, process and watcher state. The report omits credentials, authentication URLs, process output and watched paths. Thread-scoped MCP notifications, model verification, moderation receipt and active safety buffering have conversation rows. |
+| Legacy aliases and raw items | The standalone compaction notification and structured item share a per-turn row. Unmatched function outputs expose a bounded preview and image count. Idle `sleep` items and unrecognized realtime payloads are quiet. |
+
+References include [the official goal lifecycle](https://github.com/openai/codex/blob/main/codex-rs/tui/src/app/thread_goal_actions.rs),
+[the Codex goal guide](https://developers.openai.com/cookbook/examples/codex/using_goals_in_codex),
+[CodexMonitor's event inventory](https://github.com/Dimillian/CodexMonitor/blob/main/docs/app-server-events.md),
+[codex_web_ui's command support](https://github.com/nathan-chappell/codex_web_ui) and
+[ChatGPT Desktop's activity timeline and task controls](https://help.openai.com/en/articles/20001530-getting-started-with-your-dot).
 
 ## 6a. Continuing an externally started session ("接续会话")
 

@@ -61,6 +61,7 @@ pub struct CodexParser {
     hidden_calls: std::collections::HashSet<String>,
     last_user: Option<UserMessage>,
     native_usage: Option<String>,
+    has_goal: bool,
     subagents: HashMap<String, (String, Value)>,
     /// v2 children by agent path.
     path_agents: HashMap<String, PathAgent>,
@@ -307,6 +308,9 @@ impl CodexParser {
             }
             Some("response_item") => self.response_item(&payload, &ts),
             Some("event_msg") => self.event_msg(&payload, &ts),
+            Some("realtime_item") => super::activity::voice_transcript(&payload, &ts, true)
+                .into_iter()
+                .collect(),
             Some("token_usage_record") => self.record_usage(&payload, &ts),
             Some("compacted") => {
                 let id = self.next_id("cx-compact-");
@@ -320,7 +324,7 @@ impl CodexParser {
             _ => vec![],
         };
         for draft in &mut out {
-            if draft.turn_id.is_none() {
+            if draft.turn_id.is_none() && draft.id != super::activity::GOAL_ID {
                 draft.turn_id = self.current_turn.clone();
             }
             super::redact_event(draft);
@@ -600,18 +604,18 @@ impl CodexParser {
     fn assistant_message(&mut self, item: &Value, ts: &str) -> Vec<EventDraft> {
         self.last_user = None;
         let text = message_text(item.get("content").unwrap_or(&Value::Null));
-        if text.trim().is_empty() {
+        let questions = super::activity::async_questions(item);
+        if text.trim().is_empty() && questions.is_empty() {
             return vec![];
         }
         let id = s(item, "id")
             .map(|id| format!("cx-a-{id}"))
             .unwrap_or_else(|| self.next_id("cx-a-"));
-        vec![EventDraft::new(
-            id,
-            "assistant_message",
-            ts,
-            json!({ "text": text, "model": self.model, "phase": item.get("phase") }),
-        )]
+        let mut data = json!({ "text": text, "model": self.model, "phase": item.get("phase") });
+        if !questions.is_empty() {
+            data["questions"] = json!(questions);
+        }
+        vec![EventDraft::new(id, "assistant_message", ts, data)]
     }
 
     fn response_item(&mut self, p: &Value, ts: &str) -> Vec<EventDraft> {
@@ -620,6 +624,15 @@ impl CodexParser {
             Some("message") => match p.get("role").and_then(|r| r.as_str()) {
                 Some("user") => {
                     let (text, images, count) = super::user_content(&p["content"]);
+                    // Current Codex persists clear as a harness-authored instruction, without a
+                    // thread_goal_cleared record. A user's own quoted text must never clear a goal.
+                    if self.has_goal && p.pointer("/internal_chat_message_metadata_passthrough/content_item_kinds/0")
+                        .and_then(Value::as_str) == Some("user.goal")
+                        && text.trim() == "<codex_internal_context source=\"user_goal\">\nUser cleared the goal.\n</codex_internal_context>"
+                    {
+                        self.has_goal = false;
+                        return vec![super::activity::cleared_goal(ts)];
+                    }
                     return self.user_message(text, images, count, UserRecord::Response, ts);
                 }
                 Some("assistant") => self.assistant_message(p, ts),
@@ -1219,6 +1232,80 @@ impl CodexParser {
 
     fn event_msg(&mut self, p: &Value, ts: &str) -> Vec<EventDraft> {
         match p.get("type").and_then(|t| t.as_str()) {
+            Some(stage @ ("auth_recovery_started" | "auth_recovery_completed")) => self
+                .current_turn
+                .as_deref()
+                .and_then(|turn| {
+                    super::activity::auth_recovery(p, turn, ts, stage == "auth_recovery_completed")
+                })
+                .into_iter()
+                .collect(),
+            Some("thread_goal_updated") => {
+                let mut draft = super::activity::goal(&p["goal"], ts);
+                if let Some(d) = &mut draft {
+                    self.has_goal = true;
+                    d.turn_id = s(p, "turnId");
+                }
+                draft.into_iter().collect()
+            }
+            Some("thread_goal_cleared") if std::mem::take(&mut self.has_goal) => {
+                vec![super::activity::cleared_goal(ts)]
+            }
+            Some("turn_diff") => p["unified_diff"]
+                .as_str()
+                .zip(self.current_turn.as_deref())
+                .map(|(diff, turn)| super::activity::diff(diff, turn, ts))
+                .into_iter()
+                .collect(),
+            Some("hook_started" | "hook_completed") => {
+                super::activity::hook(&p["run"], ts).into_iter().collect()
+            }
+            Some("guardian_assessment") => p["id"]
+                .as_str()
+                .and_then(|id| super::activity::auto_review(id, p, ts))
+                .map(|mut d| {
+                    d.turn_id = s(p, "turn_id");
+                    d
+                })
+                .into_iter()
+                .collect(),
+            Some("terminal_interaction") => p["call_id"]
+                .as_str()
+                .zip(p["stdin"].as_str())
+                .and_then(|(id, input)| {
+                    let mut d = super::activity::terminal_input(id, input, ts)?;
+                    d.parent_id = Some(
+                        self.calls
+                            .get(id)
+                            .map_or_else(|| id.to_string(), |(eid, _, _)| eid.clone()),
+                    );
+                    Some(d)
+                })
+                .into_iter()
+                .collect(),
+            Some("warning") => {
+                let id = self.next_id("cx-warning-");
+                p["message"]
+                    .as_str()
+                    .map(|text| {
+                        EventDraft::new(id, "system", ts, json!({"subtype":"warning", "text":text}))
+                    })
+                    .into_iter()
+                    .collect()
+            }
+            Some("stream_error") => {
+                let id = self
+                    .current_turn
+                    .as_ref()
+                    .map(|turn| format!("retry:{turn}"))
+                    .unwrap_or_else(|| self.next_id("cx-retry-"));
+                vec![EventDraft::new(
+                    id,
+                    "system",
+                    ts,
+                    json!({"subtype":"retry","text":s(p,"message").unwrap_or_default()}),
+                )]
+            }
             Some("task_started" | "turn_started") => {
                 self.current_turn = s(p, "turn_id");
                 self.turn_from_log = self.current_turn.is_some();
@@ -1300,7 +1387,7 @@ impl CodexParser {
                     json!({ "state": "interrupted", "detail": s(p, "reason") }),
                 )]
             }
-            Some("error") | Some("stream_error") => {
+            Some("error") => {
                 let id = self.next_id("cx-err-");
                 vec![EventDraft::new(
                     id,

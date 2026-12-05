@@ -20,6 +20,7 @@ pub struct SessionLog {
     index: HashMap<String, usize>,
     payloads: HashMap<String, String>,
     payload_bytes: usize,
+    seq_floor: u64,
     bus: Option<Arc<EventBus>>,
     attachments: Option<Arc<super::attachments::AttachmentStore>>,
     /// Messages sent from a phone, waiting for their `user_message` event:
@@ -43,6 +44,7 @@ impl SessionLog {
             index: HashMap::new(),
             payloads: HashMap::new(),
             payload_bytes: 0,
+            seq_floor: 0,
             bus,
             attachments: None,
             expected: Vec::new(),
@@ -140,7 +142,7 @@ impl SessionLog {
             existing.clone()
         } else {
             invalidate_nested = true;
-            let seq = self.last_seq() + 1;
+            let seq = self.last_seq().max(self.seq_floor) + 1;
             let ev = AgentEvent {
                 id: d.id.clone(),
                 seq,
@@ -165,6 +167,44 @@ impl SessionLog {
             }
         }
         ev
+    }
+
+    pub(super) fn remove_events(&mut self, ids: &HashSet<String>) {
+        if ids.is_empty() {
+            return;
+        }
+        self.seq_floor = self.seq_floor.max(self.last_seq());
+        self.events.retain(|event| !ids.contains(&event.id));
+        self.index = self
+            .events
+            .iter()
+            .enumerate()
+            .map(|(i, e)| (e.id.clone(), i))
+            .collect();
+        self.payloads.retain(|id, _| !ids.contains(id));
+        self.payload_bytes = self.payloads.values().map(String::len).sum();
+        *self.nested_cache.get_mut() = None;
+        self.notify_history_changed();
+    }
+
+    pub(super) fn empty_snapshot(&self) -> Self {
+        Self::new(self.session_id.clone(), None).with_attachments(self.attachments.clone())
+    }
+
+    pub(super) fn install_snapshot(&mut self, mut snapshot: Self) {
+        snapshot.bus = self.bus.clone();
+        snapshot.expected = std::mem::take(&mut self.expected);
+        *self = snapshot;
+        self.notify_history_changed();
+    }
+
+    pub(super) fn notify_history_changed(&self) {
+        if let Some(bus) = &self.bus {
+            bus.publish(
+                "session.history_changed",
+                json!({"sessionId":self.session_id}),
+            );
+        }
     }
 
     /// Mutate an existing event's data in place.

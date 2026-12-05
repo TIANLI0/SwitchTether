@@ -210,7 +210,7 @@ delivered to every device; `command.completed` only to the device that issued th
   `{ "type": "subscribed", "sessionIds", "streamSessionIds", "topics", "scope" }`. A client that
   never sends `subscribe` receives every event.
 
-Topics: `session.upserted`, `session.removed`, `session.event`, `approval.requested`,
+Topics: `session.upserted`, `session.removed`, `session.history_changed`, `session.event`, `approval.requested`,
 `approval.resolved`, `provider.switched`, `usage.updated`, `terminal.created`,
 `terminal.exited`, `device.revoked`, `server.shutdown`, `command.completed`.
 
@@ -909,10 +909,32 @@ this change used `managed:<random>` ids that disappeared with the process.
     `thread/tokenUsage/updated` (`last.totalTokens` of `modelContextWindow`, no categories); `mcp_status` from
     `mcpServerStatus/list` (names, state, tool count, auth state; never configuration); `rename` is `thread/name/set`.
     A command is sent as the message `/name args`: `/compact` → `thread/compact/start`, `/review [instructions | branch
-    <name> | commit <sha>]` → `review/start` (inline), `/goal <objective> | clear | pause | resume` → `thread/goal/set` /
-    `thread/goal/clear`, `/plan [prompt]` → plan mode for the next turn, `/rename`, `/status` and `/mcp` answer with a
+    <name> | commit <sha>]` → `review/start` (inline), `/goal` or `/goal status` → `thread/goal/get`,
+    `/goal <objective> | pause | resume` → `thread/goal/set`, `/goal clear` → `thread/goal/clear`, `/plan [prompt]` → plan mode for the next turn, `/rename`, `/status` and `/mcp` answer with a
     `system` `command` row; a skill becomes a `skill` input item followed by the rest of the text. These leave a
     `user_message` with the typed text; any other `/…` goes to Codex as plain text.
+    A live supported session advertises `codexGoalControls: true`. `/goal --budget <positive tokens | off> [objective]`
+    sets or removes a token budget. Omitting the objective edits only the budget. Explicit mutations carry user provenance.
+    Session detail includes the latest `codexGoal` object when known, including when the event falls outside the latest page.
+    `codexGoalTs` is the RFC 3339 timestamp of that snapshot, including a clear. The rolling `system` event `goal:current` carries `subtype: goal` and a nullable `goal` with `objective`, `status`
+    (active, paused, blocked, usageLimited, budgetLimited, complete), optional `tokensUsed`, `tokenBudget`, `timeUsedSeconds`
+    and Unix seconds `createdAt` / `updatedAt`. Null clears a previous goal. An explicit lookup adds a `goal_status`
+    snapshot beside the command. Observation uses the rollout and reads the goal table in the rollout's Codex home.
+  - Codex `system` activity includes `turn_diff` (one replaceable aggregate diff per turn, additions, deletions and truncation),
+    `hook_run` (one row per run id), `auto_review` (one row per review id, status and rationale in `detail`),
+    `strict_review`, `auth_recovery` (provider, user-facing message, running or completed), `voice_transcript` (canonical realtime frames/segments with user or assistant role and streaming text), and `terminal_input` (a nonempty stdin write happened, scoped to the command). See
+    [the shared activity fixture](../protocol/fixtures/codex_activity.json). Assistant messages may carry `questions`,
+    an array of `{title, options: [string]}`. An async question can be answered in the composer during or after the turn.
+  - A Codex session detail can include a `codexQueue` event with the stable id `cx-desktop-queue`.
+    Its `desktop_queue` data contains `entries: [{text, attachments}]` (up to 30) and `hasMore`.
+    An empty list clears a previously displayed queue. Each entry counts image/audio attachments without transmitting their contents or local paths.
+    Desktop queue entries are separate from the phone's own outgoing messages. The root queue is rendered above the goal and composer.
+  - `session.history_changed` is a WebSocket notification carrying `{sessionId}`. It invalidates event pages, payloads and previously seen sequence numbers for that session.
+    Fetch session detail and the newest event page again, discard cached rows, and apply events received after invalidation to the new page.
+  - Additional `system` subtypes include `thread_state` (field, target and value), `prediction` (draft text), `realtime_state`,
+    `model_buffering`, `model_verification`, `moderation`, `raw_output` and `host_activity`.
+    Predictions and buffering rows can become empty or inactive and should then disappear. Host activity includes only selected fields for each category
+    and is available through `/status`. Realtime output carries transcript text and session metadata. See [the shared thread-update fixture](../protocol/fixtures/codex_thread_updates.json).
   - While a foreground sub-agent runs (before its result exists) its `subagent` row is already there with `status:
     "running"`: from the stream's `task_started` (managed) or from its sidecar `agent-<id>.meta.json` `toolUseId` (observed).
   - `GET /v1/sessions/{id}/subagents/{agentId}/events?before&after&limit` → `{ sessionId, agentId, events, hasMore, lastSeq, meta }`:
