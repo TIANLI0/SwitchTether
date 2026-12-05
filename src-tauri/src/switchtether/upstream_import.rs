@@ -248,12 +248,13 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let src = tmp.path().join(".cc-switch");
         let dst = tmp.path().join(".switchtether");
-        make_source(&src, 5);
+        let current_schema = i64::from(crate::database::SCHEMA_VERSION);
+        make_source(&src, current_schema);
         let before = fs::read(src.join(DB_FILE)).unwrap();
 
-        let r = run_import(&src, &dst, 26);
+        let r = run_import(&src, &dst, current_schema);
         assert_eq!(r.outcome, ImportOutcome::Imported, "{:?}", r.error);
-        assert_eq!(r.source_schema_version, Some(5));
+        assert_eq!(r.source_schema_version, Some(current_schema));
         assert!(r.copied.contains(&"cc-switch.db".to_string()));
         assert!(r.copied.contains(&"settings.json".to_string()));
         assert!(r.copied.contains(&"skills".to_string()));
@@ -289,8 +290,9 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let src = tmp.path().join("src");
         let dst = tmp.path().join("dst");
-        make_source(&src, 99);
-        let r = run_import(&src, &dst, 26);
+        let current_schema = i64::from(crate::database::SCHEMA_VERSION);
+        make_source(&src, current_schema + 1);
+        let r = run_import(&src, &dst, current_schema);
         assert_eq!(r.outcome, ImportOutcome::SkippedSourceSchemaTooNew);
         assert!(!dst.join(DB_FILE).exists());
     }

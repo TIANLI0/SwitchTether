@@ -480,8 +480,9 @@ impl CcSwitchBackend for CcSwitchBridge {
                 crate::commands::agy_quota(
                     &agy.0,
                     None,
-                    // Same reuse window as the desktop's interactive quota query.
+                    // Remote polling shares the desktop's short-lived quota cache.
                     std::time::Duration::from_secs(20),
+                    false,
                 )
                 .await?
             }
