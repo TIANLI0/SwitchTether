@@ -1076,7 +1076,48 @@ impl ManagedCodex {
                 true,
             );
         }
+        if me.options.resume_thread.is_some() {
+            let sync_me = me.clone();
+            tokio::spawn(async move {
+                sync_me.sync_goal().await;
+            });
+        }
         Ok(me)
+    }
+
+    /// Best-effort sync of the thread's current goal (`thread/goal/get`), ignored on older Codex versions.
+    pub async fn sync_goal(&self) {
+        let Some(thread_id) = self.state.lock().thread_id.clone() else {
+            return;
+        };
+        let Ok(reply) = self
+            .request(
+                "thread/goal/get",
+                json!({ "threadId": thread_id }),
+                Duration::from_secs(10),
+            )
+            .await
+        else {
+            return;
+        };
+        if let Some(goal) = reply.get("goal").filter(|g| !g.is_null()) {
+            self.on_goal_updated(goal);
+        } else if self.log.lock().get(super::GOAL_ID).is_some() {
+            self.on_goal_cleared();
+        }
+    }
+
+    fn on_goal_updated(&self, raw: &Value) {
+        if let Some(draft) = super::goal_event(raw, &crate::util::now_rfc3339()) {
+            self.publish_draft(draft);
+        }
+    }
+
+    fn on_goal_cleared(&self) {
+        if self.log.lock().get(super::GOAL_ID).is_none() {
+            return;
+        }
+        self.publish_draft(super::cleared_goal_event(&crate::util::now_rfc3339()));
     }
 
     /// A thread loaded in a user-started Codex process (attached mode).
@@ -3128,23 +3169,13 @@ impl ManagedCodex {
             }
             "thread/settings/updated" => self.on_thread_settings(&p),
             // Codex reports "cleared" when a thread without a goal is resumed: nothing to say.
-            "thread/goal/cleared" if self.log.lock().get("goal:current").is_none() => {}
-            "thread/goal/updated" | "thread/goal/cleared" => {
-                let text = match p.get("goal") {
-                    Some(g) if method == "thread/goal/updated" => format!(
-                        "Goal ({}): {}",
-                        s(g, "status").unwrap_or_default(),
-                        s(g, "objective").unwrap_or_default()
-                    ),
-                    _ => "Goal cleared".to_string(),
-                };
-                let d = EventDraft::new(
-                    "goal:current",
-                    "system",
-                    crate::util::now_rfc3339(),
-                    json!({ "subtype": "goal", "text": crate::redact::redact_text(&text), "goal": p.get("goal") }),
-                );
-                self.log.lock().upsert(d, true);
+            "thread/goal/cleared" => self.on_goal_cleared(),
+            "thread/goal/updated" => {
+                if let Some(goal) = p.get("goal").filter(|g| !g.is_null()) {
+                    self.on_goal_updated(goal);
+                } else {
+                    self.on_goal_cleared();
+                }
             }
             "model/rerouted" => {
                 let text = format!(
@@ -4030,30 +4061,24 @@ impl ManagedCodex {
                 .map(|reply| self.on_turn_start_reply(&reply))
             }
             "goal" => {
-                let (method, params) = match args {
-                    "" => {
-                        return Some(PhoneCommand::Done(Err(ApiError::validation(
-                            "usage: /goal <objective> | clear | pause | resume",
-                        ))))
-                    }
-                    "clear" => (
-                        "thread/goal/clear",
-                        json!({ "threadId": thread_id, "origin": "user" }),
-                    ),
-                    "pause" => (
-                        "thread/goal/set",
-                        json!({ "threadId": thread_id, "origin": "user", "status": "paused" }),
-                    ),
-                    "resume" => (
-                        "thread/goal/set",
-                        json!({ "threadId": thread_id, "origin": "user", "status": "active" }),
-                    ),
-                    objective => (
-                        "thread/goal/set",
-                        json!({ "threadId": thread_id, "origin": "user", "objective": objective, "status": "active" }),
-                    ),
+                let parsed = match parse_goal_command(&thread_id, args) {
+                    Ok(p) => p,
+                    Err(e) => return Some(PhoneCommand::Done(Err(e))),
                 };
-                self.request(method, params, short).await.map(|_| ())
+                match parsed {
+                    GoalCommand::Clear(params) => self
+                        .request("thread/goal/clear", params, short)
+                        .await
+                        .map(|_| self.on_goal_cleared()),
+                    GoalCommand::Set(params) => self
+                        .request("thread/goal/set", params, short)
+                        .await
+                        .map(|reply| {
+                            if let Some(goal) = reply.get("goal").filter(|g| !g.is_null()) {
+                                self.on_goal_updated(goal);
+                            }
+                        }),
+                }
             }
             "rename" if args.is_empty() => Err(ApiError::validation("usage: /rename <title>")),
             "rename" => self.rename(args).await.map(|_| ()),
@@ -5420,5 +5445,121 @@ mod version_tests {
             ws.data["input"]["action"]["url"],
             "https://example.com/docs"
         );
+
+        // 9. Goal command parsing supports budget, pause, resume, clear, and objective
+        let clear = parse_goal_command("th3", "clear").unwrap();
+        assert!(matches!(clear, GoalCommand::Clear(_)));
+        let GoalCommand::Set(budget_only) = parse_goal_command("th3", "--budget 50000").unwrap()
+        else {
+            panic!("expected Set");
+        };
+        assert_eq!(budget_only["tokenBudget"], 50000);
+        assert!(budget_only.get("objective").is_none());
+        let GoalCommand::Set(budget_off_obj) =
+            parse_goal_command("th3", "--budget off Finish migration").unwrap()
+        else {
+            panic!("expected Set");
+        };
+        assert_eq!(budget_off_obj["tokenBudget"], Value::Null);
+        assert_eq!(budget_off_obj["objective"], "Finish migration");
+        assert_eq!(budget_off_obj["status"], "active");
+
+        // 10. Goal notifications normalize status and preserve budget/usage metadata
+        th.on_notification(
+            "thread/goal/updated",
+            json!({
+                "threadId": "th3",
+                "goal": {
+                    "objective": "Ship auth fix",
+                    "status": "budget_limited",
+                    "tokenBudget": 50000,
+                    "tokensUsed": 51200,
+                    "timeUsedSeconds": 185
+                }
+            }),
+        );
+        let g = log
+            .lock()
+            .get(crate::agents::codex::GOAL_ID)
+            .cloned()
+            .unwrap();
+        assert_eq!(g.data["goal"]["status"], "budgetLimited");
+        assert_eq!(g.data["goal"]["tokenBudget"], 50000);
+        assert_eq!(g.data["goal"]["tokensUsed"], 51200);
+        th.on_notification("thread/goal/cleared", json!({ "threadId": "th3" }));
+        assert!(log.lock().get(crate::agents::codex::GOAL_ID).unwrap().data["goal"].is_null());
     }
+}
+
+enum GoalCommand {
+    Clear(Value),
+    Set(Value),
+}
+
+fn parse_goal_command(thread_id: &str, raw: &str) -> Result<GoalCommand, ApiError> {
+    let args = raw.trim();
+    if args.is_empty() {
+        return Err(ApiError::validation(
+            "usage: /goal [--budget <tokens|off>] <objective> | clear | pause | resume",
+        ));
+    }
+    match args {
+        "clear" => {
+            return Ok(GoalCommand::Clear(
+                json!({ "threadId": thread_id, "origin": "user" }),
+            ))
+        }
+        "pause" => {
+            return Ok(GoalCommand::Set(json!({
+                "threadId": thread_id,
+                "origin": "user",
+                "status": "paused",
+            })))
+        }
+        "resume" => {
+            return Ok(GoalCommand::Set(json!({
+                "threadId": thread_id,
+                "origin": "user",
+                "status": "active",
+            })))
+        }
+        _ => {}
+    }
+    let mut rest = args;
+    let mut budget: Option<Option<u64>> = None;
+    if let Some(after) = rest
+        .strip_prefix("--budget=")
+        .or_else(|| rest.strip_prefix("--budget ").map(str::trim_start))
+    {
+        let (tok, tail) = after
+            .split_once(char::is_whitespace)
+            .map(|(a, b)| (a, b.trim()))
+            .unwrap_or((after, ""));
+        let parsed = match tok.to_ascii_lowercase().as_str() {
+            "off" | "none" | "0" => None,
+            _ => Some(tok.parse::<u64>().ok().filter(|&n| n > 0).ok_or_else(|| {
+                ApiError::validation("goal --budget expects a positive integer or 'off'")
+            })?),
+        };
+        budget = Some(parsed);
+        rest = tail;
+    }
+    let mut params = serde_json::Map::new();
+    params.insert("threadId".into(), json!(thread_id));
+    params.insert("origin".into(), json!("user"));
+    if let Some(b) = budget {
+        params.insert(
+            "tokenBudget".into(),
+            b.map(|n| json!(n)).unwrap_or(Value::Null),
+        );
+    }
+    if !rest.is_empty() {
+        params.insert("objective".into(), json!(rest));
+        params.insert("status".into(), json!("active"));
+    } else if budget.is_none() {
+        return Err(ApiError::validation(
+            "usage: /goal [--budget <tokens|off>] <objective> | clear | pause | resume",
+        ));
+    }
+    Ok(GoalCommand::Set(Value::Object(params)))
 }

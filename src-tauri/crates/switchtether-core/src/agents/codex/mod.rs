@@ -93,6 +93,75 @@ fn user_content(content: &Value) -> (String, Vec<Value>, usize) {
     (text.join("\n"), images, image_count)
 }
 
+pub(crate) const GOAL_ID: &str = "goal:current";
+
+pub(crate) fn normalize_goal(raw: &Value) -> Option<Value> {
+    let obj = raw.as_object()?;
+    let objective = obj
+        .get("objective")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let status = match obj
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("active")
+    {
+        "budget_limited" => "budgetLimited",
+        "usage_limited" => "usageLimited",
+        other => other,
+    };
+    let u64_field = |camel: &str, snake: &str| {
+        obj.get(camel)
+            .or_else(|| obj.get(snake))
+            .and_then(Value::as_u64)
+    };
+    let mut out = serde_json::Map::new();
+    out.insert(
+        "objective".into(),
+        json!(crate::redact::redact_text(objective)),
+    );
+    out.insert("status".into(), json!(status));
+    if let Some(v) = u64_field("tokenBudget", "token_budget") {
+        out.insert("tokenBudget".into(), json!(v));
+    }
+    if let Some(v) = u64_field("tokensUsed", "tokens_used") {
+        out.insert("tokensUsed".into(), json!(v));
+    }
+    if let Some(v) = u64_field("timeUsedSeconds", "time_used_seconds") {
+        out.insert("timeUsedSeconds".into(), json!(v));
+    }
+    if let Some(v) = u64_field("createdAt", "created_at") {
+        out.insert("createdAt".into(), json!(v));
+    }
+    if let Some(v) = u64_field("updatedAt", "updated_at") {
+        out.insert("updatedAt".into(), json!(v));
+    }
+    Some(Value::Object(out))
+}
+
+pub(crate) fn goal_event(raw: &Value, ts: &str) -> Option<EventDraft> {
+    let goal = normalize_goal(raw)?;
+    let status = goal["status"].as_str().unwrap_or("active");
+    let objective = goal["objective"].as_str().unwrap_or("");
+    let text = format!("Goal ({status}): {objective}");
+    Some(EventDraft::new(
+        GOAL_ID,
+        "system",
+        ts,
+        json!({ "subtype": "goal", "text": text, "goal": goal }),
+    ))
+}
+
+pub(crate) fn cleared_goal_event(ts: &str) -> EventDraft {
+    EventDraft::new(
+        GOAL_ID,
+        "system",
+        ts,
+        json!({ "subtype": "goal", "text": "Goal cleared", "goal": Value::Null }),
+    )
+}
+
 fn tool_status(item: &Value, done: bool) -> &'static str {
     match item.get("status").and_then(Value::as_str) {
         Some("completed") => "completed",

@@ -61,6 +61,7 @@ pub struct CodexParser {
     hidden_calls: std::collections::HashSet<String>,
     last_user: Option<UserMessage>,
     native_usage: Option<String>,
+    has_goal: bool,
     subagents: HashMap<String, (String, Value)>,
     /// v2 children by agent path.
     path_agents: HashMap<String, PathAgent>,
@@ -324,7 +325,7 @@ impl CodexParser {
             _ => vec![],
         };
         for draft in &mut out {
-            if draft.turn_id.is_none() {
+            if draft.turn_id.is_none() && draft.id != super::GOAL_ID {
                 draft.turn_id = self.current_turn.clone();
             }
             super::redact_event(draft);
@@ -624,6 +625,16 @@ impl CodexParser {
             Some("message") => match p.get("role").and_then(|r| r.as_str()) {
                 Some("user") => {
                     let (text, images, count) = super::user_content(&p["content"]);
+                    if self.has_goal
+                        && p.pointer("/internal_chat_message_metadata_passthrough/content_item_kinds/0")
+                            .and_then(Value::as_str)
+                            == Some("user.goal")
+                        && text.trim()
+                            == "<codex_internal_context source=\"user_goal\">\nUser cleared the goal.\n</codex_internal_context>"
+                    {
+                        self.has_goal = false;
+                        return vec![super::cleared_goal_event(ts)];
+                    }
                     return self.user_message(text, images, count, UserRecord::Response, ts);
                 }
                 Some("assistant") => self.assistant_message(p, ts),
@@ -1254,6 +1265,42 @@ impl CodexParser {
 
     fn event_msg(&mut self, p: &Value, ts: &str) -> Vec<EventDraft> {
         match p.get("type").and_then(|t| t.as_str()) {
+            Some("thread_goal_updated") => {
+                if let Some(draft) = super::goal_event(&p["goal"], ts) {
+                    self.has_goal = true;
+                    vec![draft]
+                } else {
+                    vec![]
+                }
+            }
+            Some("thread_goal_cleared") if std::mem::take(&mut self.has_goal) => {
+                vec![super::cleared_goal_event(ts)]
+            }
+            Some("warning") => p["message"]
+                .as_str()
+                .map(|text| {
+                    EventDraft::new(
+                        self.next_id("cx-warning-"),
+                        "system",
+                        ts,
+                        json!({ "subtype": "warning", "text": text }),
+                    )
+                })
+                .into_iter()
+                .collect(),
+            Some("stream_error") => {
+                let id = self
+                    .current_turn
+                    .as_ref()
+                    .map(|turn| format!("retry:{turn}"))
+                    .unwrap_or_else(|| self.next_id("cx-retry-"));
+                vec![EventDraft::new(
+                    id,
+                    "system",
+                    ts,
+                    json!({ "subtype": "retry", "text": s(p, "message").unwrap_or_default() }),
+                )]
+            }
             Some("task_started" | "turn_started") => {
                 self.current_turn = s(p, "turn_id");
                 self.turn_from_log = self.current_turn.is_some();
@@ -1335,7 +1382,7 @@ impl CodexParser {
                     json!({ "state": "interrupted", "detail": s(p, "reason") }),
                 )]
             }
-            Some("error") | Some("stream_error") => {
+            Some("error") => {
                 let id = self.next_id("cx-err-");
                 vec![EventDraft::new(
                     id,
@@ -1712,6 +1759,14 @@ mod tests {
         assert_eq!(plan2.data["explanation"], "Done");
         let ev = p.feed(&json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"p1","output":{"content":"bad","success":false}}}));
         assert_eq!(ev[0].data["status"], "failed");
+        let goal_ev = p.feed(&json!({"type":"event_msg","payload":{"type":"thread_goal_updated","goal":{"objective":"Ship beta","status":"active","tokenBudget":10000,"tokensUsed":2500}}}));
+        assert_eq!(goal_ev.len(), 1);
+        assert_eq!(goal_ev[0].id, crate::agents::codex::GOAL_ID);
+        assert_eq!(goal_ev[0].data["goal"]["objective"], "Ship beta");
+        let clear_ev =
+            p.feed(&json!({"type":"event_msg","payload":{"type":"thread_goal_cleared"}}));
+        assert_eq!(clear_ev.len(), 1);
+        assert!(clear_ev[0].data["goal"].is_null());
         assert!(p.feed(&json!({"type":"weird"})).is_empty());
     }
     #[test]
