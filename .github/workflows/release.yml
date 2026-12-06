@@ -193,11 +193,17 @@ jobs:
           for v in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
             if [ -z "${!v}" ]; then unset "$v"; fi
           done
-          extra=""
-          if [ "$HAS_UPDATER_KEY" = "true" ]; then
-            extra='--config {"bundle":{"createUpdaterArtifacts":true}}'
+          args="${{ matrix.args }}"
+          version=$(node -p 'require("./package.json").version')
+          if [ "${RUNNER_OS:-}" = "Linux" ] && [[ "$version" == *-* ]]; then
+            # RPM forbids '-' in Version and Tauri passes semver verbatim to rpm-rs.
+            args="--bundles appimage,deb"
           fi
-          pnpm tauri build ${{ matrix.args }} $extra
+          extra=()
+          if [ "$HAS_UPDATER_KEY" = "true" ]; then
+            extra=(--config '{"bundle":{"createUpdaterArtifacts":true}}')
+          fi
+          pnpm tauri build $args "${extra[@]}"
 
       - name: Install FluentSetup
         if: runner.os == 'Windows'
