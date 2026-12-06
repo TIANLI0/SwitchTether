@@ -194,10 +194,11 @@ pub(crate) fn user_display_text(text: &str) -> Option<String> {
     (!t.is_empty()).then(|| t.to_string())
 }
 
-/// Convert an `apply_patch` envelope into per-file unified diffs.
-pub fn apply_patch_to_diffs(patch: &str) -> Vec<(String, &'static str, String)> {
-    let mut out: Vec<(String, &'static str, String)> = Vec::new();
-    let mut cur: Option<(String, &'static str, String)> = None;
+/// Convert an `apply_patch` envelope into per-file unified diffs:
+/// `(path, old_path, kind, diff)`.
+pub fn apply_patch_to_diffs(patch: &str) -> Vec<(String, Option<String>, &'static str, String)> {
+    let mut out: Vec<(String, Option<String>, &'static str, String)> = Vec::new();
+    let mut cur: Option<(String, Option<String>, &'static str, String)> = None;
     for line in patch.lines() {
         let header = [
             ("*** Update File: ", "modify"),
@@ -218,13 +219,16 @@ pub fn apply_patch_to_diffs(patch: &str) -> Vec<(String, &'static str, String)> 
                 "delete" => format!("--- a/{path}\n+++ /dev/null\n"),
                 _ => format!("--- a/{path}\n+++ b/{path}\n"),
             };
-            cur = Some((path, kind, head));
+            cur = Some((path, None, kind, head));
             continue;
         }
         if let Some(rest) = line.strip_prefix("*** Move to: ") {
             if let Some(c) = cur.as_mut() {
-                c.1 = "rename";
-                c.2.push_str(&format!("rename to {}\n", rest.trim()));
+                let dest = rest.trim().to_string();
+                let old = std::mem::replace(&mut c.0, dest.clone());
+                c.1 = Some(old);
+                c.2 = "rename";
+                c.3.push_str(&format!("rename to {dest}\n"));
             }
             continue;
         }
@@ -236,11 +240,11 @@ pub fn apply_patch_to_diffs(patch: &str) -> Vec<(String, &'static str, String)> 
         }
         if let Some(c) = cur.as_mut() {
             if line.starts_with("@@") {
-                c.2.push_str(if line.trim() == "@@" { "@@ @@" } else { line });
-                c.2.push('\n');
+                c.3.push_str(if line.trim() == "@@" { "@@ @@" } else { line });
+                c.3.push('\n');
             } else {
-                c.2.push_str(line);
-                c.2.push('\n');
+                c.3.push_str(line);
+                c.3.push('\n');
             }
         }
     }
@@ -746,11 +750,15 @@ impl CodexParser {
                     .iter()
                     .map(|i| json!({ "text": i.get("step"), "status": super::managed::plan_status(i.get("status")) }))
                     .collect();
+                let plan_id = match self.current_turn.as_deref() {
+                    Some(t) if !t.is_empty() => format!("cx-plan-{t}"),
+                    _ => format!("cx-plan-{call_id}"),
+                };
                 out.push(EventDraft::new(
-                    format!("cx-plan-{call_id}"),
+                    plan_id,
                     "plan",
                     ts,
-                    json!({ "items": items }),
+                    json!({ "items": items, "explanation": input.get("explanation") }),
                 ));
             }
         }
@@ -777,7 +785,7 @@ impl CodexParser {
                     tc.data["title"] = json!(title);
                 }
             }
-            for (i, (path, kind, diff)) in diffs.into_iter().enumerate() {
+            for (i, (path, old_path, kind, diff)) in diffs.into_iter().enumerate() {
                 let (a, d) = diff_stats(&diff);
                 let (dp, trunc) = preview(&diff, 256 * 1024);
                 out.push(EventDraft::new(
@@ -785,7 +793,7 @@ impl CodexParser {
                     "file_change",
                     ts,
                     json!({
-                        "callId": call_id, "path": path, "change": kind, "diff": dp,
+                        "callId": call_id, "path": path, "oldPath": old_path, "change": kind, "diff": dp,
                         "additions": a, "deletions": d, "truncated": trunc,
                     }),
                 ));
@@ -1093,12 +1101,12 @@ impl CodexParser {
                 self.user_message(text, images, count, UserRecord::Item, ts)
             }
             Some("AgentMessage" | "agentMessage") => self.assistant_message(item, ts),
-            Some("CommandExecution") => self.command_execution(item, ts),
-            Some("SubAgentActivity") => self.subagent_activity(item, ts),
+            Some("CommandExecution" | "commandExecution") => self.command_execution(item, ts),
+            Some("SubAgentActivity" | "subAgentActivity") => self.subagent_activity(item, ts),
             Some("WebSearch" | "webSearch") => self.web_search(item, ts),
             Some("ImageGeneration" | "imageGeneration") => self.generated_image(item, ts),
-            Some("McpToolCall") => self.mcp_call(item, ts),
-            Some("FileChange") => self.file_change(item, ts),
+            Some("McpToolCall" | "mcpToolCall") => self.mcp_call(item, ts),
+            Some("FileChange" | "fileChange") => self.file_change(item, ts),
             Some("Plan" | "plan") => self.item_message(
                 item,
                 ts,
@@ -1128,21 +1136,37 @@ impl CodexParser {
                     data,
                 )]
             }
-            Some("EnteredReviewMode") => {
+            Some("EnteredReviewMode" | "enteredReviewMode") => {
                 let id = s(item, "id").unwrap_or_else(|| self.next_id("cx-review-"));
-                let hint = s(item, "user_facing_hint").unwrap_or_default();
+                let hint = s(item, "user_facing_hint")
+                    .or_else(|| s(item, "review"))
+                    .unwrap_or_default();
                 vec![EventDraft::new(
                     format!("cx-item-{id}"),
                     "system",
                     ts,
-                    json!({ "subtype": "review", "text": format!("Review started: {hint}") }),
+                    json!({ "subtype": "review", "text": hint }),
                 )]
             }
-            Some("ExitedReviewMode") => {
-                let text = super::review_text(&item["review_output"]);
-                self.item_message(item, ts, json!({ "text": text, "model": self.model }))
+            Some("ExitedReviewMode" | "exitedReviewMode") => {
+                let text =
+                    s(item, "review").unwrap_or_else(|| super::review_text(&item["review_output"]));
+                if text.trim().is_empty() {
+                    vec![]
+                } else {
+                    self.item_message(item, ts, json!({ "text": text, "model": self.model }))
+                }
             }
-            Some("Extension") => match item.get("kind").and_then(Value::as_str) {
+            Some("ContextCompaction" | "contextCompaction") => {
+                let id = s(item, "id").unwrap_or_else(|| self.next_id("cx-compact-"));
+                vec![EventDraft::new(
+                    format!("cx-item-{id}"),
+                    "system",
+                    ts,
+                    json!({ "subtype": "compacted", "text": "Conversation compacted" }),
+                )]
+            }
+            Some("Extension" | "extension") => match item.get("kind").and_then(Value::as_str) {
                 Some("image_gen.generation") => self.generated_image(item, ts),
                 Some("web.search") => self.web_search(item, ts),
                 _ => vec![],
@@ -1184,9 +1208,6 @@ impl CodexParser {
         let Some(id) = s(item, "id") else {
             return vec![];
         };
-        let Some(changes) = item.get("changes").and_then(Value::as_object) else {
-            return vec![];
-        };
         if self
             .calls
             .get(&id)
@@ -1194,14 +1215,28 @@ impl CodexParser {
         {
             return vec![];
         }
-        let changes: Vec<Value> = changes.iter().map(|(path, change)| {
-            let (kind, diff) = match change.get("type").and_then(Value::as_str) {
-                Some("add") => ("add", change_content_diff(path, &change["content"], '+')),
-                Some("delete") => ("delete", change_content_diff(path, &change["content"], '-')),
-                _ => ("update", s(change, "unified_diff").unwrap_or_default()),
-            };
-            json!({ "path": path, "kind": { "type": kind }, "diff": diff, "movePath": change.get("move_path") })
-        }).collect();
+        let changes: Vec<Value> = if let Some(changes) =
+            item.get("changes").and_then(Value::as_object)
+        {
+            changes
+                .iter()
+                .map(|(path, change)| {
+                    let (kind, diff) = match change.get("type").and_then(Value::as_str) {
+                        Some("add") => ("add", change_content_diff(path, &change["content"], '+')),
+                        Some("delete") => ("delete", change_content_diff(path, &change["content"], '-')),
+                        _ => ("update", s(change, "unified_diff").unwrap_or_default()),
+                    };
+                    json!({ "path": path, "kind": { "type": kind }, "diff": diff, "movePath": change.get("move_path") })
+                })
+                .collect()
+        } else if let Some(changes) = item.get("changes").and_then(Value::as_array) {
+            changes.clone()
+        } else {
+            return vec![];
+        };
+        if changes.is_empty() {
+            return vec![];
+        }
         let mut out = super::file_change_events(
             format!("cx-tc-{id}"),
             &id,
@@ -1614,12 +1649,24 @@ mod tests {
         let d = apply_patch_to_diffs(patch);
         assert_eq!(d.len(), 2);
         assert_eq!(d[0].0, "src/a.rs");
-        assert_eq!(d[0].1, "modify");
-        assert!(d[0].2.contains("-old\n+new"));
-        assert_eq!(d[1].1, "add");
+        assert_eq!(d[0].1, None);
+        assert_eq!(d[0].2, "modify");
+        assert!(d[0].3.contains("-old\n+new"));
+        assert_eq!(d[1].2, "add");
+        let rename_patch = "*** Begin Patch\n*** Update File: src/old.rs\n*** Move to: src/new.rs\n@@\n-a\n+b\n*** End Patch";
+        let renamed = apply_patch_to_diffs(rename_patch);
+        assert_eq!(renamed.len(), 1);
+        assert_eq!(renamed[0].0, "src/new.rs");
+        assert_eq!(renamed[0].1.as_deref(), Some("src/old.rs"));
+        assert_eq!(renamed[0].2, "rename");
         let mut p = CodexParser::new();
         let ev = p.feed(&json!({"type":"response_item","payload":{"type":"custom_tool_call","name":"apply_patch","call_id":"c9","input":patch}}));
         assert_eq!(ev.iter().filter(|e| e.kind == "file_change").count(), 2);
+        let rename_ev = p.feed(&json!({"type":"response_item","payload":{"type":"custom_tool_call","name":"apply_patch","call_id":"c10","input":rename_patch}}));
+        let fc = rename_ev.iter().find(|e| e.kind == "file_change").unwrap();
+        assert_eq!(fc.data["change"], "rename");
+        assert_eq!(fc.data["path"], "src/new.rs");
+        assert_eq!(fc.data["oldPath"], "src/old.rs");
     }
 
     #[test]
@@ -1654,9 +1701,16 @@ mod tests {
     #[test]
     fn plan_and_errors() {
         let mut p = CodexParser::new();
-        let ev = p.feed(&json!({"type":"response_item","payload":{"type":"function_call","name":"update_plan","call_id":"p","arguments":"{\"plan\":[{\"step\":\"a\",\"status\":\"completed\"}]}"}}));
-        assert!(ev.iter().any(|e| e.kind == "plan"));
-        let ev = p.feed(&json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"p","output":{"content":"bad","success":false}}}));
+        p.feed(&json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}));
+        let ev1 = p.feed(&json!({"type":"response_item","payload":{"type":"function_call","name":"update_plan","call_id":"p1","arguments":"{\"explanation\":\"First pass\",\"plan\":[{\"step\":\"a\",\"status\":\"in_progress\"}]}"}}));
+        let plan1 = ev1.iter().find(|e| e.kind == "plan").unwrap();
+        assert_eq!(plan1.data["explanation"], "First pass");
+        let ev2 = p.feed(&json!({"type":"response_item","payload":{"type":"function_call","name":"update_plan","call_id":"p2","arguments":"{\"explanation\":\"Done\",\"plan\":[{\"step\":\"a\",\"status\":\"completed\"}]}"}}));
+        let plan2 = ev2.iter().find(|e| e.kind == "plan").unwrap();
+        // Repeated plan updates in the same turn overwrite the same plan id.
+        assert_eq!(plan1.id, plan2.id);
+        assert_eq!(plan2.data["explanation"], "Done");
+        let ev = p.feed(&json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"p1","output":{"content":"bad","success":false}}}));
         assert_eq!(ev[0].data["status"], "failed");
         assert!(p.feed(&json!({"type":"weird"})).is_empty());
     }

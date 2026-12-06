@@ -250,12 +250,31 @@ async fn serve(
                     .threads
                     .lock()
                     .values()
-                    .map(|t| (t.id.clone(), t.status(), t.title()))
+                    .map(|t| {
+                        (
+                            t.id.clone(),
+                            t.status(),
+                            t.title(),
+                            t.model(),
+                            t.effort(),
+                            t.permission_mode(),
+                            t.liveness(),
+                        )
+                    })
                     .collect();
                 conn.on_frame(frame).await;
                 let threads: Vec<_> = conn.threads.lock().values().cloned().collect();
                 for t in threads {
-                    if !before.contains(&(t.id.clone(), t.status(), t.title())) {
+                    let snapshot = (
+                        t.id.clone(),
+                        t.status(),
+                        t.title(),
+                        t.model(),
+                        t.effort(),
+                        t.permission_mode(),
+                        t.liveness(),
+                    );
+                    if !before.contains(&snapshot) {
                         hub.publish_session(&t.id);
                     }
                 }

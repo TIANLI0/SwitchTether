@@ -1,6 +1,6 @@
 {
   "name": "switchtether",
-  "version": "1.7.0",
+  "version": "1.8.0-beta.3",
   "description": "SwitchTether: native Android remote control for AI coding agents, built on CC Switch",
   "type": "module",
   "scripts": {

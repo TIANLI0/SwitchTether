@@ -220,6 +220,22 @@ jobs:
             -exec cp {} dist-release/ \;
           ls -la dist-release
 
+      - name: Set Debian pre-release ordering
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          for deb in dist-release/*.deb; do
+            version=$(dpkg-deb -f "$deb" Version)
+            [[ "$version" == *-* ]] || continue
+            # Debian sorts 1.8.0~beta.3 before 1.8.0. A hyphen denotes a Debian revision.
+            deb_version="${version%%-*}~${version#*-}"
+            unpacked=$(mktemp -d)
+            dpkg-deb --raw-extract "$deb" "$unpacked"
+            sed -i "s/^Version:.*/Version: $deb_version/" "$unpacked/DEBIAN/control"
+            dpkg-deb --root-owner-group --build "$unpacked" "$deb"
+            dpkg --compare-versions "$(dpkg-deb -f "$deb" Version)" lt "${version%%-*}"
+          done
+
       - uses: actions/upload-artifact@v4
         with:
           name: desktop-${{ matrix.name }}
@@ -337,6 +353,8 @@ jobs:
             target=()
             # A dispatched run has no tag here yet; publishing creates it at this commit.
             if [ "$GITHUB_REF_TYPE" != "tag" ]; then target=(--target "$GITHUB_SHA"); fi
-            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft "${target[@]}" \
+            prerelease=()
+            if [[ "$TAG" == *-* ]]; then prerelease=(--prerelease); fi
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft "${prerelease[@]}" "${target[@]}" \
               --title "SwitchTether $TAG" --notes "$notes" upload/*
           fi

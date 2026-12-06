@@ -207,17 +207,20 @@ fn file_change_events(
         .iter()
         .filter_map(|c| rename_destination(c).or_else(|| c["path"].as_str().map(str::to_string)))
         .collect();
-    let mut drafts = vec![EventDraft::new(
-        event_id,
-        "tool_call",
-        ts,
-        json!({
-            "callId": call_id, "name": "apply_patch", "category": "edit", "status": status,
-            "title": managed::edit_title(&paths),
-            "input": { "files": paths },
-            "files": paths.iter().map(|p| json!({ "path": p })).collect::<Vec<_>>(),
-        }),
-    )];
+    let mut drafts = Vec::new();
+    if !paths.is_empty() {
+        drafts.push(EventDraft::new(
+            event_id,
+            "tool_call",
+            ts,
+            json!({
+                "callId": call_id, "name": "apply_patch", "category": "edit", "status": status,
+                "title": managed::edit_title(&paths),
+                "input": { "files": paths },
+                "files": paths.iter().map(|p| json!({ "path": p })).collect::<Vec<_>>(),
+            }),
+        ));
+    }
     drafts.extend(changes.iter().enumerate().filter_map(|(i, change)| {
         let path = change["path"].as_str()?;
         let destination = rename_destination(change);
@@ -237,7 +240,7 @@ fn file_change_events(
             json!({
                 "callId": call_id, "path": destination.as_deref().unwrap_or(path), "change": kind, "diff": diff,
                 "oldPath": destination.as_ref().map(|_| path), "additions": additions,
-                "deletions": deletions, "truncated": truncated,
+                "deletions": deletions, "truncated": truncated, "status": status,
             }),
         ))
     }));

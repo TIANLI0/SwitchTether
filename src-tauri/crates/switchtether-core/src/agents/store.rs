@@ -85,7 +85,12 @@ impl SessionLog {
             return;
         }
         let text = normalize(d.data.get("text").and_then(|t| t.as_str()).unwrap_or(""));
-        if let Some(i) = self.expected.iter().position(|(t, _, _)| *t == text) {
+        if let Some(i) = self.expected.iter().position(|(t, _, _)| {
+            *t == text
+                || t.strip_prefix("/plan ")
+                    .map(str::trim)
+                    .is_some_and(|rest| !rest.is_empty() && rest == text)
+        }) {
             let (_, id, _) = self.expected.remove(i);
             d.data["clientId"] = json!(id);
         }
