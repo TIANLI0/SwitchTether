@@ -6050,7 +6050,7 @@ dependencies = [
 
 [[package]]
 name = "switchtether"
-version = "4.0.48"
+version = "4.0.53"
 dependencies = [
  "aho-corasick",
  "anyhow",

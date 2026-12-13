@@ -137,7 +137,7 @@ pub fn request_quit(app: &tauri::AppHandle) {
         let conns = impact["connections"].as_u64().unwrap_or(0);
         let managed = impact["managedSessions"].as_u64().unwrap_or(0);
         if terminals.is_empty() && conns == 0 && managed == 0 {
-            app.exit(0);
+            finish_quit(&app);
             return;
         }
         use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
@@ -196,12 +196,21 @@ pub fn request_quit(app: &tauri::AppHandle) {
             ))
             .show(move |confirmed| {
                 if confirmed {
-                    app2.exit(0);
+                    finish_quit(&app2);
                 } else {
                     log::info!("[switchtether] quit cancelled; staying in tray");
                 }
             });
     });
+}
+
+// Save the visible geometry and avoid a WebView flash only after the user agrees to quit.
+fn finish_quit(app: &tauri::AppHandle) {
+    crate::save_window_state_before_exit(app);
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.hide();
+    }
+    app.exit(0);
 }
 
 /// Whether an upstream CC Switch process is running (best effort).

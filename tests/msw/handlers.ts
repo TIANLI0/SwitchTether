@@ -566,6 +566,7 @@ export const handlers = [
       });
     },
   ),
+  http.post(`${TAURI_ENDPOINT}/open_prompt_folder`, () => success(true)),
   http.post(`${TAURI_ENDPOINT}/get_claude_desktop_status`, () =>
     success({
       supported: true,
@@ -577,6 +578,10 @@ export const handlers = [
       gatewayTokenConfigured: false,
     }),
   ),
+  http.post(`${TAURI_ENDPOINT}/get_agy_admin_gateway_path`, () =>
+    success(null),
+  ),
+
   http.post(`${TAURI_ENDPOINT}/get_agy_desktop_status`, () =>
     success({
       supported: true,
@@ -673,6 +678,8 @@ export const handlers = [
   ),
   http.post(`${TAURI_ENDPOINT}/workbuddy_account_live_state`, () =>
     success({
+      edition: "cn",
+      installed: true,
       running: false,
       signedIn: false,
       recognized: false,

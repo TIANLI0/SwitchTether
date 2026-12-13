@@ -39,12 +39,28 @@ pub(crate) fn projects_dir() -> PathBuf {
     crate::workbuddy_config::data_dir().join("projects")
 }
 
+pub(crate) fn projects_dirs() -> Vec<PathBuf> {
+    crate::workbuddy_config::all_existing_data_dirs()
+        .into_iter()
+        .map(|dir| dir.join("projects"))
+        .collect()
+}
+
 pub(crate) fn session_roots() -> Vec<PathBuf> {
-    vec![projects_dir()]
+    let dirs = projects_dirs();
+    if dirs.is_empty() {
+        vec![projects_dir()]
+    } else {
+        dirs
+    }
 }
 
 pub fn scan_sessions() -> Vec<SessionMeta> {
-    scan_cached(&PARSE_CACHE, &projects_dir())
+    let files = session_roots()
+        .iter()
+        .flat_map(|root| session_files(root))
+        .collect();
+    PARSE_CACHE.scan_with_status(files, parse_session_io, &mut ScanStatus::default())
 }
 
 /// 每个项目目录下的顶层 `*.jsonl`（子目录里的子代理记录不是独立会话）。
@@ -108,11 +124,7 @@ pub(crate) fn usage_files(projects: &Path) -> Vec<(PathBuf, Option<String>)> {
 
 #[cfg(test)]
 fn scan(projects: &Path) -> Vec<SessionMeta> {
-    scan_cached(&FileParseCache::new(), projects)
-}
-
-fn scan_cached(cache: &FileParseCache, projects: &Path) -> Vec<SessionMeta> {
-    cache.scan_with_status(
+    FileParseCache::new().scan_with_status(
         session_files(projects),
         parse_session_io,
         &mut ScanStatus::default(),
