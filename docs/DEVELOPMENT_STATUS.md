@@ -1142,3 +1142,20 @@ by side, delegating from a read-only (observed) session, an agent delegating by 
   interaction and the [shared timeline fixture](../protocol/fixtures/codex_timeline.json).
 - External sessions opened without the supported takeover hook remain observable through
   their rollouts. The verification used isolated Codex homes and Android Robolectric tests.
+
+## Codex Desktop timeline alignment (2026-12-12)
+
+- Replay preserves individual commands inside a code-mode call, including failures,
+  exit codes and output. It uses the underlying script as a fallback when no native
+  steps were recorded. Async prompts keep their choices, and Desktop answers appear
+  without the internal reply envelope. Structured web results use the existing link list.
+- Streaming plans and messages are scoped to their originating thread. Turn snapshots
+  fill in missed completions when the item is present. A summary can contain only the
+  final message, so it cannot reconstruct every missed step. Interrupted tools close
+  when their turn or connection ends.
+- Windows CLI 0.173.0 and Desktop's bundled 0.177.1 both emitted commentary and final
+  answer items in isolated app-server runs against a local model stub. Both returned
+  just the final message in the completion summary. Read-only replay opened 332 rollouts
+  (278 compressed) without read failures. This checks readability, not visual equivalence
+  for every message. Android rendering was exercised with Robolectric. A physical phone
+  connected to an interactive Desktop window remains untested.

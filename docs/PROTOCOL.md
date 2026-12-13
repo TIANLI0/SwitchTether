@@ -946,6 +946,20 @@ this change used `managed:<random>` ids that disappeared with the process.
 | `usage` | `{ inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, costUsd? }` |
 | `ui` | `{ component: "<namespace>.<name>", version, props }` — extensible component channel; the Android registry maps `component` to a Composable and falls back to a structured JSON card |
 
+Codex timeline presentation ([fixture](../protocol/fixtures/codex_timeline.json)).
+
+- An asynchronous assistant prompt can include `questions: [{title, options?: string[] | null}]`.
+  When the Markdown text is an exact plain-text copy of those prompts and choices, render
+  the structured questions once. These are informational assistant messages. Only a
+  `question` event with a request ID accepts the approval API. A recorded Desktop reply
+  appears as a normal user message without the internal envelope.
+- Each native command has its own call, output and exit code. A streaming `tool_result`
+  is progress, so the call stays running until its final result or terminal status.
+  History uses native steps in place of the code-mode wrapper when available.
+  Binary tool output is excluded from text and full-output payloads.
+- A `web_search` call may have a `tool_result` whose text is a JSON array of
+  `{title, url}` links. Consumers associate these by `callId` as for other tools.
+
 Codex `imageView` / `ImageView` records are `tool_call` events with `name: "view_image"` and
 `category: "read"`. A local image is in `files[0].path`, normalized from Codex's native path or
 `file://` URI. Clients can open or preview it through the existing file endpoint. The live call

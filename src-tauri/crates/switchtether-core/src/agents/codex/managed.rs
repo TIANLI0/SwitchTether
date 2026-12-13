@@ -407,7 +407,10 @@ impl CodexConn {
             return vec![];
         };
         let known = |id: &str| {
-            self.threads.lock().contains_key(id)
+            self.threads
+                .lock()
+                .get(id)
+                .is_some_and(|t| t.liveness() == Liveness::Live)
                 || self.subagent_parents.lock().contains_key(id)
                 || self.title_threads.lock().contains(id)
         };
@@ -436,7 +439,9 @@ impl CodexConn {
                     self.title_threads.lock().insert(id);
                 } else if let Some(parent) = Self::subagent_parent_id(t) {
                     self.subagent_parents.lock().insert(id, parent);
-                } else if !known(&id) {
+                } else if t.pointer("/status/type").and_then(Value::as_str) != Some("notLoaded")
+                    && !known(&id)
+                {
                     out.push((id, s(t, "cwd").or(s(v.get("result").unwrap(), "cwd"))));
                 }
             }
@@ -459,16 +464,11 @@ impl CodexConn {
                 }
             }
         } else if let Some(id) = v.pointer("/params/threadId").and_then(|x| x.as_str()) {
-            // Metadata notifications can precede thread/started, which identifies title workers.
-            if matches!(
-                v.get("method").and_then(Value::as_str),
-                Some(
-                    "thread/status/changed"
-                        | "thread/name/updated"
-                        | "thread/settings/updated"
-                        | "thread/closed"
-                )
-            ) {
+            // Desktop also sends sidebar updates for unloaded threads. Only actual turn
+            // activity or a server request can discover a thread without thread/started.
+            let method = v["method"].as_str().unwrap_or_default();
+            if v.get("id").is_none() && !method.starts_with("item/") && !method.starts_with("turn/")
+            {
                 return out;
             }
             if !known(id) && !out.iter().any(|(t, _)| t == id) {
@@ -481,7 +481,7 @@ impl CodexConn {
     fn thread_of(&self, v: &Value) -> Option<(Arc<ManagedCodex>, Option<String>)> {
         let id = v.pointer("/params/threadId").and_then(|x| x.as_str())?;
         if let Some(t) = self.threads.lock().get(id).cloned() {
-            return Some((t, None));
+            return (t.liveness() == Liveness::Live).then_some((t, None));
         }
         let mut cur = id.to_string();
         let mut hops = 0;
@@ -797,19 +797,13 @@ pub(super) fn mcp_result_text(item: &Value) -> String {
     let Some(r) = item.get("result").filter(|r| !r.is_null()) else {
         return String::new();
     };
-    let texts: Vec<String> = r
-        .get("content")
-        .and_then(Value::as_array)
-        .map(|a| a.iter().filter_map(|c| s(c, "text")).collect())
-        .unwrap_or_default();
-    if !texts.is_empty() {
-        return texts.join(
-            "
-",
-        );
+    let text = super::output_text(&r["content"]);
+    if !text.is_empty() {
+        return text;
     }
     match r.get("structuredContent").filter(|v| !v.is_null()) {
         Some(sc) => serde_json::to_string_pretty(sc).unwrap_or_default(),
+        None if r.get("content").is_some() => String::new(),
         None => r.to_string(),
     }
 }
@@ -1616,7 +1610,13 @@ impl ManagedCodex {
                 }),
             ),
             "item/fileChange/requestApproval" => {
-                let item_id = s(&params, "itemId").unwrap_or_default();
+                let mut item_id = s(&params, "itemId").unwrap_or_default();
+                if let Some(tid) = parent_id
+                    .as_deref()
+                    .and_then(|id| id.strip_prefix("cx-sa-"))
+                {
+                    item_id = scope_child_id(&item_id, tid);
+                }
                 let files: Vec<String> = if !item_id.is_empty() {
                     let log = self.log.lock();
                     let from_tc = log
@@ -1811,6 +1811,7 @@ impl ManagedCodex {
         let ts = crate::util::now_rfc3339();
         let id = s(item, "id").unwrap_or_default();
         let eid = format!("cx-item-{id}");
+        let log_id = child.map_or_else(|| eid.clone(), |tid| scope_child_id(&eid, tid));
         let mut out = Vec::new();
         // Drafts that keep the turn they already have (a sub-agent row updated by a later call).
         let mut kept_turn: Vec<EventDraft> = Vec::new();
@@ -1838,14 +1839,32 @@ impl ManagedCodex {
                 ));
             }
             Some("agentMessage") => {
-                if !done && !id.is_empty() {
-                    if let Some(phase) = item.get("phase").filter(|v| !v.is_null()).cloned() {
-                        self.state.lock().item_phases.insert(id.clone(), phase);
+                let phase = if done {
+                    self.state.lock().item_phases.remove(&log_id)
+                } else {
+                    if let Some(phase) = item.get("phase").filter(|v| !v.is_null()) {
+                        self.state
+                            .lock()
+                            .item_phases
+                            .insert(log_id.clone(), phase.clone());
                     }
-                } else if done && !id.is_empty() {
-                    self.state.lock().item_phases.remove(&id);
-                }
-                let text = s(item, "text").unwrap_or_default();
+                    None
+                };
+                let previous = if done {
+                    self.log.lock().get(&log_id).cloned()
+                } else {
+                    None
+                };
+                let text = s(item, "text")
+                    .filter(|t| !t.is_empty())
+                    .or_else(|| previous.as_ref().and_then(|e| s(&e.data, "text")))
+                    .unwrap_or_default();
+                let phase = item
+                    .get("phase")
+                    .filter(|v| !v.is_null())
+                    .cloned()
+                    .or(phase)
+                    .or_else(|| previous.as_ref().and_then(|e| e.data.get("phase").cloned()));
                 let questions = item
                     .get("questions")
                     .filter(|q| q.as_array().is_some_and(|a| !a.is_empty()));
@@ -1855,7 +1874,7 @@ impl ManagedCodex {
                 let mut data = json!({
                     "text": text,
                     "model": self.state.lock().model,
-                    "phase": item.get("phase"),
+                    "phase": phase,
                 });
                 if let Some(q) = questions {
                     data["questions"] = q.clone();
@@ -1899,7 +1918,7 @@ impl ManagedCodex {
                     push(d);
                 } else if done {
                     // Streamed deltas (if any) stay as they were, no longer streaming.
-                    if let Some(e) = self.log.lock().get(&eid).cloned() {
+                    if let Some(e) = self.log.lock().get(&log_id).cloned() {
                         let mut d = EventDraft::new(eid, "reasoning", e.ts, e.data);
                         d.streaming = false;
                         push(d);
@@ -1909,7 +1928,19 @@ impl ManagedCodex {
             // Plan mode's proposed plan: Markdown written by the model (the checklist Codex keeps
             // while it works is `turn/plan/updated`).
             Some("plan") => {
-                let text = s(item, "text").unwrap_or_default();
+                let text = s(item, "text")
+                    .filter(|v| !v.is_empty())
+                    .or_else(|| {
+                        if done {
+                            self.log
+                                .lock()
+                                .get(&log_id)
+                                .and_then(|e| s(&e.data, "text"))
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or_default();
                 if !text.trim().is_empty() {
                     let mut d = EventDraft::new(
                         eid,
@@ -2205,42 +2236,17 @@ impl ManagedCodex {
             kind if kind == Some("webSearch")
                 || (kind == Some("extension") && item["kind"] == "web.search") =>
             {
-                let action = item.get("action");
-                let title = s(item, "query")
-                    .filter(|q| !q.trim().is_empty())
-                    .or_else(|| {
-                        action
-                            .and_then(|a| s(a, "query"))
-                            .filter(|q| !q.trim().is_empty())
-                    })
-                    .or_else(|| {
-                        action
-                            .and_then(|a| s(a, "url"))
-                            .filter(|u| !u.trim().is_empty())
-                    })
-                    .or_else(|| {
-                        action
-                            .and_then(|a| s(a, "pattern"))
-                            .filter(|p| !p.trim().is_empty())
-                    })
-                    .unwrap_or_else(|| "Web search".into());
-                let mut input = serde_json::Map::new();
-                if let Some(q) = s(item, "query").filter(|q| !q.trim().is_empty()) {
-                    input.insert("query".into(), json!(q));
-                }
-                if let Some(a) = action.filter(|v| !v.is_null()) {
-                    input.insert("action".into(), a.clone());
-                }
                 push(EventDraft::new(
                     eid,
                     "tool_call",
-                    ts,
-                    json!({
-                        "callId": id, "name": "web_search", "title": title,
-                        "category": "web", "input": Value::Object(input),
-                        "status": super::tool_status(item, done),
-                    }),
+                    &ts,
+                    super::web_search_data(item, &id, done),
                 ));
+                if done {
+                    if let Some(result) = super::web_result(item, &id, &ts) {
+                        push(result);
+                    }
+                }
             }
             Some("contextCompaction") => push(EventDraft::new(
                 eid,
@@ -2249,39 +2255,8 @@ impl ManagedCodex {
                 json!({ "subtype": "compacted", "text": "Conversation compacted" }),
             )),
             Some("dynamicToolCall") => {
-                let status = super::tool_status(item, done);
-                let tool = s(item, "tool").unwrap_or_default();
-                let name = match s(item, "namespace") {
-                    Some(ns) => format!("{ns}.{tool}"),
-                    None => tool.clone(),
-                };
-                push(EventDraft::new(
-                    &eid,
-                    "tool_call",
-                    &ts,
-                    json!({
-                        "callId": id, "name": name, "title": tool, "category": "other",
-                        "input": item.get("arguments"), "status": status,
-                    }),
-                ));
-                if done {
-                    let text = item
-                        .get("contentItems")
-                        .and_then(Value::as_array)
-                        .map(|a| {
-                            a.iter()
-                                .filter_map(|c| s(c, "text"))
-                                .collect::<Vec<_>>()
-                                .join("\n")
-                        })
-                        .unwrap_or_default();
-                    push(super::tool_result(
-                        format!("res:{id}"),
-                        &id,
-                        &ts,
-                        &text,
-                        status == "failed",
-                    ));
+                for draft in super::dynamic_events(item, &id, &ts, done) {
+                    push(draft);
                 }
             }
             Some("enteredReviewMode") => push(EventDraft::new(
@@ -2372,6 +2347,52 @@ impl ManagedCodex {
         log.upsert(d, true);
     }
 
+    /// When the server includes a turn snapshot, repair missed starts/completions
+    /// before settling unfinished rows. Never replay an already finalized item.
+    fn complete_snapshot(&self, turn: &Value, child: Option<&str>) {
+        let (Some(items), Some(turn_id)) = (turn["items"].as_array(), turn["id"].as_str()) else {
+            return;
+        };
+        for item in items {
+            let Some(id) = item["id"].as_str().filter(|id| !id.is_empty()) else {
+                continue;
+            };
+            if !matches!(
+                item["type"].as_str(),
+                Some(
+                    "agentMessage"
+                        | "reasoning"
+                        | "plan"
+                        | "commandExecution"
+                        | "fileChange"
+                        | "mcpToolCall"
+                        | "dynamicToolCall"
+                        | "webSearch"
+                        | "imageView"
+                        | "imageGeneration"
+                        | "userMessage"
+                )
+            ) {
+                continue;
+            }
+            let mut key = format!("cx-item-{id}");
+            if let Some(tid) = child {
+                key = scope_child_id(&key, tid);
+            }
+            if self.log.lock().get(&key).is_some_and(|e| {
+                !e.streaming && e.data["status"] != "running" && e.data["status"] != "pending"
+            }) {
+                continue;
+            }
+            let params = json!({"turnId":turn_id,"item":item});
+            if let Some(tid) = child {
+                self.on_subagent_notification(tid, "item/completed", params);
+            } else {
+                self.on_notification("item/completed", params);
+            }
+        }
+    }
+
     pub(crate) fn on_subagent_notification(&self, tid: &str, method: &str, p: Value) {
         let sa_id = format!("cx-sa-{tid}");
         match method {
@@ -2403,39 +2424,31 @@ impl ManagedCodex {
                     .get("turn")
                     .and_then(|t| s(t, "id"))
                     .or_else(|| s(&p, "turnId"));
+                self.complete_snapshot(&p["turn"], Some(tid));
                 self.finish_requests(completed_turn.as_deref(), Some(&sa_id));
                 self.after_request_resolved();
                 self.output
                     .lock()
                     .retain(|(owner, _), _| owner.as_deref() != Some(tid));
+                let suffix = format!("@{tid}");
+                self.state
+                    .lock()
+                    .item_phases
+                    .retain(|id, _| !id.ends_with(&suffix));
                 let mut log = self.log.lock();
                 Self::finish_streams(&mut log, completed_turn.as_deref(), Some(&sa_id));
                 log.update(&sa_id, true, |e| {
                     e.data["status"] = json!(mapped);
                 });
             }
-            "item/agentMessage/delta" => {
-                let (Some(item_id), Some(delta)) = (s(&p, "itemId"), s(&p, "delta")) else {
-                    return;
-                };
-                let eid = scope_child_id(&format!("cx-item-{item_id}"), tid);
-                let mut log = self.log.lock();
-                let existing = log
-                    .get(&eid)
-                    .and_then(|e| e.data["text"].as_str())
-                    .unwrap_or("");
-                let mut draft = EventDraft::new(
-                    &eid,
-                    "assistant_message",
-                    crate::util::now_rfc3339(),
-                    json!({ "text": format!("{existing}{delta}") }),
-                );
-                draft.parent_id = Some(sa_id);
-                draft.turn_id = s(&p, "turnId");
-                draft.streaming = true;
-                super::redact_event(&mut draft);
-                log.upsert(draft, true);
+            "item/agentMessage/delta"
+            | "item/plan/delta"
+            | "item/reasoning/summaryTextDelta"
+            | "item/reasoning/textDelta"
+            | "item/reasoning/summaryPartAdded" => {
+                self.text_delta(method, &p, Some(tid));
             }
+            "turn/plan/updated" => self.plan_update(&p, Some(tid)),
             "item/started" | "item/completed" => {
                 if let Some(item) = p.get("item") {
                     let done = method == "item/completed";
@@ -2458,41 +2471,6 @@ impl ManagedCodex {
             | "item/fileChange/outputDelta"
             | "item/mcpToolCall/progress" => {
                 self.output_delta(method, &p, Some(tid));
-            }
-            "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
-                let (Some(item_id), Some(delta)) = (s(&p, "itemId"), s(&p, "delta")) else {
-                    return;
-                };
-                let eid = scope_child_id(&format!("cx-item-{item_id}"), tid);
-                self.append_delta_with_parent(
-                    &eid,
-                    "reasoning",
-                    &delta,
-                    json!({ "summary": method.ends_with("summaryTextDelta") }),
-                    s(&p, "turnId"),
-                    Some(sa_id),
-                );
-            }
-            "item/reasoning/summaryPartAdded" => {
-                if let Some(item_id) = s(&p, "itemId") {
-                    let eid = scope_child_id(&format!("cx-item-{item_id}"), tid);
-                    let has_text = self
-                        .log
-                        .lock()
-                        .get(&eid)
-                        .and_then(|e| e.data["text"].as_str().map(|t| !t.is_empty()))
-                        .unwrap_or(false);
-                    if has_text {
-                        self.append_delta_with_parent(
-                            &eid,
-                            "reasoning",
-                            "\n\n",
-                            json!({ "summary": true }),
-                            s(&p, "turnId"),
-                            Some(sa_id),
-                        );
-                    }
-                }
             }
             "item/fileChange/patchUpdated" => {
                 let (Some(id), Some(changes)) = (s(&p, "itemId"), p["changes"].as_array()) else {
@@ -2538,45 +2516,83 @@ impl ManagedCodex {
         }
     }
 
-    /// Append streamed text to an event (reasoning), creating it on the first delta.
-    fn append_delta(
-        &self,
-        eid: &str,
-        kind: &'static str,
-        delta: &str,
-        extra: Value,
-        turn_id: Option<String>,
-    ) {
-        self.append_delta_with_parent(eid, kind, delta, extra, turn_id, None);
+    fn plan_update(&self, p: &Value, child: Option<&str>) {
+        let turn_id = s(p, "turnId");
+        let items: Vec<Value> = p["plan"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|i| json!({ "text": i.get("step"), "status": plan_status(i.get("status")) }))
+            .collect();
+        let explanation = s(p, "explanation").filter(|e| !e.trim().is_empty());
+        let mut d = EventDraft::new(
+            format!("plan:{}", turn_id.clone().unwrap_or_default()),
+            "plan",
+            crate::util::now_rfc3339(),
+            json!({ "items": items, "explanation": explanation }),
+        );
+        d.turn_id = turn_id;
+        if let Some(tid) = child {
+            d.id = scope_child_id(&d.id, tid);
+            d.parent_id = Some(format!("cx-sa-{tid}"));
+        }
+        self.publish_draft(d);
     }
 
-    fn append_delta_with_parent(
-        &self,
-        eid: &str,
-        kind: &'static str,
-        delta: &str,
-        extra: Value,
-        turn_id: Option<String>,
-        parent_id: Option<String>,
-    ) {
-        let mut log = self.log.lock();
-        let mut data = log
-            .get(eid)
-            .map(|e| e.data.clone())
-            .unwrap_or_else(|| json!({ "text": "" }));
-        let text = format!("{}{delta}", data["text"].as_str().unwrap_or(""));
-        data["text"] = json!(text);
-        if let (Some(d), Some(x)) = (data.as_object_mut(), extra.as_object()) {
-            for (k, v) in x {
-                d.entry(k.clone()).or_insert(v.clone());
-            }
+    fn text_delta(&self, method: &str, p: &Value, child: Option<&str>) {
+        let Some(id) = s(p, "itemId") else {
+            return;
+        };
+        let mut eid = format!("cx-item-{id}");
+        if let Some(tid) = child {
+            eid = scope_child_id(&eid, tid);
         }
-        let mut d = EventDraft::new(eid, kind, crate::util::now_rfc3339(), data);
-        d.streaming = true;
-        d.turn_id = turn_id;
-        d.parent_id = parent_id;
-        super::redact_event(&mut d);
-        log.upsert(d, true);
+        let (kind, mut initial) = match method {
+            "item/agentMessage/delta" => {
+                let st = self.state.lock();
+                (
+                    "assistant_message",
+                    json!({"phase":st.item_phases.get(&eid),"model":st.model}),
+                )
+            }
+            "item/plan/delta" => (
+                "assistant_message",
+                json!({"proposedPlan":true,"model":self.state.lock().model}),
+            ),
+            _ => (
+                "reasoning",
+                json!({"summary":method!="item/reasoning/textDelta"}),
+            ),
+        };
+        let mut log = self.log.lock();
+        let previous = log.get(&eid);
+        if previous.is_some_and(|e| !e.streaming) {
+            return;
+        }
+        let old = previous
+            .and_then(|e| e.data["text"].as_str())
+            .unwrap_or_default();
+        let delta = match method {
+            "item/reasoning/summaryPartAdded" if old.is_empty() => return,
+            "item/reasoning/summaryPartAdded" => "\n\n",
+            _ => match p["delta"].as_str() {
+                Some(t) => t,
+                None => return,
+            },
+        };
+        if let Some(e) = previous {
+            initial = e.data.clone();
+        }
+        initial["text"] = json!(format!("{old}{delta}"));
+        let ts = previous
+            .map(|e| e.ts.clone())
+            .unwrap_or_else(crate::util::now_rfc3339);
+        let mut draft = EventDraft::new(eid, kind, ts, initial);
+        draft.streaming = true;
+        draft.turn_id = s(p, "turnId");
+        draft.parent_id = child.map(|tid| format!("cx-sa-{tid}"));
+        super::redact_event(&mut draft);
+        log.upsert(draft, true);
     }
 
     /// An informational row (warnings, reroutes): redacted.
@@ -2600,6 +2616,9 @@ impl ManagedCodex {
         };
         let mut st = self.state.lock();
         if let Some(m) = s(t, "model") {
+            if st.next_model.as_ref() == Some(&m) {
+                st.next_model = None;
+            }
             st.model = Some(m);
         }
         st.effort = s(t, "effort").or(st.effort.take());
@@ -2632,6 +2651,15 @@ impl ManagedCodex {
             self.update_title(Some(title));
         }
         if let Some(status) = thread.get("status") {
+            if status["type"] == "active" {
+                if let Some(turn) = thread["turns"]
+                    .as_array()
+                    .and_then(|turns| turns.iter().rev().find(|t| t["status"] == "inProgress"))
+                    .and_then(|t| s(t, "id"))
+                {
+                    self.state.lock().turn_id.get_or_insert(turn);
+                }
+            }
             self.on_attached_status(status);
         }
     }
@@ -2689,19 +2717,26 @@ impl ManagedCodex {
     }
 
     fn finish_streams(log: &mut SessionLog, turn_id: Option<&str>, parent_id: Option<&str>) {
-        let Some(turn_id) = turn_id else { return };
         let pending: Vec<_> = log
             .iter()
             .filter(|e| {
-                e.turn_id.as_deref() == Some(turn_id)
+                (turn_id.is_none() || e.turn_id.as_deref() == turn_id)
                     && e.parent_id.as_deref() == parent_id
-                    && e.streaming
+                    && (e.streaming
+                        || (matches!(e.kind.as_str(), "tool_call" | "file_change")
+                            && matches!(e.data["status"].as_str(), Some("pending" | "running"))
+                            && e.data["background"] != true))
             })
             .map(|e| e.id.clone())
             .collect();
         for id in pending {
             log.update(&id, true, |e| {
                 e.streaming = false;
+                if matches!(e.kind.as_str(), "tool_call" | "file_change") {
+                    e.data["status"] = json!("interrupted");
+                } else if e.data["subtype"] == "auto_review" {
+                    e.data["status"] = json!("failed");
+                }
                 if e.data["imageGenerationPending"] == true {
                     e.data = json!({ "text": "Image generation ended without a result." });
                 }
@@ -2823,7 +2858,7 @@ impl ManagedCodex {
         let turn_id = s(&p, "turnId");
         match method {
             "thread/status/changed" => self.on_attached_status(&p["status"]),
-            "thread/closed" if self.remote.is_some() => {
+            "thread/closed" | "thread/deleted" if self.remote.is_some() => {
                 self.on_exit();
             }
             "turn/started" => {
@@ -2833,7 +2868,7 @@ impl ManagedCodex {
                     st.turn_id = tid;
                     st.finished_turn = None;
                     st.turn_usage_base = st.last_total_usage;
-                    st.item_phases.clear();
+                    st.item_phases.retain(|id, _| id.contains('@'));
                 }
                 self.set_status("busy");
                 self.publish_status("running", None);
@@ -2844,18 +2879,22 @@ impl ManagedCodex {
                     .and_then(|t| s(t, "status"))
                     .unwrap_or_default();
                 let completed_turn = p.get("turn").and_then(|t| s(t, "id")).or(turn_id);
-                let active_turn = {
-                    let mut st = self.state.lock();
+                {
+                    let st = self.state.lock();
                     if st.turn_id.is_some()
                         && st.turn_id != completed_turn
                         && st.review_turn != completed_turn
                     {
                         return;
                     }
+                }
+                self.complete_snapshot(&p["turn"], None);
+                let active_turn = {
+                    let mut st = self.state.lock();
                     st.review_turn = None;
                     st.review_report = None;
                     st.finished_turn = completed_turn.clone();
-                    st.item_phases.clear();
+                    st.item_phases.retain(|id, _| id.contains('@'));
                     st.turn_id.take()
                 };
                 self.finish_requests(completed_turn.as_deref(), None);
@@ -2878,7 +2917,12 @@ impl ManagedCodex {
                         let already_emitted = self.log.lock().iter().any(|e| {
                             e.kind == "error"
                                 && e.turn_id == completed_turn
-                                && e.data["message"].as_str() == Some(msg.as_str())
+                                && e.data["message"].as_str().is_some_and(|previous| {
+                                    previous == msg
+                                        || previous
+                                            .strip_prefix(msg)
+                                            .is_some_and(|rest| rest.starts_with('\n'))
+                                })
                         });
                         if !already_emitted {
                             let eid = completed_turn
@@ -2987,39 +3031,14 @@ impl ManagedCodex {
                     }
                 }
             }
-            "item/agentMessage/delta" => {
-                let (Some(item_id), Some(delta)) = (s(&p, "itemId"), s(&p, "delta")) else {
-                    return;
-                };
-                let eid = format!("cx-item-{item_id}");
-                let (model, phase) = {
-                    let st = self.state.lock();
-                    (st.model.clone(), st.item_phases.get(&item_id).cloned())
-                };
-                let mut log = self.log.lock();
-                let mut data = log
-                    .get(&eid)
-                    .map(|e| e.data.clone())
-                    .unwrap_or_else(|| json!({ "text": "" }));
-                let existing = data["text"].as_str().unwrap_or("");
-                data["text"] = json!(format!("{existing}{delta}"));
-                if data.get("model").is_none_or(Value::is_null) {
-                    if let Some(m) = model {
-                        data["model"] = json!(m);
-                    }
-                }
-                if data.get("phase").is_none_or(Value::is_null) {
-                    if let Some(ph) = phase {
-                        data["phase"] = ph;
-                    }
-                }
-                let mut d =
-                    EventDraft::new(eid, "assistant_message", crate::util::now_rfc3339(), data);
-                d.streaming = true;
-                d.turn_id = turn_id;
-                super::redact_event(&mut d);
-                log.upsert(d, true);
+            "item/agentMessage/delta"
+            | "item/plan/delta"
+            | "item/reasoning/summaryTextDelta"
+            | "item/reasoning/textDelta"
+            | "item/reasoning/summaryPartAdded" => {
+                self.text_delta(method, &p, None);
             }
+            "turn/plan/updated" => self.plan_update(&p, None),
             "item/commandExecution/outputDelta"
             | "item/fileChange/outputDelta"
             | "item/mcpToolCall/progress" => {
@@ -3039,26 +3058,6 @@ impl ManagedCodex {
                     draft.turn_id = turn_id.clone();
                     self.publish_draft(draft);
                 }
-            }
-            "turn/plan/updated" => {
-                let items: Vec<Value> = p
-                    .get("plan")
-                    .and_then(|x| x.as_array())
-                    .map(|a| {
-                        a.iter()
-                            .map(|i| json!({ "text": i.get("step"), "status": plan_status(i.get("status")) }))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let explanation = s(&p, "explanation").filter(|e| !e.trim().is_empty());
-                let mut d = EventDraft::new(
-                    format!("plan:{}", turn_id.clone().unwrap_or_default()),
-                    "plan",
-                    crate::util::now_rfc3339(),
-                    json!({ "items": items, "explanation": explanation }),
-                );
-                d.turn_id = turn_id;
-                self.publish_draft(d);
             }
             "thread/tokenUsage/updated" => {
                 let usage = p.get("tokenUsage").cloned().unwrap_or(p.clone());
@@ -3113,59 +3112,6 @@ impl ManagedCodex {
                 );
                 d.turn_id = turn_id;
                 self.publish_draft(d);
-            }
-            "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
-                let (Some(item_id), Some(delta)) = (s(&p, "itemId"), s(&p, "delta")) else {
-                    return;
-                };
-                self.append_delta(
-                    &format!("cx-item-{item_id}"),
-                    "reasoning",
-                    &delta,
-                    json!({ "summary": method.ends_with("summaryTextDelta") }),
-                    turn_id,
-                );
-            }
-            "item/reasoning/summaryPartAdded" => {
-                if let Some(item_id) = s(&p, "itemId") {
-                    let eid = format!("cx-item-{item_id}");
-                    let has_text = self
-                        .log
-                        .lock()
-                        .get(&eid)
-                        .and_then(|e| e.data["text"].as_str().map(|t| !t.is_empty()))
-                        .unwrap_or(false);
-                    if has_text {
-                        self.append_delta(
-                            &eid,
-                            "reasoning",
-                            "\n\n",
-                            json!({ "summary": true }),
-                            turn_id,
-                        );
-                    }
-                }
-            }
-            "item/plan/delta" => {
-                let (Some(item_id), Some(delta)) = (s(&p, "itemId"), s(&p, "delta")) else {
-                    return;
-                };
-                let eid = format!("cx-item-{item_id}");
-                let text = format!(
-                    "{}{delta}",
-                    self.log
-                        .lock()
-                        .get(&eid)
-                        .and_then(|e| e.data["text"].as_str().map(String::from))
-                        .unwrap_or_default()
-                );
-                let item = json!({ "type": "plan", "id": item_id, "text": text });
-                let mut log = self.log.lock();
-                for mut d in self.item_events(&item, turn_id.as_deref(), false, None) {
-                    d.streaming = true;
-                    super::redact_event(&mut d);
-                    log.upsert(d, true);
-                }
             }
             "thread/settings/updated" => self.on_thread_settings(&p),
             // Codex reports "cleared" when a thread without a goal is resumed: nothing to say.
@@ -3355,8 +3301,30 @@ impl ManagedCodex {
     pub(crate) fn on_exit(&self) {
         {
             let mut st = self.state.lock();
+            if st.liveness == Liveness::Ended {
+                return;
+            }
             st.liveness = Liveness::Ended;
+            st.last_active_at_ms = crate::util::now_ms();
             st.status = "completed";
+            st.turn_id = None;
+            st.item_phases.clear();
+        }
+        self.output.lock().clear();
+        {
+            let mut log = self.log.lock();
+            Self::finish_streams(&mut log, None, None);
+            let children: Vec<_> = log
+                .iter()
+                .filter(|e| e.kind == "subagent")
+                .map(|e| e.id.clone())
+                .collect();
+            for id in children {
+                Self::finish_streams(&mut log, None, Some(&id));
+                if log.get(&id).is_some_and(|e| e.data["status"] == "running") {
+                    log.update(&id, true, |e| e.data["status"] = json!("interrupted"));
+                }
+            }
         }
         for (_, tx) in self.replies.lock().drain() {
             let _ = tx.send(Err(json!({ "message": "process exited" })));
@@ -3958,12 +3926,7 @@ impl ManagedCodex {
         if let Some(mut c) = self.child.lock().take() {
             let _ = c.start_kill();
         }
-        let mut st = self.state.lock();
-        if st.liveness == Liveness::Live {
-            st.liveness = Liveness::Ended;
-            st.status = "completed";
-            st.last_active_at_ms = crate::util::now_ms();
-        }
+        self.on_exit();
     }
 }
 
@@ -4448,6 +4411,103 @@ mod title_tests {
 #[cfg(test)]
 mod version_tests {
     #[test]
+    fn snapshots_repair_partial_items_and_child_streams_are_independent() {
+        use super::*;
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let conn = CodexConn::new(tx, "desktop_app", PathBuf::from("."));
+        let log = Arc::new(Mutex::new(SessionLog::new("codex:p", None)));
+        let th = ManagedCodex::attached(
+            "codex:p".into(),
+            conn,
+            "p".into(),
+            PathBuf::from("."),
+            log.clone(),
+        );
+        th.on_notification("turn/started", json!({"turn":{"id":"t"}}));
+        th.on_notification("item/started", json!({"turnId":"t","item":{"type":"agentMessage","id":"same","phase":"commentary","text":""}}));
+        th.on_subagent_notification("c","item/started",json!({"turnId":"ct","item":{"type":"agentMessage","id":"same","phase":"final_answer","text":""}}));
+        th.on_subagent_notification(
+            "c",
+            "item/agentMessage/delta",
+            json!({"turnId":"ct","itemId":"same","delta":"child"}),
+        );
+        th.on_subagent_notification(
+            "c",
+            "item/plan/delta",
+            json!({"turnId":"ct","itemId":"plan","delta":"steps"}),
+        );
+        th.on_subagent_notification(
+            "c",
+            "turn/plan/updated",
+            json!({"turnId":"ct","plan":[{"step":"read","status":"inProgress"}]}),
+        );
+        th.on_notification(
+            "item/agentMessage/delta",
+            json!({"turnId":"t","itemId":"same","delta":"parent"}),
+        );
+        th.on_notification("item/started",json!({"turnId":"t","item":{"id":"shell","type":"commandExecution","command":"echo hi","status":"inProgress"}}));
+        th.on_notification(
+            "item/started",
+            json!({"turnId":"t","item":{"id":"lost","type":"mcpToolCall","status":"inProgress"}}),
+        );
+        th.on_notification("turn/completed",json!({"turn":{"id":"t","status":"interrupted","items":[
+            {"id":"same","type":"agentMessage","text":"parent done"},
+            {"id":"shell","type":"commandExecution","command":"echo hi","exitCode":2,"aggregatedOutput":"failed"},
+            {"id":"dynamic","type":"dynamicToolCall","success":false,"contentItems":[{"text":"oops"}]}
+        ]}}));
+        th.on_notification(
+            "item/agentMessage/delta",
+            json!({"turnId":"t","itemId":"same","delta":"late"}),
+        );
+        {
+            let log = log.lock();
+            let parent = log.get("cx-item-same").unwrap();
+            assert_eq!(parent.data["phase"], "commentary");
+            assert_eq!(parent.data["text"], "parent done");
+            assert!(!parent.streaming);
+            assert_eq!(log.get("cx-item-shell").unwrap().data["status"], "failed");
+            assert_eq!(
+                log.get("cx-item-lost").unwrap().data["status"],
+                "interrupted"
+            );
+            assert_eq!(log.get("res:dynamic").unwrap().data["isError"], true);
+            assert_eq!(
+                log.get("cx-item-same@c").unwrap().data["phase"],
+                "final_answer"
+            );
+            assert_eq!(
+                log.get("plan:ct@c").unwrap().data["items"][0]["status"],
+                "in_progress"
+            );
+            assert!(log.get("cx-item-plan@c").unwrap().streaming);
+        }
+        th.on_subagent_notification(
+            "c",
+            "turn/completed",
+            json!({"turn":{"id":"ct","status":"completed"}}),
+        );
+        assert!(log.lock().iter().all(|e| !e.streaming));
+        th.on_thread_metadata(
+            &json!({"status":{"type":"active"},"turns":[{"id":"current","status":"inProgress"}]}),
+        );
+        assert_eq!(th.state.lock().turn_id.as_deref(), Some("current"));
+        th.on_notification("item/started",json!({"turnId":"current","item":{"type":"commandExecution","id":"live","command":"echo hello"}}));
+        th.on_notification("thread/closed", json!({}));
+        assert_eq!(
+            log.lock().get("cx-item-live").unwrap().data["status"],
+            "interrupted"
+        );
+        let conn = th.remote.as_ref().unwrap();
+        conn.threads.lock().insert("p".into(), th.clone());
+        let restarted = json!({"method":"thread/started","params":{"thread":{"id":"p"}}});
+        assert_eq!(
+            conn.discover(&json!({"t":"out","line":restarted.to_string()})),
+            vec![("p".to_string(), None)]
+        );
+        conn.threads.lock().clear();
+    }
+
+    #[test]
     fn inline_review_completes_under_the_public_review_turn_id() {
         use super::*;
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
@@ -4577,6 +4637,24 @@ mod version_tests {
             }))
         };
         assert!(conn.discover(&changed("title")).is_empty());
+        for method in [
+            "thread/readState/changed",
+            "thread/queue/changed",
+            "thread/goal/updated",
+            "thread/deleted",
+            "thread/archived",
+        ] {
+            assert!(conn
+                .discover(&frame(
+                    json!({"method":method,"params":{"threadId":"sidebar"}})
+                ))
+                .is_empty());
+        }
+        assert!(conn
+            .discover(&frame(
+                json!({"id":2,"result":{"thread":{"id":"history","status":{"type":"notLoaded"}}}})
+            ))
+            .is_empty());
         assert!(conn
             .discover(&frame(json!({
                 "method":"thread/started",

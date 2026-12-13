@@ -162,12 +162,160 @@ pub(crate) fn cleared_goal_event(ts: &str) -> EventDraft {
     )
 }
 
+fn web_search_data(item: &Value, id: &str, done: bool) -> Value {
+    let string = |v: &Value, key: &str| v[key].as_str().map(str::to_owned);
+    let action = item.get("action");
+    let title = string(item, "query")
+        .filter(|q| !q.trim().is_empty())
+        .or_else(|| {
+            action
+                .and_then(|a| string(a, "query"))
+                .filter(|q| !q.trim().is_empty())
+        })
+        .or_else(|| {
+            action?
+                .get("queries")?
+                .as_array()?
+                .iter()
+                .filter_map(Value::as_str)
+                .find(|q| !q.trim().is_empty())
+                .map(str::to_owned)
+        })
+        .or_else(|| {
+            action
+                .and_then(|a| string(a, "url"))
+                .filter(|u| !u.trim().is_empty())
+        })
+        .or_else(|| {
+            action
+                .and_then(|a| string(a, "pattern"))
+                .filter(|p| !p.trim().is_empty())
+        })
+        .unwrap_or_else(|| "Web search".into());
+    let mut input = serde_json::Map::new();
+    if let Some(q) = string(item, "query").filter(|q| !q.trim().is_empty()) {
+        input.insert("query".into(), json!(q));
+    }
+    if let Some(a) = action.filter(|v| !v.is_null()) {
+        input.insert("action".into(), a.clone());
+    }
+    json!({
+        "callId": id, "name": "web_search", "title": title,
+        "category": "web", "input": Value::Object(input),
+        "status": tool_status(item, done),
+    })
+}
+
+/// Web results are opaque extension objects. Project only public link fields
+/// into the phone's existing list-of-links renderer.
+fn web_result(item: &Value, id: &str, ts: &str) -> Option<EventDraft> {
+    let mut seen = std::collections::HashSet::new();
+    let mut links = Vec::new();
+    for row in item["results"].as_array()? {
+        let Some(url) = row["url"].as_str() else {
+            continue;
+        };
+        let Ok(uri) = url.parse::<http::Uri>() else {
+            continue;
+        };
+        if !matches!(uri.scheme_str(), Some("http" | "https"))
+            || uri.host().is_none()
+            || uri.authority()?.as_str().contains('@')
+            || uri.query().is_some_and(|q| {
+                q.split('&').any(|kv| {
+                    let key = kv
+                        .split('=')
+                        .next()
+                        .unwrap_or_default()
+                        .to_ascii_lowercase();
+                    crate::redact::is_sensitive_key(&key)
+                        || matches!(key.as_str(), "sig" | "signature" | "key" | "code")
+                })
+            })
+            || crate::redact::redact_text(url) != url
+            || !seen.insert(url)
+        {
+            continue;
+        }
+        let title = row["title"].as_str().map(crate::redact::redact_text);
+        links.push(json!({"title":title,"url":url}));
+        if links.len() == 30 {
+            break;
+        }
+    }
+    if links.is_empty() {
+        return None;
+    }
+    Some(tool_result(
+        format!("res:{id}"),
+        id,
+        ts,
+        &Value::Array(links).to_string(),
+        false,
+    ))
+}
+
+/// Only transcript text belongs in tool output. Responses API arrays can also hold
+/// screenshots, audio and opaque metadata, even for an ordinary shell invocation.
+fn output_text(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        Value::Array(parts) => parts
+            .iter()
+            .filter_map(|part| part.as_str().or_else(|| part["text"].as_str()))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Value::Object(_) if value.get("content").is_some() => output_text(&value["content"]),
+        Value::Object(_) if value.get("text").is_some() => output_text(&value["text"]),
+        Value::Null => String::new(),
+        _ => value.to_string(),
+    }
+}
+
+fn dynamic_events(item: &Value, id: &str, ts: &str, done: bool) -> Vec<EventDraft> {
+    let tool = item["tool"].as_str().unwrap_or_default();
+    let name = item["namespace"]
+        .as_str()
+        .filter(|ns| !ns.is_empty())
+        .map_or_else(|| tool.to_owned(), |ns| format!("{ns}.{tool}"));
+    let status = tool_status(item, done);
+    let mut out = vec![EventDraft::new(
+        format!("cx-item-{id}"),
+        "tool_call",
+        ts,
+        json!({
+            "callId": id, "name": name, "title": tool, "category": "other",
+            "input": item.get("arguments"), "status": status,
+        }),
+    )];
+    if done {
+        let content = item.get("contentItems").unwrap_or(&item["content_items"]);
+        out.push(tool_result(
+            format!("res:{id}"),
+            id,
+            ts,
+            &output_text(content),
+            status == "failed",
+        ));
+    }
+    out
+}
+
 fn tool_status(item: &Value, done: bool) -> &'static str {
     match item.get("status").and_then(Value::as_str) {
+        Some("declined" | "denied") => "denied",
+        Some("interrupted" | "cancelled" | "canceled") => "interrupted",
+        _ if item["success"] == false
+            || item
+                .get("exitCode")
+                .or_else(|| item.get("exit_code"))
+                .and_then(Value::as_i64)
+                .is_some_and(|code| code != 0) =>
+        {
+            "failed"
+        }
         Some("completed") => "completed",
         Some("failed") => "failed",
-        Some("declined" | "denied") => "denied",
-        Some("interrupted") => "interrupted",
         _ if done => "completed",
         _ => "running",
     }
@@ -205,7 +353,20 @@ fn redact_output(text: &str) -> String {
 }
 
 fn redact_event(draft: &mut EventDraft) {
-    for field in ["text", "title", "message", "detail", "command", "diff"] {
+    for field in [
+        "text",
+        "title",
+        "message",
+        "detail",
+        "command",
+        "diff",
+        "explanation",
+        "path",
+        "oldPath",
+        "result",
+        "description",
+        "summary",
+    ] {
         if let Some(text) = draft.data[field].as_str() {
             let text = if field == "text" && draft.kind == "assistant_message" && !draft.streaming {
                 strip_memory_citation(text)
@@ -215,7 +376,7 @@ fn redact_event(draft: &mut EventDraft) {
             draft.data[field] = json!(crate::redact::redact_text(text));
         }
     }
-    for field in ["input", "goal", "questions"] {
+    for field in ["input", "goal", "questions", "items", "files"] {
         if let Some(value) = draft.data.get_mut(field) {
             crate::redact::redact_json(value);
         }
@@ -268,6 +429,7 @@ fn file_change_events(
         change
             .pointer("/kind/move_path")
             .and_then(Value::as_str)
+            .or_else(|| change.pointer("/kind/movePath").and_then(Value::as_str))
             .or_else(|| change["movePath"].as_str())
             .filter(|p| !p.is_empty())
             .map(str::to_string)

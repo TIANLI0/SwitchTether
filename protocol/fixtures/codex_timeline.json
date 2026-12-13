@@ -42,5 +42,46 @@
       "text": "Renamed the file.",
       "phase": "final_answer"
     }
+  },
+  {
+    "id": "cx-a-ask",
+    "seq": 4,
+    "sessionId": "codex:demo",
+    "turnId": "turn-demo",
+    "ts": "2026-12-03T10:00:03Z",
+    "kind": "assistant_message",
+    "data": {
+      "text": "Which file?\n- A\n- B",
+      "phase": "final_answer",
+      "questions": [{ "title": "Which file?", "options": ["A", "B"] }]
+    }
+  },
+  {
+    "id": "cx-w-search",
+    "seq": 5,
+    "sessionId": "codex:demo",
+    "turnId": "turn-demo",
+    "ts": "2026-12-03T10:00:04Z",
+    "kind": "tool_call",
+    "data": {
+      "name": "web_search",
+      "callId": "search",
+      "category": "web",
+      "title": "Example",
+      "status": "completed"
+    }
+  },
+  {
+    "id": "res:search",
+    "seq": 6,
+    "sessionId": "codex:demo",
+    "turnId": "turn-demo",
+    "ts": "2026-12-03T10:00:04Z",
+    "kind": "tool_result",
+    "data": {
+      "callId": "search",
+      "text": "[{\"title\":\"Example\",\"url\":\"https://example.com/docs\"}]",
+      "isError": false
+    }
   }
 ]

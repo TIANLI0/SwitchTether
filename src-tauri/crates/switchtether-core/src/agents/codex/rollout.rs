@@ -59,6 +59,12 @@ pub struct CodexParser {
     classified: HashMap<String, Classified>,
     /// Raw outputs already represented by a structured item, and idle `sleep` calls.
     hidden_calls: std::collections::HashSet<String>,
+    // In code mode a single exec/wait wrapper can produce many independent UI items.
+    // Delay its raw representation until we know there were no displayable steps.
+    wrappers: Vec<(String, bool)>,
+    compacted_pending: bool,
+    /// Model-facing copies omit UI fields (e.g. async questions).
+    last_ui_answer: Option<String>,
     last_user: Option<UserMessage>,
     native_usage: Option<String>,
     has_goal: bool,
@@ -187,6 +193,27 @@ pub(crate) fn strip_ide_context(text: &str) -> String {
 
 /// The text to show for a user message, or `None` when it is injected context.
 pub(crate) fn user_display_text(text: &str) -> Option<String> {
+    if let Some(raw) = text
+        .trim()
+        .strip_prefix("<send_user_message_question_reply>")
+        .and_then(|v| v.strip_suffix("</send_user_message_question_reply>"))
+    {
+        // Desktop stores an asynchronous reply as an envelope in both representations.
+        // Keep only the answer the user submitted. Other injected records stay hidden.
+        let replies: Vec<Value> = serde_json::from_str(raw).ok()?;
+        let mut answers = Vec::new();
+        for reply in replies {
+            let id: Value = serde_json::from_str(reply["questionItemId"].as_str()?).ok()?;
+            if id[0] != "request_user_input_async" || reply["isSecret"] == true {
+                return None;
+            }
+            let answer = reply["answer"].as_str()?.trim();
+            if !answer.is_empty() {
+                answers.push(answer.to_owned());
+            }
+        }
+        return (!answers.is_empty()).then(|| answers.join("\n"));
+    }
     if is_injected_context(text) {
         return None;
     }
@@ -273,47 +300,48 @@ impl CodexParser {
             }
             self.last_ts = Some(ts.clone());
         }
-        let payload = rec.get("payload").cloned().unwrap_or(Value::Null);
+        let payload = rec.get("payload").unwrap_or(&Value::Null);
         let ty = rec.get("type").and_then(|t| t.as_str());
         if self.inherited && ty != Some("session_meta") {
-            if self.is_own_start(ty, &payload) {
+            if self.is_own_start(ty, payload) {
                 self.inherited = false;
             }
             return vec![];
         }
         let mut out = match ty {
             Some("session_meta") => {
-                let meta = payload.get("meta").cloned().unwrap_or(payload.clone());
-                let id = s(&meta, "id");
+                let meta = payload.get("meta").unwrap_or(payload);
+                let id = s(meta, "id");
                 // A forked child's rollout repeats the parent's `session_meta` after its own.
                 if self.meta_seen && id.is_some() && id != self.thread_id {
                     return vec![];
                 }
                 self.thread_id = id.or(self.thread_id.take());
-                self.cwd = s(&meta, "cwd").or(self.cwd.take());
-                self.originator = s(&meta, "originator").or(self.originator.take());
-                self.cli_version = s(&meta, "cli_version").or(self.cli_version.take());
+                self.cwd = s(meta, "cwd").or(self.cwd.take());
+                self.originator = s(meta, "originator").or(self.originator.take());
+                self.cli_version = s(meta, "cli_version").or(self.cli_version.take());
                 if let Some(g) = payload.get("git").or(meta.get("git")) {
                     self.git_branch = s(g, "branch").or(self.git_branch.take());
                 }
                 if !self.meta_seen {
                     let spawn = meta.pointer("/source/subagent/thread_spawn");
                     self.own_path =
-                        s(&meta, "agent_path").or_else(|| spawn.and_then(|t| s(t, "agent_path")));
-                    self.inherited = spawn.is_some() && s(&meta, "forked_from_id").is_some();
+                        s(meta, "agent_path").or_else(|| spawn.and_then(|t| s(t, "agent_path")));
+                    self.inherited = spawn.is_some() && s(meta, "forked_from_id").is_some();
                 }
                 self.meta_seen = true;
                 vec![]
             }
             Some("turn_context") => {
-                self.model = s(&payload, "model").or(self.model.take());
-                self.cwd = s(&payload, "cwd").or(self.cwd.take());
+                self.model = s(payload, "model").or(self.model.take());
+                self.cwd = s(payload, "cwd").or(self.cwd.take());
                 vec![]
             }
-            Some("response_item") => self.response_item(&payload, &ts),
-            Some("event_msg") => self.event_msg(&payload, &ts),
-            Some("token_usage_record") => self.record_usage(&payload, &ts),
+            Some("response_item") => self.response_item(payload, &ts),
+            Some("event_msg") => self.event_msg(payload, &ts),
+            Some("token_usage_record") => self.record_usage(payload, &ts),
             Some("compacted") => {
+                self.compacted_pending = true;
                 let id = self.next_id("cx-compact-");
                 vec![EventDraft::new(
                     id,
@@ -604,19 +632,25 @@ impl CodexParser {
 
     fn assistant_message(&mut self, item: &Value, ts: &str) -> Vec<EventDraft> {
         self.last_user = None;
-        let text = message_text(item.get("content").unwrap_or(&Value::Null));
-        if text.trim().is_empty() {
+        let text = item
+            .get("content")
+            .map(message_text)
+            .or_else(|| s(item, "text"))
+            .unwrap_or_default();
+        let questions = item
+            .get("questions")
+            .filter(|q| q.as_array().is_some_and(|a| !a.is_empty()));
+        if text.trim().is_empty() && questions.is_none() {
             return vec![];
+        }
+        let mut data = json!({ "text": text, "model": self.model, "phase": item.get("phase") });
+        if let Some(q) = questions {
+            data["questions"] = q.clone();
         }
         let id = s(item, "id")
             .map(|id| format!("cx-a-{id}"))
             .unwrap_or_else(|| self.next_id("cx-a-"));
-        vec![EventDraft::new(
-            id,
-            "assistant_message",
-            ts,
-            json!({ "text": text, "model": self.model, "phase": item.get("phase") }),
-        )]
+        vec![EventDraft::new(id, "assistant_message", ts, data)]
     }
 
     fn response_item(&mut self, p: &Value, ts: &str) -> Vec<EventDraft> {
@@ -636,6 +670,12 @@ impl CodexParser {
                         return vec![super::cleared_goal_event(ts)];
                     }
                     return self.user_message(text, images, count, UserRecord::Response, ts);
+                }
+                Some("assistant")
+                    if self.last_ui_answer.is_some() && s(p, "id") == self.last_ui_answer =>
+                {
+                    self.last_ui_answer = None;
+                    vec![]
                 }
                 Some("assistant") => self.assistant_message(p, ts),
                 _ => vec![],
@@ -659,7 +699,9 @@ impl CodexParser {
                 if text.trim().is_empty() {
                     return vec![];
                 }
-                let id = self.next_id("cx-r-");
+                let id = s(p, "id")
+                    .map(|v| format!("cx-r-{v}"))
+                    .unwrap_or_else(|| self.next_id("cx-r-"));
                 vec![EventDraft::new(
                     id,
                     "reasoning",
@@ -713,6 +755,11 @@ impl CodexParser {
             self.hidden_calls.insert(call_id);
             return vec![];
         }
+        let wrapper = self.turn_from_log
+            && matches!(
+                name.as_str(),
+                "exec" | "wait" | "request_user_input_async" | "send_message_to_user_async"
+            );
         let mut out = Vec::new();
         let mut input = input;
         let image_view = name == "view_image";
@@ -744,12 +791,18 @@ impl CodexParser {
             }
             c.apply(&mut data);
             self.classified.insert(call_id.clone(), c);
-            self.open_shell.push(call_id.clone());
+            if !wrapper {
+                self.open_shell.push(call_id.clone());
+            }
         }
         self.calls.insert(
             call_id.clone(),
             (event_id.clone(), data.clone(), ts.to_string()),
         );
+        if wrapper {
+            self.wrappers.push((call_id, false));
+            return out;
+        }
         out.push(EventDraft::new(event_id, "tool_call", ts, data));
 
         if name == "spawn_agent" {
@@ -800,7 +853,7 @@ impl CodexParser {
                 let (a, d) = diff_stats(&diff);
                 let (dp, trunc) = preview(&diff, 256 * 1024);
                 out.push(EventDraft::new(
-                    format!("cx-fc-{call_id}-{i}"),
+                    format!("fc:{call_id}:{i}"),
                     "file_change",
                     ts,
                     json!({
@@ -877,11 +930,26 @@ impl CodexParser {
             _ => vec![],
         };
         let classified = commands::classify_argv(
-            item.get("parsed_cmd"),
+            item.get("parsed_cmd")
+                .or_else(|| item.get("commandActions")),
             &argv,
             cwd.as_deref().or(self.cwd.as_deref()),
         );
-        if let Some(call_id) = self.open_shell.last() {
+        // In old logs a parse-only hint has no status or exit code and refines the
+        // last raw call. A completed execution has its own output and identity.
+        let native_id = s(item, "id");
+        let hint = item.get("status").is_none()
+            && item.get("exit_code").is_none()
+            && item.get("aggregated_output").is_none();
+        let parent = native_id
+            .as_ref()
+            .filter(|id| self.open_shell.contains(id))
+            .or_else(|| {
+                self.open_shell
+                    .last()
+                    .filter(|_| self.wrappers.is_empty() && (hint || self.open_shell.len() == 1))
+            });
+        if let Some(call_id) = parent.filter(|_| hint) {
             let (Some(m), Some((eid, data, cts)), Some(c)) = (
                 self.classified.get_mut(call_id),
                 self.calls.get_mut(call_id),
@@ -903,9 +971,15 @@ impl CodexParser {
             )];
         }
 
-        let Some(id) = s(item, "id") else {
+        let Some(id) = parent.cloned().or(native_id) else {
             return vec![];
         };
+        let original = self.calls.remove(&id);
+        if original.is_some() {
+            self.open_shell.retain(|key| key != &id);
+            self.classified.remove(&id);
+            self.hidden_calls.insert(id.clone());
+        }
         let command = commands::argv_to_script(&argv);
         let status = super::tool_status(item, true);
         let mut data = json!({
@@ -920,12 +994,19 @@ impl CodexParser {
             format!("cx-res-{id}"),
             &id,
             ts,
-            &s(item, "aggregated_output").unwrap_or_default(),
+            &s(item, "aggregated_output")
+                .or_else(|| s(item, "aggregatedOutput"))
+                .unwrap_or_default(),
             status == "failed",
         );
-        result.data["exitCode"] = item["exit_code"].clone();
+        result.data["exitCode"] = item.get("exit_code").unwrap_or(&item["exitCode"]).clone();
         vec![
-            EventDraft::new(format!("cx-tc-{id}"), "tool_call", ts, data),
+            EventDraft::new(
+                format!("cx-tc-{id}"),
+                "tool_call",
+                original.as_ref().map_or(ts, |v| &v.2),
+                data,
+            ),
             result,
         ]
     }
@@ -937,9 +1018,15 @@ impl CodexParser {
         if self.hidden_calls.remove(&call_id) {
             return vec![];
         }
-        let raw = p.get("output").cloned().unwrap_or(Value::Null);
+        if let Some(pos) = self.wrappers.iter().position(|(id, _)| id == &call_id) {
+            if self.wrappers.remove(pos).1 {
+                self.calls.remove(&call_id);
+                return vec![];
+            }
+        }
+        let raw = p.get("output").unwrap_or(&Value::Null);
         // Shell outputs are often a JSON string {output, metadata:{exit_code}}.
-        let (text, exit_code, success) = match &raw {
+        let (text, exit_code, success) = match raw {
             Value::String(st) => match serde_json::from_str::<Value>(st) {
                 Ok(v) if v.get("output").is_some() => (
                     s(&v, "output").unwrap_or_default(),
@@ -951,11 +1038,11 @@ impl CodexParser {
                 _ => (st.clone(), None, None),
             },
             Value::Object(_) => (
-                s(&raw, "content").unwrap_or_else(|| raw.to_string()),
+                super::output_text(raw),
                 None,
                 raw.get("success").and_then(|b| b.as_bool()),
             ),
-            other => (other.to_string(), None, None),
+            other => (super::output_text(other), None, None),
         };
         let is_error = success == Some(false) || exit_code.is_some_and(|c| c != 0);
         let image_view = self
@@ -965,7 +1052,7 @@ impl CodexParser {
         let mut out = Vec::new();
         if let Some((eid, mut data, cts)) = self.calls.remove(&call_id) {
             data["status"] = json!(if is_error { "failed" } else { "completed" });
-            let result = match &raw {
+            let result = match raw {
                 Value::String(text) => serde_json::from_str::<Value>(text).unwrap_or(Value::Null),
                 other => other.clone(),
             };
@@ -1052,22 +1139,15 @@ impl CodexParser {
     }
 
     fn web_search(&mut self, item: &Value, ts: &str) -> Vec<EventDraft> {
-        let id = s(item, "id")
-            .map(|id| format!("cx-w-{id}"))
-            .unwrap_or_else(|| self.next_id("cx-w-"));
-        let query = s(item, "query")
-            .or_else(|| s(&item["action"], "query"))
-            .unwrap_or_else(|| "Web search".into());
-        vec![EventDraft::new(
-            &id,
+        let call = s(item, "id").unwrap_or_else(|| self.next_id("search-"));
+        let mut out = vec![EventDraft::new(
+            format!("cx-w-{call}"),
             "tool_call",
             ts,
-            json!({
-                "callId": id, "name": "web_search", "title": query, "category": "web",
-                "input": { "action": item.get("action") },
-                "status": super::tool_status(item, true),
-            }),
-        )]
+            super::web_search_data(item, &call, true),
+        )];
+        out.extend(super::web_result(item, &call, ts));
+        out
     }
 
     fn record_usage(&mut self, p: &Value, ts: &str) -> Vec<EventDraft> {
@@ -1096,6 +1176,7 @@ impl CodexParser {
             json!({
                 "inputTokens": usage.get("input_tokens"),
                 "outputTokens": usage.get("output_tokens"),
+                "reasoningOutputTokens": usage.get("reasoning_output_tokens"),
                 "cacheReadTokens": usage.get("cached_input_tokens"),
                 "cacheWriteTokens": usage.get("cache_write_input_tokens"),
                 "totalTokens": total,
@@ -1111,7 +1192,55 @@ impl CodexParser {
                 let (text, images, count) = super::user_content(&item["content"]);
                 self.user_message(text, images, count, UserRecord::Item, ts)
             }
-            Some("AgentMessage" | "agentMessage") => self.assistant_message(item, ts),
+            Some("AgentMessage" | "agentMessage") => {
+                let drafts = self.assistant_message(item, ts);
+                self.last_ui_answer = if drafts.is_empty() {
+                    None
+                } else {
+                    s(item, "id")
+                };
+                drafts
+            }
+            Some("Reasoning" | "reasoning") => {
+                let text = super::output_text(item.get("summary_text").unwrap_or(&item["summary"]));
+                if text.trim().is_empty() {
+                    return vec![];
+                }
+                let id = s(item, "id")
+                    .map(|v| format!("cx-r-{v}"))
+                    .unwrap_or_else(|| self.next_id("cx-r-"));
+                vec![EventDraft::new(
+                    id,
+                    "reasoning",
+                    ts,
+                    json!({"text":text,"summary":true}),
+                )]
+            }
+            Some("DynamicToolCall" | "dynamicToolCall") => {
+                let Some(id) = s(item, "id") else {
+                    return vec![];
+                };
+                let mut drafts = super::dynamic_events(item, &id, ts, true);
+                if let Some((eid, _, started)) = self.calls.remove(&id) {
+                    drafts[0].id = eid;
+                    drafts[0].ts = started;
+                    self.hidden_calls.insert(id);
+                }
+                drafts
+            }
+            Some("HookPrompt" | "hookPrompt") => {
+                let text = super::output_text(&item["fragments"]);
+                if text.trim().is_empty() {
+                    return vec![];
+                }
+                let id = s(item, "id").unwrap_or_else(|| self.next_id("hook-"));
+                vec![EventDraft::new(
+                    format!("cx-item-{id}"),
+                    "system",
+                    ts,
+                    json!({"subtype":"hook","text":text}),
+                )]
+            }
             Some("CommandExecution" | "commandExecution") => self.command_execution(item, ts),
             Some("SubAgentActivity" | "subAgentActivity") => self.subagent_activity(item, ts),
             Some("WebSearch" | "webSearch") => self.web_search(item, ts),
@@ -1169,6 +1298,9 @@ impl CodexParser {
                 }
             }
             Some("ContextCompaction" | "contextCompaction") => {
+                if std::mem::take(&mut self.compacted_pending) {
+                    return vec![];
+                }
                 let id = s(item, "id").unwrap_or_else(|| self.next_id("cx-compact-"));
                 vec![EventDraft::new(
                     format!("cx-item-{id}"),
@@ -1219,13 +1351,6 @@ impl CodexParser {
         let Some(id) = s(item, "id") else {
             return vec![];
         };
-        if self
-            .calls
-            .get(&id)
-            .is_some_and(|(_, data, _)| data["name"] == "apply_patch")
-        {
-            return vec![];
-        }
         let changes: Vec<Value> = if let Some(changes) =
             item.get("changes").and_then(Value::as_object)
         {
@@ -1248,13 +1373,33 @@ impl CodexParser {
         if changes.is_empty() {
             return vec![];
         }
+        let original = self.calls.remove(&id);
+        if original.is_some() {
+            self.hidden_calls.insert(id.clone());
+        }
+        let status = super::tool_status(item, true);
         let mut out = super::file_change_events(
             format!("cx-tc-{id}"),
             &id,
-            ts,
+            original.as_ref().map_or(ts, |v| &v.2),
             &changes,
-            super::tool_status(item, true),
+            status,
         );
+        let text = ["stdout", "stderr"]
+            .into_iter()
+            .filter_map(|key| item[key].as_str())
+            .filter(|text| !text.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+        if !text.is_empty() {
+            out.push(super::tool_result(
+                format!("cx-res-{id}"),
+                &id,
+                ts,
+                &text,
+                status == "failed",
+            ));
+        }
         if let Some((parent, _, _)) = self.open_shell.last().and_then(|call| self.calls.get(call)) {
             if let Some(call) = out.first_mut() {
                 call.parent_id = Some(parent.clone());
@@ -1263,8 +1408,36 @@ impl CodexParser {
         out
     }
 
+    fn finish_calls(&mut self) -> Vec<EventDraft> {
+        self.classified.clear();
+        self.open_shell.clear();
+        self.hidden_calls.clear();
+        for (id, represented) in self.wrappers.drain(..) {
+            if represented {
+                self.calls.remove(&id);
+            }
+        }
+        let mut drafts: Vec<_> = self
+            .calls
+            .drain()
+            .map(|(_, (id, mut data, ts))| {
+                data["status"] = json!("interrupted");
+                EventDraft::new(id, "tool_call", ts, data)
+            })
+            .collect();
+        drafts.sort_by(|a, b| a.ts.cmp(&b.ts).then(a.id.cmp(&b.id)));
+        drafts
+    }
+
     fn event_msg(&mut self, p: &Value, ts: &str) -> Vec<EventDraft> {
         match p.get("type").and_then(|t| t.as_str()) {
+            Some("thread_settings_applied") => {
+                if let Some(settings) = p.get("thread_settings") {
+                    self.model = s(settings, "model").or(self.model.take());
+                    self.cwd = s(settings, "cwd").or(self.cwd.take());
+                }
+                vec![]
+            }
             Some("thread_goal_updated") => {
                 if let Some(draft) = super::goal_event(&p["goal"], ts) {
                     self.has_goal = true;
@@ -1302,6 +1475,8 @@ impl CodexParser {
                 )]
             }
             Some("task_started" | "turn_started") => {
+                self.compacted_pending = false;
+                self.last_ui_answer = None;
                 self.current_turn = s(p, "turn_id");
                 self.turn_from_log = self.current_turn.is_some();
                 self.last_user = None;
@@ -1310,7 +1485,7 @@ impl CodexParser {
             Some("task_complete" | "turn_completed") => {
                 self.last_user = None;
                 self.turn_from_log = false;
-                vec![]
+                self.finish_calls()
             }
             Some("image_generation_end") => self.generated_image(p, ts),
             Some("item_completed") => {
@@ -1324,7 +1499,24 @@ impl CodexParser {
                         self.turn_from_log = true;
                     }
                 }
-                let mut out = self.completed_item(&p["item"], ts);
+                let item = &p["item"];
+                let mut out = self.completed_item(item, ts);
+                if !out.is_empty() {
+                    let matching = self
+                        .wrappers
+                        .iter()
+                        .position(|(id, _)| item["id"] == id.as_str());
+                    let step = out.iter().any(|d| {
+                        d.kind == "tool_call"
+                            || d.kind == "file_change"
+                            || d.data.get("imageItems").is_some()
+                    });
+                    let index =
+                        matching.or_else(|| (step && self.wrappers.len() == 1).then_some(0));
+                    if let Some(i) = index {
+                        self.wrappers[i].1 = true;
+                    }
+                }
                 for d in &mut out {
                     if d.turn_id.is_none() {
                         d.turn_id = s(p, "turn_id");
@@ -1375,12 +1567,16 @@ impl CodexParser {
             }
             Some("turn_aborted") => {
                 let id = self.next_id("cx-abort-");
-                vec![EventDraft::new(
+                self.last_user = None;
+                self.turn_from_log = false;
+                let mut out = self.finish_calls();
+                out.push(EventDraft::new(
                     id,
                     "status",
                     ts,
                     json!({ "state": "interrupted", "detail": s(p, "reason") }),
-                )]
+                ));
+                out
             }
             Some("error") => {
                 let id = self.next_id("cx-err-");
@@ -1468,7 +1664,19 @@ mod tests {
         let user = project(json!({"type":"UserMessage","id":"u","content":[{"type":"local_image","path":"/workspace/example.png"}]})).remove(0);
         let change = project(json!({"type":"FileChange","id":"patch","status":"completed","changes":{"/workspace/readme.md":{"type":"update","unified_diff":"","move_path":"/workspace/example.md"}}})).remove(1);
         let answer = project(json!({"type":"AgentMessage","id":"answer","phase":"final_answer","content":[{"type":"Text","text":"Renamed the file."}]})).remove(0);
-        for (parsed, expected) in [user, change, answer].iter().zip(expected) {
+        let question = project(json!({"type":"AgentMessage","id":"ask","phase":"final_answer","content":[{"type":"Text","text":"Which file?\n- A\n- B"}],"questions":[{"title":"Which file?","options":["A","B"]}]})).remove(0);
+        let search = project(
+            json!({"type":"Extension","kind":"web.search","id":"search","action":{"queries":["Example"]},"results":[
+                {"title":"Example","url":"https://example.com/docs","snippet":"private"},
+                {"url":"https://example.com/docs"},{"url":"file:///private"},{"url":"https://example.com/?token=private"}
+            ]}),
+        );
+        let rows: Vec<_> = [user, change, answer, question]
+            .into_iter()
+            .chain(search)
+            .collect();
+        assert_eq!(rows.len(), expected.len());
+        for (parsed, expected) in rows.iter().zip(expected) {
             assert_eq!(parsed.id, expected.id);
             assert_eq!(parsed.kind, expected.kind);
             assert_eq!(parsed.turn_id, expected.turn_id);
@@ -1930,6 +2138,75 @@ mod tests {
     /// Rollout shell calls that only read files are `read` steps with openable files, like
     /// Claude Code's Read; a code-mode `exec` shows the commands it runs and takes Codex's
     /// `CommandExecution` parse; an `apply_patch` names its files.
+    #[test]
+    fn code_mode_keeps_individual_steps_and_skips_only_represented_wrappers() {
+        let mut p = CodexParser::new();
+        let mut log = crate::agents::store::SessionLog::new("codex:demo", None);
+        let ui = |item: Value| json!({"type":"event_msg","payload":{"type":"item_completed","turn_id":"t","item":item}});
+        let wrap = |id: &str| json!({"type":"response_item","payload":{"type":"custom_tool_call","name":"exec","input":"script","call_id":id}});
+        let output = |id: &str| json!({"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":id,"output":[{"type":"input_text","text":"plain text"},{"type":"input_image","image_url":"data:image/png;base64,HIDDEN"}]}});
+        for r in [
+            json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"t"}}),
+            wrap("x"),
+            ui(
+                json!({"type":"CommandExecution","command":["echo","one"],"id":"first","status":"completed","exit_code":0,"aggregated_output":"one"}),
+            ),
+            ui(
+                json!({"type":"CommandExecution","command":["echo","two"],"id":"second","status":"failed","exit_code":2,"aggregated_output":"two"}),
+            ),
+            output("x"),
+            wrap("fallback"),
+            output("fallback"),
+            json!({"type":"compacted","payload":{}}),
+            ui(json!({"type":"ContextCompaction","id":"c"})),
+            ui(json!({"type":"Reasoning","id":"r","summary_text":["Summary"]})),
+            json!({"type":"response_item","payload":{"type":"reasoning","id":"r","summary":[{"text":"Summary"}]}}),
+            json!({"type":"response_item","payload":{"type":"function_call","name":"request_user_input_async","arguments":"{}","call_id":"q"}}),
+            ui(
+                json!({"type":"AgentMessage","id":"q","content":[{"text":"Choice?"}],"questions":[{"title":"Choice?"}]}),
+            ),
+            json!({"type":"response_item","payload":{"type":"message","role":"assistant","id":"q","content":[{"text":"Choice?"}]}}),
+            output("q"),
+            ui(
+                json!({"type":"UserMessage","id":"reply","content":[{"type":"text","text":r#"<send_user_message_question_reply>[{"questionItemId":"[\"request_user_input_async\",\"q\",0]","answer":"Option 1"}]</send_user_message_question_reply>"#}]}),
+            ),
+            wrap("aborted"),
+            json!({"type":"event_msg","payload":{"type":"turn_aborted"}}),
+        ] {
+            for d in p.feed(&r) {
+                log.upsert(d, false);
+            }
+        }
+        assert_eq!(
+            log.get("cx-a-q").unwrap().data["questions"][0]["title"],
+            "Choice?"
+        );
+        assert_eq!(log.get("cx-res-first").unwrap().data["text"], "one");
+        assert_eq!(log.get("cx-res-second").unwrap().data["exitCode"], 2);
+        assert_eq!(log.get("cx-tc-second").unwrap().data["status"], "failed");
+        assert!(log.get("cx-tc-x").is_none() && log.get("cx-tc-q").is_none());
+        assert_eq!(
+            log.get("cx-res-fallback").unwrap().data["text"],
+            "plain text"
+        );
+        assert_eq!(
+            log.get("cx-tc-aborted").unwrap().data["status"],
+            "interrupted"
+        );
+        assert_eq!(log.iter().filter(|e| e.kind == "reasoning").count(), 1);
+        assert_eq!(
+            log.iter()
+                .filter(|e| e.data["subtype"] == "compacted")
+                .count(),
+            1
+        );
+        assert_eq!(
+            log.iter().find(|e| e.kind == "user_message").unwrap().data["text"],
+            "Option 1"
+        );
+        assert!(log.iter().all(|e| !e.data.to_string().contains("HIDDEN")));
+    }
+
     #[test]
     fn reads_and_edits_like_claude_code() {
         let mut p = CodexParser::new();
