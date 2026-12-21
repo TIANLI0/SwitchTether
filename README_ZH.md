@@ -19,6 +19,7 @@
 [**下载**](https://github.com/TIANLI0/SwitchTether/releases/latest) ·
 [快速开始](#快速开始) ·
 [常见问题](#常见问题) ·
+[♥ 赞助开发者](https://tianli-shop.fourthwall.com/) ·
 [English](README.md)
 
 <br/>

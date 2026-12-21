@@ -19,6 +19,7 @@ and manage everything CC Switch manages. No cloud account, no changed workflow.
 [**Download**](https://github.com/TIANLI0/SwitchTether/releases/latest) ·
 [Quick start](#quick-start) ·
 [FAQ](#faq) ·
+[♥ Sponsor](https://tianli-shop.fourthwall.com/) ·
 [简体中文](README_ZH.md)
 
 <br/>
