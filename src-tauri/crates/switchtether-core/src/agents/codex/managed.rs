@@ -8,6 +8,7 @@
 //! "thread already has an active writer" — docs/research/CODEX_RUNTIME.md).
 
 use std::collections::{HashMap, HashSet};
+mod pages;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -47,6 +48,15 @@ struct PendingApproval {
     event_id: String,
     parent_id: Option<String>,
     turn_id: Option<String>,
+    blocking: bool,
+}
+
+fn rpc_thread_id(v: &Value) -> Option<&str> {
+    let key = match v["method"].as_str() {
+        Some("execCommandApproval" | "applyPatchApproval") => "conversationId",
+        _ => "threadId",
+    };
+    v["params"][key].as_str().filter(|id| !id.is_empty())
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -136,6 +146,9 @@ struct State {
     item_phases: HashMap<String, Value>,
     /// Skills Codex reported for the session's folder (`skills/list`); `None`: not read yet.
     skills: Option<Vec<Value>>,
+    voices: HashMap<Option<String>, super::desktop::Voice>,
+    desktop_state: Value,
+    buffering: HashSet<(Option<String>, String)>,
 }
 
 pub struct ManagedCodex {
@@ -321,6 +334,7 @@ pub struct CodexConn {
     next: AtomicU64,
     replies: Mutex<HashMap<String, oneshot::Sender<Result<Value, Value>>>>,
     verdicts: Mutex<HashMap<String, oneshot::Sender<bool>>>,
+    pages: Mutex<HashMap<String, pages::Read>>,
     pub threads: Mutex<HashMap<String, Arc<ManagedCodex>>>,
     /// Subagent threadId -> parent threadId (routed into parent session, never listed as top-level).
     pub subagent_parents: Mutex<HashMap<String, String>>,
@@ -341,6 +355,7 @@ impl CodexConn {
             next: AtomicU64::new(1),
             replies: Mutex::new(HashMap::new()),
             verdicts: Mutex::new(HashMap::new()),
+            pages: Default::default(),
             threads: Mutex::new(HashMap::new()),
             subagent_parents: Mutex::new(HashMap::new()),
             title_threads: Mutex::new(HashSet::new()),
@@ -463,7 +478,7 @@ impl CodexConn {
                     }
                 }
             }
-        } else if let Some(id) = v.pointer("/params/threadId").and_then(|x| x.as_str()) {
+        } else if let Some(id) = rpc_thread_id(&v) {
             // Desktop also sends sidebar updates for unloaded threads. Only actual turn
             // activity or a server request can discover a thread without thread/started.
             let method = v["method"].as_str().unwrap_or_default();
@@ -479,7 +494,7 @@ impl CodexConn {
     }
 
     fn thread_of(&self, v: &Value) -> Option<(Arc<ManagedCodex>, Option<String>)> {
-        let id = v.pointer("/params/threadId").and_then(|x| x.as_str())?;
+        let id = rpc_thread_id(v)?;
         if let Some(t) = self.threads.lock().get(id).cloned() {
             return (t.liveness() == Liveness::Live).then_some((t, None));
         }
@@ -506,11 +521,13 @@ impl CodexConn {
                 let method = s(&v, "method");
                 match (v.get("id"), method) {
                     (Some(id), None) => {
+                        self.replay_read(id, &v["result"]);
                         if let Some(thread) = v.pointer("/result/thread") {
                             if let Some(t) =
                                 s(thread, "id").and_then(|id| self.threads.lock().get(&id).cloned())
                             {
                                 t.on_thread_metadata(thread);
+                                t.replay_turns(&thread["turns"], None, false);
                             }
                         }
                         // Reply to one of our requests.
@@ -536,6 +553,11 @@ impl CodexConn {
                         }
                     }
                     (None, Some(m)) => {
+                        if m == "skills/changed" {
+                            for thread in self.threads.lock().values() {
+                                thread.state.lock().skills = None;
+                            }
+                        }
                         if m == "thread/started" {
                             if let Some(thread) = v.pointer("/params/thread") {
                                 if let Some(t) = s(thread, "id")
@@ -564,8 +586,12 @@ impl CodexConn {
                 }
             }
             Some("in") => {
-                // Codex Desktop answered an approval itself.
                 let Some(v) = Self::parse(&frame) else { return };
+                if v.get("method").is_some() {
+                    self.track_read(&v);
+                    return;
+                }
+                // Codex Desktop answered an approval itself.
                 if v.get("method").is_none()
                     && (v.get("result").is_some() || v.get("error").is_some())
                 {
@@ -599,6 +625,7 @@ impl CodexConn {
     }
 
     pub fn on_disconnect(&self) {
+        self.pages.lock().clear();
         let threads: Vec<_> = self.threads.lock().values().cloned().collect();
         for t in threads {
             if t.liveness() == Liveness::Live {
@@ -957,6 +984,9 @@ impl ManagedCodex {
                 turn_usage_base: None,
                 item_phases: HashMap::new(),
                 skills: None,
+                voices: Default::default(),
+                desktop_state: json!({}),
+                buffering: Default::default(),
             }),
             options,
             remote: None,
@@ -1167,6 +1197,9 @@ impl ManagedCodex {
                 turn_usage_base: None,
                 item_phases: HashMap::new(),
                 skills: None,
+                voices: Default::default(),
+                desktop_state: json!({}),
+                buffering: Default::default(),
             }),
             remote: Some(conn),
             title_job: Mutex::new(None),
@@ -1217,6 +1250,7 @@ impl ManagedCodex {
     }
 
     fn publish_status(&self, state: &str, detail: Option<&str>) {
+        let desktop = self.state.lock().desktop_state.clone();
         let mut d = EventDraft::new(
             "status:current",
             "status",
@@ -1224,6 +1258,9 @@ impl ManagedCodex {
             json!({ "state": state, "detail": detail }),
         );
         d.id = "status:current".into();
+        if desktop.as_object().is_some_and(|v| !v.is_empty()) {
+            d.data["desktop"] = desktop;
+        }
         self.log.lock().upsert(d, true);
     }
 
@@ -1511,7 +1548,9 @@ impl ManagedCodex {
         let method = s(&v, "method");
         let params = v.get("params").unwrap_or(&Value::Null);
         let thread = params.get("thread");
-        let thread_id = s(params, "threadId").or_else(|| thread.and_then(|t| s(t, "id")));
+        let thread_id = rpc_thread_id(&v)
+            .map(str::to_owned)
+            .or_else(|| thread.and_then(|t| s(t, "id")));
         // The ephemeral title thread shares this process: its events are not this conversation's.
         if let (Some(m), Some(tid)) = (method.as_deref(), thread_id.as_deref()) {
             if self.on_title_thread(tid, m, params) {
@@ -1595,7 +1634,42 @@ impl ManagedCodex {
         );
         let event_id = format!("req:{request_id}");
         let mut is_question = false;
+        let blocking = method != "item/tool/requestUserInput" || params["isBlocking"] != false;
         let mut draft = match method {
+            "execCommandApproval" | "applyPatchApproval" => {
+                let exec = method == "execCommandApproval";
+                let command = params["command"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let files: Vec<_> = params["fileChanges"]
+                    .as_object()
+                    .into_iter()
+                    .flat_map(|m| m.keys().cloned())
+                    .collect();
+                let title = if exec {
+                    command.clone()
+                } else if files.is_empty() {
+                    "Apply file changes".to_string()
+                } else {
+                    edit_title(&files)
+                };
+                EventDraft::new(
+                    &event_id,
+                    "approval_request",
+                    &ts,
+                    json!({
+                        "requestId": request_id, "kind": if exec {"command"} else {"file_change"},
+                        "title": title, "detail": params["reason"].as_str(), "cwd":params["cwd"].as_str(),
+                        "toolName":if exec {"shell"} else {"apply_patch"},
+                        "input":if exec {json!({"command":command})} else {json!({"files":files})},
+                        "options":command_options(&Value::Null), "resolved":false
+                    }),
+                )
+            }
             "item/commandExecution/requestApproval" => EventDraft::new(
                 &event_id,
                 "approval_request",
@@ -1738,6 +1812,8 @@ impl ManagedCodex {
                     json!({
                         "requestId": request_id,
                         "questions": questions,
+                        "isBlocking": blocking,
+                        "autoResolutionMs": params["autoResolutionMs"].as_u64(),
                         "cancellable": true,
                         "resolved": false,
                     }),
@@ -1787,9 +1863,13 @@ impl ManagedCodex {
                 event_id,
                 parent_id,
                 turn_id,
+                blocking,
             },
         );
         self.publish_draft(draft);
+        if !blocking {
+            return;
+        }
         self.set_status("waiting");
         self.publish_status(
             if is_question {
@@ -1839,6 +1919,19 @@ impl ManagedCodex {
                 ));
             }
             Some("agentMessage") => {
+                if super::desktop::hidden(item) {
+                    self.state.lock().item_phases.remove(&log_id);
+                    push(EventDraft::new(
+                        eid,
+                        "assistant_message",
+                        ts,
+                        super::desktop::hidden_data(),
+                    ));
+                    return out;
+                }
+                if !done && self.buffering(turn_id, child) {
+                    return out;
+                }
                 let phase = if done {
                     self.state.lock().item_phases.remove(&log_id)
                 } else {
@@ -2296,8 +2389,11 @@ impl ManagedCodex {
                     ));
                 }
             }
-            // Output of a call shown by its own row; an idle wait has nothing to show.
-            Some("functionCallOutput" | "sleep") => {}
+            Some("functionCallOutput" | "sleep") => {
+                if let Some(d) = super::desktop::display_item(item, &ts, done) {
+                    push(d);
+                }
+            }
             Some(other) => push(EventDraft::new(
                 eid,
                 "system",
@@ -2367,9 +2463,15 @@ impl ManagedCodex {
                         | "fileChange"
                         | "mcpToolCall"
                         | "dynamicToolCall"
+                        | "collabAgentToolCall"
+                        | "subAgentActivity"
                         | "webSearch"
                         | "imageView"
                         | "imageGeneration"
+                        | "functionCallOutput"
+                        | "sleep"
+                        | "hookPrompt"
+                        | "contextCompaction"
                         | "userMessage"
                 )
             ) {
@@ -2379,9 +2481,11 @@ impl ManagedCodex {
             if let Some(tid) = child {
                 key = scope_child_id(&key, tid);
             }
-            if self.log.lock().get(&key).is_some_and(|e| {
-                !e.streaming && e.data["status"] != "running" && e.data["status"] != "pending"
-            }) {
+            if !super::desktop::hidden(item)
+                && self.log.lock().get(&key).is_some_and(|e| {
+                    !e.streaming && e.data["status"] != "running" && e.data["status"] != "pending"
+                })
+            {
                 continue;
             }
             let params = json!({"turnId":turn_id,"item":item});
@@ -2497,7 +2601,7 @@ impl ManagedCodex {
                     .get("error")
                     .and_then(|e| s(e, "message"))
                     .or(s(&p, "message"))
-                    .unwrap_or_else(|| p.to_string());
+                    .unwrap_or_else(|| "Codex reported an error.".to_owned());
                 let will_retry = p.get("willRetry").and_then(Value::as_bool).unwrap_or(false);
                 if !will_retry {
                     let mut draft = EventDraft::new(
@@ -2512,7 +2616,86 @@ impl ManagedCodex {
                 }
             }
             "serverRequest/resolved" => self.on_request_resolved(&p),
-            _ => {}
+            _ => self.desktop_notification(method, &p, Some(tid)),
+        }
+    }
+
+    fn desktop_notification(&self, method: &str, p: &Value, child: Option<&str>) {
+        let ts = crate::util::now_rfc3339();
+        let parent_id = child.map(|id| format!("cx-sa-{id}"));
+        if method == "model/safetyBuffering/updated" {
+            if let (Some(turn), Some(show)) = (s(p, "turnId"), p["showBufferingUi"].as_bool()) {
+                let key = (child.map(str::to_owned), turn);
+                let mut st = self.state.lock();
+                if show {
+                    st.buffering.insert(key);
+                } else {
+                    st.buffering.remove(&key);
+                }
+            }
+        }
+        let metadata = match method {
+            "thread/readState/changed" => {
+                Some(("unread", !p["readState"]["firstUnread"].is_null()))
+            }
+            "thread/project/updated" => Some(("hasProject", !p["projectId"].is_null())),
+            "thread/section/changed" => Some(("hasSection", !p["sectionId"].is_null())),
+            _ => None,
+        };
+        if let Some((field, value)) = metadata {
+            if child.is_none() {
+                let mut st = self.state.lock();
+                if st.desktop_state[field] == value {
+                    return;
+                }
+                st.desktop_state[field] = json!(value);
+                let desktop = st.desktop_state.clone();
+                drop(st);
+                self.log
+                    .lock()
+                    .update("status:current", true, |e| e.data["desktop"] = desktop);
+            }
+            return;
+        }
+        let draft = if method.starts_with("thread/realtime/") {
+            let ending = matches!(
+                method,
+                "thread/realtime/closed" | "thread/realtime/error" | "thread/realtime/started"
+            );
+            if ending {
+                let mut log = self.log.lock();
+                let ids: Vec<_> = log
+                    .iter()
+                    .filter(|e| e.streaming && e.data["voice"] == true && e.parent_id == parent_id)
+                    .map(|e| e.id.clone())
+                    .collect();
+                for id in ids {
+                    log.update(&id, true, |e| e.streaming = false);
+                }
+            }
+            let key = child.map(str::to_string);
+            let mut state = self.state.lock();
+            let draft = state
+                .voices
+                .entry(key.clone())
+                .or_default()
+                .receive(method, p, &ts);
+            if ending {
+                state.voices.remove(&key);
+            }
+            draft
+        } else {
+            super::desktop::notice(method, p, &ts)
+        };
+        if let Some(mut draft) = draft {
+            if let Some(tid) = child {
+                draft.id = scope_child_id(&draft.id, tid);
+                draft.parent_id = parent_id;
+                if let Some(target) = draft.data["targetItemId"].as_str() {
+                    draft.data["targetItemId"] = json!(scope_child_id(target, tid));
+                }
+            }
+            self.publish_draft(draft);
         }
     }
 
@@ -2539,7 +2722,18 @@ impl ManagedCodex {
         self.publish_draft(d);
     }
 
+    fn buffering(&self, turn: Option<&str>, child: Option<&str>) -> bool {
+        self.state
+            .lock()
+            .buffering
+            .iter()
+            .any(|(owner, t)| owner.as_deref() == child && Some(t.as_str()) == turn)
+    }
+
     fn text_delta(&self, method: &str, p: &Value, child: Option<&str>) {
+        if self.buffering(p["turnId"].as_str(), child) {
+            return;
+        }
         let Some(id) = s(p, "itemId") else {
             return;
         };
@@ -2645,6 +2839,20 @@ impl ManagedCodex {
     }
 
     fn on_thread_metadata(&self, thread: &Value) {
+        // Desktop replies to thread/read and thread/resume can be the only source of
+        // model and effort until the next thread/settings/updated notification.
+        {
+            let mut st = self.state.lock();
+            if let Some(allowed) = thread["canAcceptDirectInput"].as_bool() {
+                st.desktop_state["canAcceptDirectInput"] = json!(allowed);
+            }
+            if let Some(model) = s(thread, "model") {
+                st.model = Some(model);
+            }
+            if let Some(effort) = s(thread, "reasoningEffort") {
+                st.effort = Some(effort);
+            }
+        }
         if let Some(title) =
             s(thread, "name").and_then(|t| crate::agents::claude::transcript::clean_title(Some(t)))
         {
@@ -2678,7 +2886,7 @@ impl ManagedCodex {
     }
 
     fn on_attached_status(&self, status: &Value) {
-        let has_requests = !self.pending.lock().is_empty();
+        let has_requests = self.has_blocking_requests();
         let current = self.state.lock();
         let (state, row) = match status["type"].as_str() {
             Some("active") => {
@@ -2736,6 +2944,8 @@ impl ManagedCodex {
                     e.data["status"] = json!("interrupted");
                 } else if e.data["subtype"] == "auto_review" {
                     e.data["status"] = json!("failed");
+                } else if e.data["subtype"] == "codex_sleep" {
+                    e.data["status"] = json!("interrupted");
                 }
                 if e.data["imageGenerationPending"] == true {
                     e.data = json!({ "text": "Image generation ended without a result." });
@@ -2817,7 +3027,7 @@ impl ManagedCodex {
     }
 
     fn after_request_resolved(&self) {
-        if !self.pending.lock().is_empty() {
+        if self.has_blocking_requests() {
             return;
         }
         let mut state = self.state.lock();
@@ -2830,12 +3040,22 @@ impl ManagedCodex {
         }
     }
 
+    fn has_blocking_requests(&self) -> bool {
+        self.pending.lock().values().any(|request| request.blocking)
+    }
+
     fn finish_requests(&self, turn_id: Option<&str>, parent_id: Option<&str>) {
+        let child = parent_id.and_then(|id| id.strip_prefix("cx-sa-"));
+        self.state
+            .lock()
+            .buffering
+            .retain(|(owner, turn)| owner.as_deref() != child || Some(turn.as_str()) != turn_id);
         let mut pending = self.pending.lock();
         let keys: Vec<_> = pending
             .iter()
             .filter(|(_, req)| {
-                req.parent_id.as_deref() == parent_id
+                req.blocking
+                    && req.parent_id.as_deref() == parent_id
                     && (req.turn_id.is_none() || req.turn_id.as_deref() == turn_id)
             })
             .map(|(id, _)| id.clone())
@@ -2940,7 +3160,7 @@ impl ManagedCodex {
                         }
                     }
                 }
-                if !self.pending.lock().is_empty() {
+                if self.has_blocking_requests() {
                     return;
                 }
                 self.set_status("idle");
@@ -3261,7 +3481,7 @@ impl ManagedCodex {
                     .get("error")
                     .and_then(|e| s(e, "message"))
                     .or(s(&p, "message"))
-                    .unwrap_or_else(|| p.to_string());
+                    .unwrap_or_else(|| "Codex reported an error.".to_owned());
                 if let Some(details) = p
                     .pointer("/error/additionalDetails")
                     .and_then(Value::as_str)
@@ -3294,7 +3514,7 @@ impl ManagedCodex {
                 draft.turn_id = turn_id;
                 self.log.lock().upsert(draft, true);
             }
-            _ => {}
+            _ => self.desktop_notification(method, &p, None),
         }
     }
 
@@ -3309,6 +3529,8 @@ impl ManagedCodex {
             st.status = "completed";
             st.turn_id = None;
             st.item_phases.clear();
+            st.voices.clear();
+            st.buffering.clear();
         }
         self.output.lock().clear();
         {
@@ -3397,6 +3619,18 @@ impl ManagedSession for ManagedCodex {
     fn has_pending_requests(&self) -> bool {
         !self.pending.lock().is_empty()
     }
+    fn waiting_for(&self) -> Option<&'static str> {
+        self.pending.lock().values().find(|r| r.blocking).map(|r| {
+            if matches!(
+                r.method.as_str(),
+                "item/tool/requestUserInput" | "mcpServer/elicitation/request"
+            ) {
+                "user input"
+            } else {
+                "permission prompt"
+            }
+        })
+    }
     fn supports_images(&self) -> bool {
         true
     }
@@ -3413,6 +3647,16 @@ impl ManagedSession for ManagedCodex {
         let _send = self.send_lock.lock().await;
         if self.liveness() != Liveness::Live {
             return Err(ApiError::conflict("codex app-server has exited"));
+        }
+        if self.state.lock().desktop_state["canAcceptDirectInput"] == false
+            && !matches!(
+                text.trim(),
+                "/status" | "/ps" | "/attachments" | "/queue" | "/diff" | "/mcp"
+            )
+        {
+            return Err(ApiError::conflict(
+                "Codex Desktop is not accepting direct input for this thread",
+            ));
         }
         let mut inputs: Vec<Value> = Vec::new();
         let mut text = text.to_string();
@@ -3523,15 +3767,25 @@ fn desktop_choice(method: &str, result: Option<&Value>) -> (&'static str, Option
         _ => match r.get("decision") {
             Some(Value::String(d)) => (
                 match d.as_str() {
-                    "accept" => "allow",
-                    "acceptForSession" => "allow_session",
-                    "decline" => "deny",
+                    "accept" | "approved" => "allow",
+                    "acceptForSession"
+                    | "approved_for_session"
+                    | "approved_mcp_policy_amendment" => "allow_session",
+                    "decline" | "timed_out" => "deny",
                     _ => "abort",
                 },
                 None,
             ),
             // Accepted together with a rule (exec policy / network amendment).
-            Some(Value::Object(_)) => ("allow_session", None),
+            Some(Value::Object(d)) if d.contains_key("denied") => ("deny", None),
+            Some(Value::Object(d))
+                if d.contains_key("acceptWithExecpolicyAmendment")
+                    || d.contains_key("approved_execpolicy_amendment")
+                    || d.contains_key("network_policy_amendment")
+                    || d.contains_key("applyNetworkPolicyAmendment") =>
+            {
+                ("allow_session", None)
+            }
             _ => ("cancel", None),
         },
     }
@@ -3571,6 +3825,18 @@ fn sandbox_policy(mode: &str, workspace: Option<&Value>) -> Value {
 /// Codex's own slash commands the phone can run (`/name args`, like the TUI). Skills of the
 /// session's folder are listed after them.
 const CODEX_COMMANDS: &[(&str, &str, &str)] = &[
+    (
+        "queue",
+        "Show queued prompts, or submit a message after the current turn.",
+        "[message]",
+    ),
+    ("ps", "List background terminals in this conversation.", ""),
+    (
+        "attachments",
+        "List attachment types in this conversation.",
+        "",
+    ),
+    ("diff", "Show the latest turn's file changes.", ""),
     ("compact", "Summarize the conversation to free context.", ""),
     (
         "review",
@@ -3830,7 +4096,17 @@ impl ManagedCodex {
                         return Err(ApiError::validation(format!("unknown decision '{other}'")));
                     }
                 };
-                let wire_decision = if pending.method == "item/commandExecution/requestApproval" {
+                let wire_decision = if matches!(
+                    pending.method.as_str(),
+                    "execCommandApproval" | "applyPatchApproval"
+                ) {
+                    match decision {
+                        "allow" => json!("approved"),
+                        "allow_session" => json!("approved_for_session"),
+                        "deny" => json!({"denied":{"rejection":"Declined by user"}}),
+                        _ => json!("abort"),
+                    }
+                } else if pending.method == "item/commandExecution/requestApproval" {
                     match pending.params["availableDecisions"].as_array() {
                         Some(options)
                             if options.iter().any(|o| o.as_str() == Some(codex_decision)) =>
@@ -3939,7 +4215,7 @@ impl ManagedCodex {
                 format!("cmd:{}", crate::util::new_id()),
                 "user_message",
                 crate::util::now_rfc3339(),
-                json!({ "text": text.trim(), "images": 0, "source": "phone" }),
+                json!({ "text": crate::redact::redact_text(text.trim()), "images": 0, "source": "phone" }),
             ),
             true,
         );
@@ -3997,6 +4273,39 @@ impl ManagedCodex {
         self.echo_command(text);
         let short = Duration::from_secs(30);
         let r = match name {
+            "queue" if !args.is_empty() => self
+                .request(
+                    "thread/queue/add",
+                    json!({
+                        "threadId":thread_id,"clientUserMessageId":crate::util::new_id(),
+                        "input":[{"type":"text","text":args,"text_elements":[]}]
+                    }),
+                    short,
+                )
+                .await
+                .map(|_| ()),
+            "queue" | "ps" | "attachments" => {
+                let method = match name {
+                    "ps" => "thread/backgroundTerminals/list",
+                    "attachments" => "thread/attachment/list",
+                    _ => "thread/queue/list",
+                };
+                self.request(method, json!({"threadId":thread_id,"limit":50}), short)
+                    .await
+                    .map(|reply| self.command_output(&super::desktop::list_output(name, &reply)))
+            }
+            "diff" => {
+                let diff = {
+                    let log = self.log.lock();
+                    log.iter()
+                        .filter(|e| e.parent_id.is_none() && e.data["subtype"] == "turn_diff")
+                        .last()
+                        .and_then(|e| e.data["diff"].as_str())
+                        .map(str::to_owned)
+                };
+                self.command_output(diff.as_deref().unwrap_or("No turn changes available."));
+                Ok(())
+            }
             "compact" => self
                 .request(
                     "thread/compact/start",
@@ -4410,6 +4719,209 @@ mod title_tests {
 
 #[cfg(test)]
 mod version_tests {
+    #[tokio::test]
+    async fn desktop_pages_restore_missing_commentary_without_restarting_the_turn() {
+        use super::*;
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let conn = CodexConn::new(tx, "desktop_app", PathBuf::from("."));
+        let log = Arc::new(Mutex::new(SessionLog::new("codex:demo", None)));
+        let th = ManagedCodex::attached(
+            "codex:demo".into(),
+            conn.clone(),
+            "demo".into(),
+            PathBuf::from("."),
+            log.clone(),
+        );
+        conn.threads.lock().insert("demo".into(), th.clone());
+        let answer = json!({"type":"agentMessage","id":"a","text":"done","phase":"final_answer"});
+        th.on_notification(
+            "turn/completed",
+            json!({"turn":{"id":"t","status":"completed","itemsView":"summary","items":[answer]}}),
+        );
+        let frame = |t: &str, v: Value| json!({"t":t,"line":v.to_string()});
+        let data = json!([
+            {"type":"turnStarted","turnId":"t","position":1},
+            {"type":"item","turnId":"t","position":8,"item":{"type":"userMessage","id":"u","content":[{"type":"text","text":"hi"},{"type":"image","fileId":"file","url":""}]}},
+            {"type":"item","turnId":"t","position":9,"item":{"type":"agentMessage","id":"c","text":"working","phase":"commentary"}},
+            {"type":"item","turnId":"t","position":11,"item":answer},
+            {"type":"turnCompleted","turnId":"t","position":15,"status":"completed"}
+        ]);
+        for _ in 0..2 {
+            conn.on_frame(frame(
+                "in",
+                json!({"id":5,"method":"thread/timeline/list","params":{"threadId":"demo"}}),
+            ))
+            .await;
+            conn.on_frame(frame("out",json!({"id":"5","result":{"data":[{"turnId":"x","item":{"type":"agentMessage","id":"wrong","text":"wrong"}}]}}))).await;
+            conn.on_frame(frame("out", json!({"id":5,"result":{"data":data}})))
+                .await;
+        }
+        conn.on_frame(frame("in",json!({"id":6,"method":"thread/images/read","params":{"threadId":"demo","turnId":"t","itemId":"u","index":0}}))).await;
+        conn.on_frame(frame(
+            "out",
+            json!({"id":6,"result":{"url":"data:image/png;base64,iVBORw0KGgo="}}),
+        ))
+        .await;
+        assert_eq!(th.status(), "idle");
+        for _ in 0..2 {
+            conn.on_frame(frame(
+                "in",
+                json!({"id":7,"method":"thread/timeline/list","params":{"threadId":"demo"}}),
+            ))
+            .await;
+            conn.on_frame(frame("out",json!({"id":7,"result":{"data":[
+                {"type":"item","turnId":"t","position":16,"item":{"type":"subAgentActivity","id":"finish","agentThreadId":"sub","kind":"completed"}},
+                {"type":"item","turnId":"t","position":12,"item":{"type":"subAgentActivity","id":"spawn","agentThreadId":"sub","kind":"started"}}
+            ]}}))).await;
+        }
+        let log = log.lock();
+        assert_eq!(log.get("cx-sa-sub").unwrap().data["status"], "completed");
+        assert_eq!(log.get("cx-sa-sub").unwrap().data["timelinePosition"], 12);
+        assert!(log.get("cx-item-wrong").is_none());
+        assert_eq!(
+            log.get("cx-item-u").unwrap().data["imageItems"][0]["kind"],
+            "url"
+        );
+        assert_eq!(log.get("cx-item-c").unwrap().data["timelinePosition"], 9);
+        assert_eq!(log.get("cx-item-a").unwrap().data["timelinePosition"], 11);
+        assert_eq!(
+            log.iter().filter(|e| e.kind == "assistant_message").count(),
+            2
+        );
+    }
+
+    #[test]
+    fn desktop_notices_and_voice_obey_the_shared_contract() {
+        use super::*;
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let conn = CodexConn::new(tx, "desktop_app", PathBuf::from("."));
+        let log = Arc::new(Mutex::new(SessionLog::new("codex:demo", None)));
+        let th = ManagedCodex::attached(
+            "codex:demo".into(),
+            conn,
+            "demo".into(),
+            PathBuf::from("."),
+            log.clone(),
+        );
+        let expected: Vec<crate::agents::model::AgentEvent> = serde_json::from_str(include_str!(
+            "../../../../../../protocol/fixtures/codex_desktop.json"
+        ))
+        .unwrap();
+        for method in ["item/started", "item/completed"] {
+            th.on_notification(
+                method,
+                json!({"turnId":"turn-demo","item":{"id":"wait","type":"sleep","durationMs":3500}}),
+            );
+        }
+        th.on_notification("item/completed",json!({"turnId":"turn-demo","item":{"id":"delivery","type":"functionCallOutput","kind":"delegation","output":"Review finished","isSteer":true}}));
+        th.on_notification("item/completed",json!({"turnId":"turn-demo","item":{"id":"skip","type":"functionCallOutput","kind":"toolResult","output":"PRIVATE"}}));
+        th.on_notification(
+            "turn/diff/updated",
+            json!({"turnId":"turn-demo","diff":expected[2].data["diff"]}),
+        );
+        th.on_notification(
+            "thread/realtime/item/started",
+            json!({"item":{"type":"transcriptSegment","id":"voice1","role":"assistant","text":""}}),
+        );
+        th.on_notification(
+            "thread/realtime/item/transcript/delta",
+            json!({"itemId":"voice1","delta":"Hello"}),
+        );
+        assert!(log.lock().get("cx-voice-voice1").unwrap().streaming);
+        th.on_notification("thread/realtime/item/completed",json!({"item":{"type":"transcriptSegment","id":"voice1","role":"assistant","text":"Hello there"}}));
+        th.on_notification(
+            "thread/realtime/transcript/done",
+            json!({"role":"assistant","text":"Hello there"}),
+        );
+        th.on_notification("thread/realtime/sdp", json!({"sdp":"PRIVATE"}));
+        th.on_notification(
+            "thread/realtime/outputAudio/delta",
+            json!({"audio":"PRIVATE"}),
+        );
+        th.on_notification(
+            "item/commandExecution/terminalInteraction",
+            json!({"itemId":"cmd","stdin":"PRIVATE"}),
+        );
+        th.on_subagent_notification(
+            "child",
+            "turn/diff/updated",
+            json!({"turnId":"turn-demo","diff":"+child"}),
+        );
+        let log = log.lock();
+        for e in expected {
+            let actual = log.get(&e.id).unwrap();
+            assert_eq!(actual.kind, e.kind);
+            assert_eq!(actual.data, e.data);
+            assert_eq!(actual.turn_id, e.turn_id);
+            assert!(!actual.streaming);
+        }
+        assert!(log
+            .iter()
+            .any(|e| e.parent_id.as_deref() == Some("cx-sa-child") && e.data["diff"] == "+child"));
+        assert_eq!(log.iter().filter(|e| e.data["voice"] == true).count(), 1);
+        assert!(!log.iter().any(|e| e.data.to_string().contains("PRIVATE")));
+    }
+
+    #[tokio::test]
+    async fn optional_questions_and_legacy_approvals_follow_desktop() {
+        use super::*;
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let conn = CodexConn::new(tx, "desktop_app", PathBuf::from("."));
+        let log = Arc::new(Mutex::new(SessionLog::new("codex:demo", None)));
+        let th = ManagedCodex::attached(
+            "codex:demo".into(),
+            conn.clone(),
+            "demo".into(),
+            PathBuf::from("."),
+            log.clone(),
+        );
+        conn.threads.lock().insert("demo".into(), th.clone());
+        th.on_notification("turn/started", json!({"turn":{"id":"t"}}));
+        th.on_notification(
+            "model/safetyBuffering/updated",
+            json!({"turnId":"t","showBufferingUi":true}),
+        );
+        th.on_notification(
+            "item/agentMessage/delta",
+            json!({"turnId":"t","itemId":"moderated","delta":"PRIVATE"}),
+        );
+        assert!(log.lock().get("cx-item-moderated").is_none());
+        th.on_notification("item/completed",json!({"turnId":"t","item":{"id":"moderated","type":"agentMessage","text":"PRIVATE","moderation":{"display":{"mode":"hide"}}}}));
+        assert_eq!(
+            log.lock().get("cx-item-moderated").unwrap().data["hidden"],
+            true
+        );
+        th.on_notification(
+            "model/safetyBuffering/updated",
+            json!({"turnId":"t","showBufferingUi":false}),
+        );
+        th.on_server_request(
+            json!(1),
+            "item/tool/requestUserInput",
+            json!({"turnId":"t","isBlocking":false,"autoResolutionMs":5000,"questions":[]}),
+        )
+        .await;
+        assert_eq!(th.status(), "busy");
+        assert_eq!(th.waiting_for(), None);
+        th.on_notification(
+            "turn/completed",
+            json!({"turn":{"id":"t","status":"completed"}}),
+        );
+        assert_eq!(th.status(), "idle");
+        assert_eq!(log.lock().get("req:cx-1").unwrap().data["resolved"], false);
+        th.on_notification("serverRequest/resolved", json!({"requestId":1}));
+        assert_eq!(log.lock().get("req:cx-1").unwrap().data["resolved"], true);
+        conn.on_frame(json!({"t":"out","line":json!({"id":2,"method":"execCommandApproval","params":{"conversationId":"demo","command":["git","status"]}}).to_string()})).await;
+        assert_eq!(
+            log.lock().get("req:cx-2").unwrap().data["title"],
+            "git status"
+        );
+        conn.on_frame(json!({"t":"in","line":json!({"id":2,"result":{"decision":{"denied":{"rejection":"denied"}}}}).to_string()})).await;
+        assert_eq!(log.lock().get("req:cx-2").unwrap().data["decision"], "deny");
+        th.on_thread_metadata(&json!({"canAcceptDirectInput":false}));
+        assert!(th.send_message("should never be sent").await.is_err());
+    }
+
     #[test]
     fn snapshots_repair_partial_items_and_child_streams_are_independent() {
         use super::*;
@@ -5041,6 +5553,21 @@ mod version_tests {
                 .cloned()
                 .unwrap_or_else(|| panic!("no {method} request"))
         };
+
+        th.send_message("/queue later").await.unwrap();
+        let queued = last("thread/queue/add");
+        assert_eq!(queued["params"]["input"][0]["text"], "later");
+        assert_eq!(queued["params"]["threadId"], "th1");
+        assert!(queued["params"]["clientUserMessageId"].is_string());
+        for (command, method) in [
+            ("/queue", "thread/queue/list"),
+            ("/attachments", "thread/attachment/list"),
+            ("/ps", "thread/backgroundTerminals/list"),
+        ] {
+            th.send_message(command).await.unwrap();
+            assert_eq!(last(method)["params"]["threadId"], "th1");
+        }
+        assert!(!seen.lock().iter().any(|r| r["method"] == "turn/start"));
 
         // The thread's settings as Codex reports them (also when Desktop changes them).
         let ws = json!({ "type": "workspaceWrite", "writableRoots": [], "networkAccess": true,

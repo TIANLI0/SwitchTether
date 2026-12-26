@@ -1,6 +1,7 @@
 //! Codex adapter: rollout observation (read-only).
 
 pub mod commands;
+mod desktop;
 pub mod managed;
 pub mod rollout;
 
@@ -74,8 +75,13 @@ fn user_content(content: &Value) -> (String, Vec<Value>, usize) {
             Some("localImage" | "local_image") => {
                 image_count += 1;
                 if let Some(path) = field("path").filter(|p| !p.is_empty()) {
-                    images.push(json!({ "kind": "local", "path": path }));
+                    images
+                        .push(json!({ "kind": "local", "path": crate::redact::redact_text(path) }));
                 }
+            }
+            Some("audio" | "localAudio" | "local_audio" | "input_audio") => {
+                // The source may be a signed URL or local recording. Only expose its presence.
+                text.push("[Audio]".into());
             }
             Some("skill" | "mention") => {
                 if let Some(name) = field("name") {
@@ -359,6 +365,7 @@ fn redact_event(draft: &mut EventDraft) {
         "message",
         "detail",
         "command",
+        "cwd",
         "diff",
         "explanation",
         "path",
@@ -376,7 +383,7 @@ fn redact_event(draft: &mut EventDraft) {
             draft.data[field] = json!(crate::redact::redact_text(text));
         }
     }
-    for field in ["input", "goal", "questions", "items", "files"] {
+    for field in ["input", "goal", "questions", "items", "files", "imageItems"] {
         if let Some(value) = draft.data.get_mut(field) {
             crate::redact::redact_json(value);
         }
@@ -576,7 +583,12 @@ fn generated_image_data(item: &Value) -> Value {
         (_, Some(prompt)) => crate::redact::redact_text(prompt),
         _ => format!("Image generation ({status})"),
     };
-    json!({ "text": text, "imageItems": images })
+    let mut data = json!({ "text": text, "imageItems": images });
+    if item["failure"]["type"] == "usageLimitExceeded" {
+        data["imageLimitReached"] = json!(true);
+        data["resetsAt"] = json!(item["failure"]["resetsAt"].as_i64());
+    }
+    data
 }
 
 /// The name Codex (Desktop, `thread/name/set`, `/rename`) recorded for a thread in

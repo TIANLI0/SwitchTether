@@ -68,6 +68,7 @@ pub struct CodexParser {
     last_user: Option<UserMessage>,
     native_usage: Option<String>,
     has_goal: bool,
+    voice: super::desktop::Voice,
     subagents: HashMap<String, (String, Value)>,
     /// v2 children by agent path.
     path_agents: HashMap<String, PathAgent>,
@@ -340,6 +341,11 @@ impl CodexParser {
             Some("response_item") => self.response_item(payload, &ts),
             Some("event_msg") => self.event_msg(payload, &ts),
             Some("token_usage_record") => self.record_usage(payload, &ts),
+            Some("realtime_item") => self
+                .voice
+                .item(payload.get("item").unwrap_or(payload), true, &ts)
+                .into_iter()
+                .collect(),
             Some("compacted") => {
                 self.compacted_pending = true;
                 let id = self.next_id("cx-compact-");
@@ -632,6 +638,17 @@ impl CodexParser {
 
     fn assistant_message(&mut self, item: &Value, ts: &str) -> Vec<EventDraft> {
         self.last_user = None;
+        if super::desktop::hidden(item) {
+            let id = s(item, "id")
+                .map(|id| format!("cx-a-{id}"))
+                .unwrap_or_else(|| self.next_id("cx-a-"));
+            return vec![EventDraft::new(
+                id,
+                "assistant_message",
+                ts,
+                super::desktop::hidden_data(),
+            )];
+        }
         let text = item
             .get("content")
             .map(message_text)
@@ -711,6 +728,18 @@ impl CodexParser {
             }
             Some("function_call") | Some("custom_tool_call") | Some("local_shell_call") => {
                 self.tool_call(p, ts)
+            }
+            Some("function_call_output")
+                if matches!(p["kind"].as_str(), Some("delegation" | "automation")) =>
+            {
+                let mut item = p.clone();
+                item["type"] = json!("functionCallOutput");
+                if item["id"].is_null() {
+                    item["id"] = item["call_id"].clone();
+                }
+                super::desktop::display_item(&item, ts, true)
+                    .into_iter()
+                    .collect()
             }
             Some("function_call_output") | Some("custom_tool_call_output") => {
                 self.tool_output(p, ts)
@@ -1188,6 +1217,11 @@ impl CodexParser {
 
     fn completed_item(&mut self, item: &Value, ts: &str) -> Vec<EventDraft> {
         match item.get("type").and_then(Value::as_str) {
+            Some("FunctionCallOutput" | "functionCallOutput" | "Sleep" | "sleep") => {
+                super::desktop::display_item(item, ts, true)
+                    .into_iter()
+                    .collect()
+            }
             Some("UserMessage" | "userMessage") => {
                 let (text, images, count) = super::user_content(&item["content"]);
                 self.user_message(text, images, count, UserRecord::Item, ts)
@@ -1488,6 +1522,24 @@ impl CodexParser {
                 self.finish_calls()
             }
             Some("image_generation_end") => self.generated_image(p, ts),
+            Some("realtime_item_completed") => {
+                self.voice.item(&p["item"], true, ts).into_iter().collect()
+            }
+            Some(
+                "turn_diff"
+                | "model_rerouted"
+                | "terminal_interaction"
+                | "guardian_warning"
+                | "auto_approval_review_started"
+                | "auto_approval_review_completed"
+                | "hook_started"
+                | "hook_completed"
+                | "mcp_tool_call_progress"
+                | "thread_reverted"
+                | "deprecation_notice",
+            ) => super::desktop::history_notice(p, ts, self.current_turn.as_deref())
+                .into_iter()
+                .collect(),
             Some("item_completed") => {
                 if matches!(
                     p.pointer("/item/type").and_then(Value::as_str),
@@ -1647,6 +1699,26 @@ mod tests {
         assert!(parser.feed(&json!({"type": "response_item", "payload": {
             "type": "function_call_output", "call_id": "look", "output": [{"type": "input_image"}]
         }})).is_empty());
+    }
+
+    #[test]
+    fn desktop_rollout_keeps_turn_diffs_and_voice_separate() {
+        let mut parser = CodexParser::new();
+        for turn in ["a", "b"] {
+            parser.feed(
+                &json!({"type":"event_msg","payload":{"type":"task_started","turn_id":turn}}),
+            );
+            let changes=parser.feed(&json!({"type":"event_msg","payload":{"type":"turn_diff","unified_diff":"-before\n+after"}}));
+            assert_eq!(changes[0].turn_id.as_deref(), Some(turn));
+            assert_eq!(changes[0].id, format!("cx:turn/diff/updated:{turn}"));
+            assert_eq!(changes[0].data["additions"], 1);
+        }
+        let voice=parser.feed(&json!({"type":"realtime_item","payload":{"id":"v","type":"frame","channels":{"voice_transcript":{"role":"user","text":"voice text"}}}}));
+        assert_eq!(voice[0].data["voice"], true);
+        assert_eq!(voice[0].kind, "user_message");
+        let hidden=parser.feed(&json!({"type":"event_msg","payload":{"type":"item_completed","item":{"id":"answer","type":"AgentMessage","content":[{"text":"PRIVATE"}],"moderation":{"display":{"mode":"block"}}}}}));
+        assert_eq!(hidden[0].data["hidden"], true);
+        assert!(!hidden[0].data.to_string().contains("PRIVATE"));
     }
 
     #[test]

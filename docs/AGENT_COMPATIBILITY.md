@@ -69,9 +69,40 @@ or rewriting transcript files.
 
 | Capability | Status | Evidence |
 |---|---|---|
-| Discover / history / events | PARTIAL | Same as CLI (rollouts written by its bundled 0.167). |
-| Send / approve / interrupt | BLOCKED | Desktop runs a private stdio app-server with no network listener; its ChatGPT remote-control relay protocol is not public. Research §D.1. |
+| Discover / history / events | PARTIAL | Rollouts, attached stdio and Desktop history pages. See the 0.180 compatibility check below. |
+| Send / approve / interrupt | PARTIAL with the existing opt-in connection (§6b) | An independently launched process without that connection is observe-only. Desktop retains ownership of its tools and account. |
 | Resume a Desktop thread in SwitchTether | PARTIAL by design | Codex allows a single writer per thread: while Desktop has the thread open, `thread/resume` is refused and the API answers 409; once it is closed there, SwitchTether can continue it (§6a), and Desktop cannot write to it meanwhile. |
+
+### Desktop compatibility check, 2026-12-26
+
+Windows Desktop 26.1218.6710.0 bundled `0.180.0-alpha.5.1`. That binary and
+stable `0.180.0` produced the same inventory of 88 notifications, 10 server requests
+and 19 ordinary thread item types. [The inventory check](../scripts/check-codex-desktop.mjs)
+classifies each name and checks for adapter references. It does not establish live
+coverage of every event or parity with the entire Desktop UI.
+
+- 64 notification names have session or adapter handling, including cache invalidation,
+  state changes, and coalesced display events. Unscoped notices on a shared connection
+  are never broadcast into other sessions.
+- 24 notifications belong to the host, including machine-wide account and search state,
+  background sampling, unscoped process output, policy metadata, audio and SDP.
+- Seven request forms can be answered remotely. Desktop owns dynamic tool execution,
+  token refresh and attestation. Tool activity comes through thread items.
+- The real shim and both binaries ran two local turns with a loopback mock Responses
+  provider, including a queued prompt, commentary, final answers, usage and history
+  queries. [The reduced recording](../src-tauri/crates/switchtether-core/tests/fixtures/codex/desktop_queue.jsonl)
+  exercises the live, rollout and paginated paths, including repeated reads.
+  The staged Tauri sidecar also mirrored a plan-mode question and a declined shell
+  approval on both binaries. A loopback broker answered each request and the host
+  received both `serverRequest/resolved` acknowledgements. The command was never
+  executed. Voice and other tool
+  edge cases use automated fixtures. No signed-in Desktop window or paired phone
+  was exercised for this revision.
+
+Generate schemas under an isolated `CODEX_HOME` with the target binary, then run
+`node scripts/check-codex-desktop.mjs <schema-directory>` against the output of
+`codex app-server generate-json-schema --experimental --out <schema-directory>`.
+This command needs no running Desktop process or account.
 
 ## 6. SwitchTether-managed sessions (new sessions started from the phone)
 

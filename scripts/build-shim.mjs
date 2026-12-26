@@ -4,7 +4,7 @@
 // `universal-apple-darwin` builds both macOS architectures and joins them with lipo.
 import { execFileSync } from "node:child_process";
 import { copyFileSync, mkdirSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -16,10 +16,12 @@ const host = /host: (\S+)/.exec(execFileSync("rustc", ["-vV"], { encoding: "utf8
 const explicit = (ti >= 0 && args[ti + 1]) || process.env.TAURI_ENV_TARGET_TRIPLE || "";
 const target = explicit || host;
 const profile = release ? "release" : "debug";
-const targetDir = process.env.CARGO_TARGET_DIR || join(tauriDir, "target");
+// Tauri stages externalBin as target/<profile>/switchtether-shim on every
+// desktop build. Keep Cargo's shim artifact independent of that staged copy.
+const targetDir = resolve(tauriDir, process.env.CARGO_TARGET_DIR || "target", "shim-build");
 
 function build(triple, crossCompile) {
-  const cargoArgs = ["build", "-p", "switchtether-shim"];
+  const cargoArgs = ["build", "-p", "switchtether-shim", "--target-dir", targetDir];
   if (release) cargoArgs.push("--release");
   if (crossCompile) cargoArgs.push("--target", triple);
   execFileSync("cargo", cargoArgs, { cwd: tauriDir, stdio: "inherit" });

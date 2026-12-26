@@ -1,6 +1,6 @@
 # Development status
 
-Last updated: 2026-11-17. Statuses: **DONE** (implemented and covered by passing automated
+Last updated: 2026-12-26. Statuses: **DONE** (implemented and covered by passing automated
 tests or recorded live verification), **PARTIAL**, **BLOCKED** (upstream limitation, evidence
 in docs/research), **UNTESTED**, **TODO**.
 
@@ -8,7 +8,8 @@ in docs/research), **UNTESTED**, **TODO**.
 
 | Item | Status | Evidence |
 |---|---|---|
-| CC Switch v4.0.31 merged with full history; `upstream` remote; `upstream-base` branch; `UPSTREAM_VERSION` | DONE | git history |
+| CC Switch v4.0.62 merged with full history | DONE | `upstream-base` and `UPSTREAM_VERSION`, database schema 31, plus upstream Unix test guard `1e523155c` |
+| Android COUI17 based on upstream `b2bc9996` | DONE | All 32 patches replayed, UI tests and gallery build passed |
 | Rebrand (name, identifier, binary, deep link, icons, tray icon, UI strings via i18n post-processor, links) | DONE | sandboxed app run shows SwitchTether branding |
 | Own updater endpoint; upstream key removed; fail-closed placeholder key | DONE | updater logs 404/placeholder, no crash |
 | Data isolation `~/.switchtether` + non-destructive first-run import of `~/.cc-switch` | DONE | 5 unit tests |
@@ -16,6 +17,9 @@ in docs/research), **UNTESTED**, **TODO**.
 | Upstream sync procedure + workflow; trial merge of upstream main | DONE | docs/UPSTREAM_SYNC.md (trial record) |
 
 ## Desktop Remote Core (`src-tauri/crates/switchtether-core`)
+
+The [Codex Desktop 0.180 compatibility check](AGENT_COMPATIBILITY.md#desktop-compatibility-check-2026-12-26)
+records which events reach a conversation, what stays with the host and the scope of live testing.
 
 | Area | Status | Tests |
 |---|---|---|

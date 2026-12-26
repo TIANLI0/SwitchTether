@@ -905,7 +905,7 @@ this change used `managed:<random>` ids that disappeared with the process.
   - **Codex session tools** (a Codex thread SwitchTether runs or one attached from Codex Desktop; detail `sessionTools:
     ["commands", "permission_mode", "context_usage", "mcp_status", "rename"]`): the same `POST …/claude/{action}` paths
     and reply shapes as Claude Code's. `commands` lists Codex's own commands (`compact`, `review`, `goal`, `plan`,
-    `rename`, `status`, `mcp`) and the folder's enabled skills (`skills/list`); `context_usage` comes from the last
+    `rename`, `status`, `mcp`, `queue`, `ps`, `attachments`, `diff`) and the folder's enabled skills (`skills/list`). `context_usage` comes from the last
     `thread/tokenUsage/updated` (`last.totalTokens` of `modelContextWindow`, no categories); `mcp_status` from
     `mcpServerStatus/list` (names, state, tool count, auth state; never configuration); `rename` is `thread/name/set`.
     A command is sent as the message `/name args`: `/compact` → `thread/compact/start`, `/review [instructions | branch
@@ -947,6 +947,29 @@ this change used `managed:<random>` ids that disappeared with the process.
 | `ui` | `{ component: "<namespace>.<name>", version, props }` — extensible component channel; the Android registry maps `component` to a Composable and falls back to a structured JSON card |
 
 Codex timeline presentation ([fixture](../protocol/fixtures/codex_timeline.json)).
+
+- [Desktop extensions](../protocol/fixtures/codex_desktop.json) are optional. The transport
+  cursor stays `seq`. When Desktop reads its canonical timeline, `data.timelinePosition`
+  orders recovered items inside the same thread. Merge updates by event ID. A summary
+  `turn/completed` can omit intermediate items. Keep existing messages and their phases.
+- A voice transcript is a normal user or assistant message with `voice: true` and
+  `source: "desktop"`. Update the same row through the final transcript. Raw audio,
+  SDP, terminal stdin, credential recovery messages and attachment payloads stay local.
+  A `question` may carry `autoResolutionMs` and `isBlocking: false`. The latter remains
+  answerable until resolved without putting the session into a waiting state.
+- New `system` subtypes include `codex_sleep` (durationMs, status), `codex_delivery`
+  (deliveryKind automation or delegation, isSteer), `turn_diff` (diff, additions, deletions,
+  truncated), `terminal_input`, `strict_review`, `auth_recovery`, `safety_buffering`,
+  `mcp_status`, `environment`, `reverted`, `archive`, `queue_changed`, `attachment_changed`,
+  `suggestion` and `realtime`. Suggestions never trigger a submission. The current
+  status can carry `desktop` flags for unread state, project and section membership
+  and `canAcceptDirectInput`. An explicit false rejects direct messages.
+  A hidden or blocked answer is replaced with a placeholder (`hidden: true`).
+  Image generation limits use `imageLimitReached: true` and optional `resetsAt`.
+- `/queue` lists pending prompts. `/queue <text>` submits a native queued message, which
+  Codex can run immediately when idle. `/ps` lists background commands and `/attachments`
+  lists attachment types. Each list shows up to 50 entries. `/diff` shows the latest
+  available turn diff preview. These commands use the existing session command channel.
 
 - An asynchronous assistant prompt can include `questions: [{title, options?: string[] | null}]`.
   When the Markdown text is an exact plain-text copy of those prompts and choices, render

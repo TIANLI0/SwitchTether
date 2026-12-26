@@ -1,0 +1,44 @@
+[
+  {
+    "id": "cx-item-wait",
+    "seq": 1,
+    "sessionId": "codex:demo",
+    "turnId": "turn-demo",
+    "ts": "2026-12-26T10:00:00Z",
+    "kind": "system",
+    "data": { "subtype": "codex_sleep", "text": "Waiting", "durationMs": 3500, "status": "completed" }
+  },
+  {
+    "id": "cx-item-delivery",
+    "seq": 2,
+    "sessionId": "codex:demo",
+    "turnId": "turn-demo",
+    "ts": "2026-12-26T10:00:01Z",
+    "kind": "system",
+    "data": { "subtype": "codex_delivery", "text": "Review finished", "deliveryKind": "delegation", "isSteer": true }
+  },
+  {
+    "id": "cx:turn/diff/updated:turn-demo",
+    "seq": 3,
+    "sessionId": "codex:demo",
+    "turnId": "turn-demo",
+    "ts": "2026-12-26T10:00:02Z",
+    "kind": "system",
+    "data": {
+      "subtype": "turn_diff",
+      "text": "Turn changes",
+      "diff": "--- a/test.txt\n+++ b/test.txt\n@@ -1 +1 @@\n-old\n+new\n",
+      "truncated": false,
+      "additions": 1,
+      "deletions": 1
+    }
+  },
+  {
+    "id": "cx-voice-voice1",
+    "seq": 4,
+    "sessionId": "codex:demo",
+    "ts": "2026-12-26T10:00:03Z",
+    "kind": "assistant_message",
+    "data": { "text": "Hello there", "voice": true, "source": "desktop" }
+  }
+]

@@ -49,6 +49,29 @@ fn passthrough(program: &PathBuf, args: &[OsString]) -> ExitCode {
     }
 }
 
+/// Codex accepts implicit stdio, --stdio and both spellings of --listen stdio://.
+/// Only a JSON line stream can be mirrored. Leave other transports untouched.
+fn codex_stdio(args: &[OsString]) -> bool {
+    let Some(server) = args.iter().position(|a| a == "app-server") else {
+        return false;
+    };
+    let mut args = args[server + 1..].iter();
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("--listen") if args.next().is_none_or(|value| value != "stdio://") => {
+                return false
+            }
+            Some("--listen=stdio://") => {}
+            Some(value) if value.starts_with("--listen=") => return false,
+            Some("generate-ts" | "generate-json-schema" | "help" | "--help" | "-h" | "proxy") => {
+                return false
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
 fn is_claude_binary(p: &std::path::Path) -> bool {
     p.is_file()
         && p.file_stem()
@@ -95,12 +118,7 @@ fn main() -> ExitCode {
         eprintln!("switchtether-shim: could not locate the real codex executable (set SWITCHTETHER_REAL_CODEX)");
         return ExitCode::from(127);
     };
-    let is_app_server = argv.first().map(|a| a == "app-server").unwrap_or(false)
-        || argv.iter().any(|a| a == "app-server");
-    let has_listen = argv
-        .iter()
-        .any(|a| a.to_string_lossy().starts_with("--listen"));
-    if is_app_server && !has_listen {
+    if codex_stdio(&argv) {
         return stream::run(
             Target {
                 program: codex,
@@ -112,4 +130,40 @@ fn main() -> ExitCode {
         );
     }
     passthrough(&codex, &argv)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desktop_stdio_spellings_and_other_transports() {
+        let mirrors = |args: &str| {
+            codex_stdio(
+                &args
+                    .split_whitespace()
+                    .map(OsString::from)
+                    .collect::<Vec<_>>(),
+            )
+        };
+        for args in [
+            "app-server",
+            "app-server --stdio",
+            "app-server --listen=stdio://",
+            "-c x=1 app-server --listen stdio:// --analytics-default-enabled",
+        ] {
+            assert!(mirrors(args), "{args}");
+        }
+        for args in [
+            "--version",
+            "app-server generate-ts",
+            "app-server proxy",
+            "app-server --listen",
+            "app-server --listen=off",
+            "app-server --listen unix://socket",
+            "app-server --listen ws://127.0.0.1:1234",
+        ] {
+            assert!(!mirrors(args), "{args}");
+        }
+    }
 }

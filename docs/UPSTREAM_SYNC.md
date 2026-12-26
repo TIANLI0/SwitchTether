@@ -9,7 +9,7 @@ the full regression suite.
 | Ref | Meaning |
 |---|---|
 | `upstream` remote | `https://github.com/farion1231/cc-switch.git`, fetches `main` + tags only |
-| `upstream-base` | the upstream tag currently merged (v4.0.31 at the time of writing) |
+| `upstream-base` | the upstream commit identified by `UPSTREAM_VERSION` |
 | `main` | SwitchTether |
 | `upstream-sync/vX.Y.Z` | merge branch for a new upstream release (created by CI or by hand) |
 
