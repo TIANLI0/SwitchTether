@@ -78,6 +78,7 @@ jobs:
           TARGETS: ${{ inputs.targets }}
           INPUT_TAG: ${{ inputs.release_tag }}
           INPUT_ANDROID_REF: ${{ inputs.android_ref }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           if [ "$GITHUB_REF_TYPE" = "tag" ]; then tag="$GITHUB_REF_NAME"; else tag="$INPUT_TAG"; fi
           desktop=true
@@ -88,6 +89,15 @@ jobs:
               v[0-9]*) ;;
               *) echo "::error::Release tag must look like v1.2.3, got '$tag'."; exit 1 ;;
             esac
+            # Publishing a dispatched draft can create the desktop tag and trigger
+            # another push run. Keep the packages and checksums that were reviewed.
+            if [ "$GITHUB_REF_TYPE" = "tag" ] &&
+              [ "$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null || true)" = false ]; then
+              echo "Release $tag is already public. Skipping the tag rebuild." >> "$GITHUB_STEP_SUMMARY"
+              echo "desktop=false" >> "$GITHUB_OUTPUT"
+              echo "android=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
             ver="${tag#v}"
             desktop_ver="$(sed -nE 's/^ *"version": *"([^"]+)".*/\1/p' package.json | head -n 1)"
             echo "tag $tag, desktop $desktop_ver"
@@ -344,6 +354,11 @@ jobs:
           # Checksums for the in-app updaters (Android and FluentSetup verify against this file).
           (cd upload && sha256sum -- * > ../new-sums.txt)
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            # Also check here in case the draft was published while the build ran.
+            if [ "$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" != true ]; then
+              echo "Release $TAG is already public. Keeping its assets." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
             # This tag already has a release (e.g. the desktop was built by an earlier run): add
             # these assets and keep the other entries of its SHA256SUMS.txt.
             gh release download "$TAG" --repo "$GITHUB_REPOSITORY" -p SHA256SUMS.txt -D old || true
