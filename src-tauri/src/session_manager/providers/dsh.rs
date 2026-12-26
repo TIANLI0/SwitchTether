@@ -266,6 +266,10 @@ struct MetaHeader {
     cwd: Option<OptStr>,
     #[serde(rename = "createdAt", default)]
     created_at: Option<OptI64>,
+    #[serde(default)]
+    origin: Option<OptStr>,
+    #[serde(rename = "delegationDepth", default)]
+    delegation_depth: Value,
 }
 
 #[derive(serde::Deserialize)]
@@ -353,6 +357,15 @@ fn session_meta(path: &Path, data: &[u8]) -> Option<SessionMeta> {
         header.kind.as_ref().and_then(OptStr::as_str),
         Some("session" | "header")
     ) {
+        return None;
+    }
+    // A parent alone also identifies ordinary rewind and side conversations.
+    if header.origin.as_ref().and_then(OptStr::as_str) == Some("subagent")
+        || header
+            .delegation_depth
+            .as_u64()
+            .is_some_and(|depth| depth > 0)
+    {
         return None;
     }
     let id = header
@@ -656,6 +669,46 @@ mod tests {
             SessionBlock::ToolResult { ref call_id, status: ToolStatus::Success, ref preview, .. }
                 if call_id == "call" && preview == "contents"
         ));
+    }
+
+    #[test]
+    fn subagent_children_are_not_listed_but_rewind_children_are() {
+        let temp = tempfile::tempdir().unwrap();
+        let body = fixture()
+            .splitn(2, |byte| *byte == b'\n')
+            .nth(1)
+            .unwrap()
+            .to_vec();
+        for (id, header) in [
+            (
+                "top",
+                json!({"type":"session","version":4,"id":"top","cwd":"/project","createdAt":1000,"delegationDepth":0}),
+            ),
+            (
+                "child",
+                json!({"type":"session","version":4,"id":"child","cwd":"/project","createdAt":1000,"parentSession":"top","origin":"subagent","delegationDepth":1}),
+            ),
+            (
+                "depth-only",
+                json!({"type":"session","version":4,"id":"depth-only","cwd":"/project","createdAt":1000,"parentSession":"top","delegationDepth":2}),
+            ),
+            (
+                "rewind",
+                json!({"type":"session","version":4,"id":"rewind","cwd":"/project","createdAt":1000,"parentSession":"top","origin":"rewind"}),
+            ),
+        ] {
+            let dir = temp.path().join("project").join(id);
+            fs::create_dir_all(&dir).unwrap();
+            let mut bytes = format!("{header}\n").into_bytes();
+            bytes.extend(&body);
+            fs::write(dir.join("session.v4.jsonl"), bytes).unwrap();
+        }
+        let mut ids: Vec<_> = scan(temp.path())
+            .into_iter()
+            .map(|session| session.session_id)
+            .collect();
+        ids.sort();
+        assert_eq!(ids, ["rewind", "top"]);
     }
 
     #[test]
